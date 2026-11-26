@@ -909,6 +909,14 @@ void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
   stream << "AscendC::TBuf<AscendC::TPosition::B2> ascend_l0b;\n";
   this->PrintIndent();
   stream << "pipe.InitBuffer(ascend_l0b, " << l0b_size << ");\n";
+  // C2 bias table for the optional gemm_v0 fused-bias path. Resident in the
+  // kernel scope (same lifetime contract as l0a/l0b); sized for the largest
+  // fp32 per-column vector the L0C N extent can need -- unused by kernels that
+  // never pass bias.
+  this->PrintIndent();
+  stream << "AscendC::TBuf<AscendC::TPosition::C2> ascend_bias_table;\n";
+  this->PrintIndent();
+  stream << "pipe.InitBuffer(ascend_bias_table, 256 * 4);\n";
 
   this->PrintIndent();
   stream << "AscendC::TBuf<AscendC::TPosition::A1> ascend_l1; "
@@ -2537,10 +2545,22 @@ void CodeGenTileLangAscend::GemmOpCodegen(const CallNode *op) {
   auto b_name = var_idmap_[b_var];
   auto c_name = var_idmap_[c_var];
 
+  // Optional fused-bias argument (args.size() > 6 when the Python layer passed
+  // a bias buffer). The generated call passes the bias pointer and the
+  // caller-held C2 bias table; the template already selected the TBias path.
+  bool has_bias = op->args.size() > 6;
+  std::string bias_arg = "";
+  if (has_bias) {
+    auto bias_var = op->args[6].as<CallNode>()->args[1].as<VarNode>();
+    auto bias_offset = PrintExpr(op->args[6].as<CallNode>()->args[2]);
+    bias_arg = ", " + var_idmap_[bias_var] + "[" + bias_offset +
+               "], &ascend_bias_table";
+  }
+
   this->stream << op_name << "(" << a_name << "[" << a_offset << "], " << b_name
                << "[" << b_offset << "], " << c_name << "[" << c_offset
                << "], ascend_l0a, ascend_l0b, " << PrintExpr(op->args[4])
-               << ", " << PrintExpr(op->args[5]) << ");\n";
+               << ", " << PrintExpr(op->args[5]) << bias_arg << ");\n";
 }
 
 void CodeGenTileLangAscend::PrintfOpCodegen(const CallNode *op,

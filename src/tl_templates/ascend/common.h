@@ -308,6 +308,24 @@ CATLASS_DEVICE void copy_l1_to_l0b(LocalTensor<T> dstTensor,
   tileCopier(dst, src);
 }
 
+// Fused-bias Mmad: the accumulator's initial C comes from the C2 bias table
+// (cmatrixSource=1), so the per-column bias is added by the very first Mmad
+// of the accumulation. `bias` must live in the C2 bias table (caller stages
+// it from L1 via a TBuf<C2>, same lifetime contract as l0a_/l0b_).
+template <typename T1, typename T2, typename TBias, uint32_t M, uint32_t N>
+CATLASS_DEVICE void mma_bias(LocalTensor<T1> const A, LocalTensor<T1> const B,
+                             LocalTensor<T2> const C,
+                             LocalTensor<TBias> const bias, bool init,
+                             uint32_t K, uint32_t n_actual = N) {
+  MmadParams mmadParams;
+  mmadParams.m = M;
+  mmadParams.n = n_actual;
+  mmadParams.k = K;
+  mmadParams.cmatrixInitVal = init;
+  mmadParams.cmatrixSource = true;
+  Mmad(C, A, B, bias, mmadParams);
+}
+
 template <typename T1, typename T2, uint32_t M, uint32_t N,
           bool useHf32 = false>
 CATLASS_DEVICE void mma(LocalTensor<T1> const A, LocalTensor<T1> const B,
@@ -1810,6 +1828,115 @@ gemm_v0(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
   WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT);
   WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT + 1);
 
+  SetFlag<HardEvent::MTE1_MTE2>(L0AB_EVENT);
+  WaitFlag<HardEvent::MTE1_MTE2>(L0AB_EVENT);
+  SetFlag<HardEvent::M_FIX>(L0AB_EVENT);
+  WaitFlag<HardEvent::M_FIX>(L0AB_EVENT);
+}
+
+
+// gemm_v0_bias: gemm_v0 with an optional per-column fused bias. The bias
+// vector (L1, length = N, dtype = accumulator dtype) is staged into the
+// caller-held C2 bias table on the accumulating first tile of each N-band;
+// Mmad's bias-table source path (cmatrixSource=1) adds it in that first
+// multiply, so no separate vector pass or UB round-trip is needed. Callers
+// own the TBuf<C2> (same lifetime contract as l0a_/l0b_); codegen declares it
+// kernel-scope as `ascend_bias_table`.
+template <typename T1, typename T2, typename TBias, uint32_t M, uint32_t N,
+          uint32_t K, bool transpose_A, bool transpose_B, uint32_t kL0Size>
+CATLASS_DEVICE void gemm_v0_bias(
+    LocalTensor<T1> const &A, LocalTensor<T1> const &B, LocalTensor<T2> const &C,
+    AscendC::TBuf<AscendC::TPosition::A2> &l0a_,
+    AscendC::TBuf<AscendC::TPosition::B2> &l0b_, bool clear,
+    uint32_t n_actual, AscendC::LocalTensor<TBias> const &bias,
+    AscendC::TBuf<AscendC::TPosition::C2> *bt_) {
+  if (bt_ == nullptr) {
+    trap();
+  }
+  auto l0Bias = bt_->Get<TBias>();
+
+  // ---- mirrors gemm_v0's pipeline (kept in textual sync with it) ----
+  static_assert(kL0Size % 16 == 0, "kL0Size must be a multiple of 16");
+  if constexpr (std::is_same_v<T1, int4b_t>) {
+    static_assert(K % 64 == 0, "gemm_v0_bias int4 unsupported");
+  }
+  constexpr uint32_t ELE_NUM_PER_C0 = EleNumPerC0<T1>();
+  constexpr uint32_t kL0split = (K + kL0Size - 1) / kL0Size;
+  auto l0a = l0a_.Get<T1>();
+  auto l0b = l0b_.Get<T1>();
+  constexpr uint32_t kL0Tail = K - (kL0split - 1) * kL0Size;
+  static_assert(
+      ((M * kL0Size * sizeof(T1)) <= (32u * 1024u)) && (M % 16 == 0),
+      "gemm_v0_bias: (M x kL0Size) A tile does not fit L0A slot");
+  constexpr uint32_t nMaxByL0B = (32u * 1024u * 8 / ElementSizeBits<T1>()) / kL0Size;
+  constexpr uint32_t nTile = (transpose_B || N <= nMaxByL0B) ? N : nMaxByL0B;
+  static_assert(transpose_B || (N % nTile == 0), "N not divisible");
+  constexpr uint32_t nL0split = N / nTile;
+  constexpr uint32_t kNumSteps = ((K + kL0Size - 1) / kL0Size) * nL0split;
+  constexpr uint32_t kL0Budget = (64u * 1024u) / (kNumSteps > 1 ? 2u : 1u);
+  static_assert(EleNumToBytes<T1>(nTile * kL0Size) <= kL0Budget, "L0B slot");
+  static_assert(EleNumToBytes<T1>(M * kL0Size) <= kL0Budget, "L0A slot");
+  constexpr uint32_t mRound = ((M + 15u) / 16u) * 16u;
+  constexpr uint32_t kRound = ((K + 15u) / 16u) * 16u;
+  static_assert(mRound * N * sizeof(T2) <= (128u * 1024u), "L0C capacity");
+  bool initflag = false;
+  uint32_t tileIdx = 0;
+  for (uint32_t nL0Idx = 0; nL0Idx < nL0split; nL0Idx++) {
+    uint32_t bNOffset = transpose_B ? 0u : (nL0Idx * nTile * kRound);
+    uint32_t cNOffset = nL0Idx * nTile * mRound;
+    for (uint32_t kL0Idx = 0; kL0Idx < kL0split; kL0Idx++) {
+      initflag = (clear && (kL0Idx == 0));
+      uint32_t kSize = (kL0Idx == kL0split - 1) ? kL0Tail : kL0Size;
+      uint32_t pp = (tileIdx & 1);
+      // Stage this N-band's bias segment into the C2 table on the
+      // accumulating first tile only.
+      if (kL0Idx == 0) {
+        AscendC::DataCopyParams biasParams;
+        biasParams.blockCount = 1;
+        biasParams.blockLen = (nTile * sizeof(TBias) + 31) / 32;
+        biasParams.srcStride = 0;
+        biasParams.dstStride = 0;
+        AscendC::DataCopy(l0Bias[nL0Idx * nTile], bias[nL0Idx * nTile],
+                          biasParams);
+        SetFlag<HardEvent::MTE1_M>(L0AB_EVENT);
+        WaitFlag<HardEvent::MTE1_M>(L0AB_EVENT);
+      }
+      uint32_t l0a_base = pp * (M * kL0Size);
+      uint32_t l0b_base = pp * (nTile * kL0Size);
+      WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT + pp);
+      if constexpr (!transpose_A) {
+        tl::ascend::copy_l1_to_l0a<T1, M, K>(l0a[l0a_base],
+                                             A[kL0Idx * M * kL0Size], M, kSize);
+      } else {
+        tl::ascend::copy_l1_to_l0a<T1, K, M, true>(
+            l0a[l0a_base], A[kL0Idx * ELE_NUM_PER_C0 * kL0Size], M, kSize);
+      }
+      if constexpr (!transpose_B) {
+        tl::ascend::copy_l1_to_l0b<T1, K, N>(
+            l0b[l0b_base], B[bNOffset + kL0Idx * ELE_NUM_PER_C0 * kL0Size],
+            kSize, nTile);
+      } else {
+        tl::ascend::copy_l1_to_l0b<T1, N, K, true>(
+            l0b[l0b_base], B[kL0Idx * N * kL0Size], kSize, n_actual);
+      }
+      SetFlag<HardEvent::MTE1_M>(L0AB_EVENT + pp);
+      WaitFlag<HardEvent::MTE1_M>(L0AB_EVENT + pp);
+      PipeBarrier<PIPE_M>();
+      if constexpr (transpose_B) {
+        tl::ascend::mma_bias<T1, T2, TBias, M, nTile>(
+            l0a[l0a_base], l0b[l0b_base], C[cNOffset],
+            l0Bias[nL0Idx * nTile], initflag, kSize, n_actual);
+      } else {
+        tl::ascend::mma_bias<T1, T2, TBias, M, nTile>(
+            l0a[l0a_base], l0b[l0b_base], C[cNOffset],
+            l0Bias[nL0Idx * nTile], initflag, kSize, nTile);
+      }
+      SetFlag<HardEvent::M_MTE1>(L0AB_EVENT + pp);
+      tileIdx++;
+    }
+  }
+  WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT);
+  WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT + 1);
   SetFlag<HardEvent::MTE1_MTE2>(L0AB_EVENT);
   WaitFlag<HardEvent::MTE1_MTE2>(L0AB_EVENT);
   SetFlag<HardEvent::M_FIX>(L0AB_EVENT);
