@@ -542,9 +542,10 @@ def gemm_v0(A, B, C, transpose_A=False, transpose_B=False, init=False, kL0Size=1
         assert len(bias_shape) in (1, 2) and bias_shape[-1] == N, (
             f"T.gemm_v0 bias must be a per-column vector of length {N}, shaped (N,) or (1, N), but got {tuple(bias_shape)}"
         )
-        assert _dtype(bias) == _dtype(C), (
-            f"T.gemm_v0 bias dtype must equal the accumulator dtype ({_dtype(C)}) "
-            f"-- the bias table copy is raw with no conversion, but got {_dtype(bias)}"
+        assert _dtype(bias) == _dtype(A), (
+            f"T.gemm_v0 bias dtype must equal the input dtype ({_dtype(A)}) -- "
+            f"the C2 bias table is staged at the input dtype granularity and "
+            f"Mmad converts on read (catlass 20_matmul_bias semantics), but got {_dtype(bias)}"
         )
     if bias is not None:
         # C++ helper: gemm_v0_bias<T1, T2, TBias, M, N, K, transpose_A, transpose_B, kL0Size>
