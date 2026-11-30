@@ -1,0 +1,39 @@
+=== round-3 regression evidence (2026-11-30T09:41:06Z) ===
+legacy code extracted from commit c6064f92f0e0815333a7f72d37e5b9f7b4949a62
+
+### E3/E4 publish against LEGACY (c6064f92f0e0815333a7f72d37e5b9f7b4949a62)
+E3 rc=0 devices_after=(1,) competitor_sha=3e914a3c1c33c43a290c7e3f653cca7a0210398d remote_sha=85a1e0de6ebe3d170c524d64b6a8ab10cffd1a9e re_run_msg=False
+E4 rc=0 devices_after=(1,) concurrent_sha=609abee8623d80b2dfcca84380c1864a3e5a3571 remote_sha=d14154f035e24e8ef508f90089abf08b53aca0e7 re_run_msg=False
+
+### cleanup/reaping against LEGACY helpers (function-shell stub)
+PASS: normal cleanup: script exit 0 [rc=0]
+PASS: normal cleanup: service stopped
+FAIL: normal cleanup: stdout/stderr EOF (no pipe holders) [normal cleanup ok
+]
+FAIL: normal cleanup: port no longer served
+PASS: mid-failure cleanup: exit code preserved (1) [rc=1]
+FAIL: mid-failure cleanup: trap stopped the service
+FAIL: mid-failure cleanup: stdout/stderr EOF (no pipe holders) [about to fail
+]
+CLEANUP TESTS: pass=3 fail=4
+
+### E3/E4 publish against CURRENT working tree
+E3 rc=1 devices_after=(7,) competitor_sha=a4b06aedf2cdebd1daaa598a5ef09b76951a763b remote_sha=a4b06aedf2cdebd1daaa598a5ef09b76951a763b re_run_msg=True
+E4 rc=1 devices_after=(7,) concurrent_sha=dd81d0734db2385c2bece7d87f5d40b8d56632f8 remote_sha=dd81d0734db2385c2bece7d87f5d40b8d56632f8 re_run_msg=True
+
+### cleanup/reaping against CURRENT helpers
+PASS: normal cleanup: script exit 0 [rc=0]
+PASS: normal cleanup: service stopped
+PASS: normal cleanup: stdout/stderr EOF (no pipe holders) [normal cleanup ok
+]
+PASS: normal cleanup: port no longer served
+PASS: mid-failure cleanup: exit code preserved (1) [rc=1]
+PASS: mid-failure cleanup: trap stopped the service
+PASS: mid-failure cleanup: stdout/stderr EOF (no pipe holders) [about to fail
+]
+CLEANUP TESTS: pass=7 fail=0
+
+### new-side suite results (run_local_verification.sh + sync_tests.py)
+SYNC TESTS: pass=79 fail=0
+RESULT: pass=64 fail=0
+CLEANUP TESTS: pass=7 fail=0

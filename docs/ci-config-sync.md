@@ -18,6 +18,9 @@ Settings -> Secrets and variables -> Actions -> Variables).
    of the whole run: if another sync publishes concurrently, the run either
    reports a conflict (config value changed) or re-applies on top of
    unrelated-file-only changes — it never overwrites the other task's value.
+   If that reliable initial snapshot cannot be established at all (e.g. the
+   first fetch or init fails before the baseline exists), the sync stops with
+   an error asking for a re-run instead of retrying onto a later head.
 3. CI jobs (manual `workflow_dispatch`, scheduled, and fork PRs) all fetch the
    same snapshot: they resolve the `ci-config` branch head SHA once, read
    `a3-devices.json` at that SHA, and use that device list for the whole job.
@@ -37,8 +40,11 @@ sync-side commit alone is NOT safe to deploy on its own.
   "[CI] Harden config sync publisher against concurrent branch loss"
   (`faabb20d`: first-guard version — NOT sufficient alone) **plus** the commit
   "[CI] Keep initial snapshot baseline across concurrent config updates"
-  (final sync-side fixes: first-observed-snapshot baseline and exit-code
-  checking of every git subcommand). Files in this group:
+  (first-observed-snapshot baseline and exit-code checking of git
+  subcommands) **plus** the commit "[CI] Fail instead of rebasing when the
+  initial snapshot is unreliable" (final sync-side fix: pre-baseline
+  fetch/init failures fail with a re-run request instead of adopting a
+  later-observed head). Files in this group:
   `.github/workflows/sync_ci_config.yml`, `.github/scripts/sync_ci_config.py`,
   `.github/scripts/ci_config_sync.py`. Nothing consumes the snapshot yet.
 - Group 2 (consumer side): initial commit `3cfa363c` **plus** the follow-up

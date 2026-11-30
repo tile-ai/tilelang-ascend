@@ -31,6 +31,18 @@ PASS: malformed json fails
 PASS: non-dict fails
 PASS: empty list fails
 PASS: newline injection fails
+=== 0c. harness cleanup & reaping regressions (cleanup_eof_tests.py) ===
+PASS: normal cleanup: script exit 0 [rc=0]
+PASS: normal cleanup: service stopped
+PASS: normal cleanup: stdout/stderr EOF (no pipe holders) [normal cleanup ok
+]
+PASS: normal cleanup: port no longer served
+PASS: mid-failure cleanup: exit code preserved (1) [rc=1]
+PASS: mid-failure cleanup: trap stopped the service
+PASS: mid-failure cleanup: stdout/stderr EOF (no pipe holders) [about to fail
+]
+CLEANUP TESTS: pass=7 fail=0
+PASS: harness cleanup/reaping regressions
 === 1. sync publish regressions (sync_tests.py) ===
 PASS: first create exits 0 [published a3-devices.json on ci-config: 0,1,2]
 PASS: first create: branch exists
@@ -66,6 +78,17 @@ PASS: early-window race (unadvertised SHA): nonzero exit
 PASS: early-window race (unadvertised SHA): asks to re-run
 PASS: early-window race (unadvertised SHA): competitor SHA intact
 PASS: early-window race (unadvertised SHA): devices intact
+PASS: first-fetch-failure race: nonzero exit
+PASS: first-fetch-failure race: asks to re-run
+PASS: first-fetch-failure race: competitor SHA intact
+PASS: first-fetch-failure race: competitor devices intact
+PASS: pre-baseline init failure: nonzero exit
+PASS: pre-baseline init failure: asks to re-run
+PASS: pre-baseline init failure: remote unchanged
+PASS: absent-then-created race: nonzero exit
+PASS: absent-then-created race: asks to re-run
+PASS: absent-then-created race: concurrent branch intact
+PASS: absent-then-created race: devices intact
 PASS: git add failure: nonzero exit
 PASS: git add failure: error names the stage [::error::failed to publish a3-devices.json: git add: fatal: index.lock exists]
 PASS: git add failure: does not claim success
@@ -84,7 +107,7 @@ PASS: unrelated concurrent change: full history kept
 PASS: same value over time: exit 0
 PASS: same value over time: reports no-op
 PASS: same value over time: HEAD unchanged
-PASS: same value over time: updated_at unchanged [2026-11-30T08:05:49+00:00 vs 2026-11-30T08:05:49+00:00]
+PASS: same value over time: updated_at unchanged [2026-11-30T09:40:06+00:00 vs 2026-11-30T09:40:06+00:00]
 PASS: 00,01 normalizes to 0,1: no-op
 PASS: 0,00 duplicate rejected
 PASS: actual change: publishes
@@ -100,7 +123,7 @@ PASS: empty variable rejected, no write
 PASS: invalid token rejected, no write
 PASS: leading-zero duplicate rejected, no write
 PASS: temporary sync directories cleaned up
-SYNC TESTS: pass=68 fail=0
+SYNC TESTS: pass=79 fail=0
 PASS: sync publish regression driver
 === 2. fetch lib (a3_config_fetch.sh) via local http mock ===
 PASS: seed publish via library
@@ -139,4 +162,4 @@ PASS: no process-killing calls in verify suite
 PASS: unrelated service on legacy port 38129 alive
 PASS: unrelated service on legacy port 38130 alive
 
-RESULT: pass=63 fail=0
+RESULT: pass=64 fail=0

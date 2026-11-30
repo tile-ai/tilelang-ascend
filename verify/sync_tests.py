@@ -281,6 +281,64 @@ def main():
         check("early-window race (unadvertised SHA): devices intact",
               published_devices(bare_au) == (7,))
 
+        # New: the first fetch fails once while another task publishes 7.
+        # The baseline must stay the first observed head; a later head must
+        # never be silently adopted after the failed fetch.
+        bare_ff = new_bare(root)
+        git_run(["config", "uploadpack.allowReachableSHA1InWant", "true"], bare=bare_ff)
+        sync("0", bare_ff)
+        racedf = {}
+        ff_state = {"done": False}
+
+        def ps_ff(argv, cwd=None, capture_output=True, text=True, **kwargs):
+            if any(x == "fetch" for x in argv) and not ff_state["done"]:
+                ff_state["done"] = True
+                racedf["sha"] = make_commit_on(bare_ff, devices=(7,), msg="concurrent 7f")
+                return subprocess.CompletedProcess(argv, 128, "", "injected first fetch failure")
+            return subprocess.run(argv, cwd=cwd, capture_output=capture_output,
+                                  text=True, **kwargs)
+
+        rc, out = sync("1", bare_ff, retries=3, ps=ps_ff)
+        check("first-fetch-failure race: nonzero exit", rc == 1)
+        check("first-fetch-failure race: asks to re-run", "re-run the sync" in out)
+        check("first-fetch-failure race: competitor SHA intact", branch_sha(bare_ff) == racedf["sha"])
+        check("first-fetch-failure race: competitor devices intact", published_devices(bare_ff) == (7,))
+
+        # New: a pre-baseline init failure must fail with a re-run request
+        # (shared handling path for fetch/checkout/rev-parse failures).
+        bare_bi = new_bare(root)
+        sync("0", bare_bi)
+        before_bi = branch_sha(bare_bi)
+        rc, out = sync("1", bare_bi, retries=2,
+                       ps=fail_runner(lambda a: any(x == "init" for x in a),
+                                      rc=128, err="injected init failure"))
+        check("pre-baseline init failure: nonzero exit", rc == 1)
+        check("pre-baseline init failure: asks to re-run", "re-run the sync" in out)
+        check("pre-baseline init failure: remote unchanged", branch_sha(bare_bi) == before_bi)
+
+        # New: first observation says the branch is ABSENT; the init fails
+        # while another task creates the branch concurrently. The absent
+        # baseline must be preserved, not replaced by the concurrent branch.
+        bare_cc = new_bare(root)
+        created_c = {}
+        cc_state = {"done": False}
+
+        def ps_cc(argv, cwd=None, capture_output=True, text=True, **kwargs):
+            if any(x == "init" for x in argv) and not cc_state["done"]:
+                cc_state["done"] = True
+                created_c["sha"] = create_first_commit_on(bare_cc, devices=(7,),
+                                                          msg="concurrent create")
+                return subprocess.CompletedProcess(argv, 128, "", "injected init failure")
+            return subprocess.run(argv, cwd=cwd, capture_output=capture_output,
+                                  text=True, **kwargs)
+
+        rc, out = sync("1", bare_cc, retries=3, ps=ps_cc)
+        check("absent-then-created race: nonzero exit", rc == 1)
+        check("absent-then-created race: asks to re-run", "re-run the sync" in out)
+        check("absent-then-created race: concurrent branch intact",
+              branch_sha(bare_cc) == created_c["sha"])
+        check("absent-then-created race: devices intact", published_devices(bare_cc) == (7,))
+
         # New: failing git subcommands must not masquerade as success.
         def is_add(argv):
             for i, a in enumerate(argv):
