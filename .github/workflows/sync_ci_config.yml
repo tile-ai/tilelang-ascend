@@ -1,0 +1,34 @@
+name: Sync CI config
+
+# Human workflow: edit the repository variable A3_CI_DEVICE_LIST in the web
+# UI, then run this workflow manually. It validates the value and publishes
+# the snapshot consumed by all CI paths (manual, scheduled, fork PRs) on the
+# ci-config branch. Production sync runs only on the trusted default branch
+# of tile-ai/tilelang-ascend, on GitHub-hosted runners, and never executes PR
+# code.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Validate and publish A3 device list
+    if: github.repository == 'tile-ai/tilelang-ascend' && github.ref == 'refs/heads/ascendc_pto'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout trusted branch scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ascendc_pto
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Validate and publish
+        env:
+          A3_CI_DEVICE_LIST: ${{ vars.A3_CI_DEVICE_LIST }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/sync_ci_config.py
