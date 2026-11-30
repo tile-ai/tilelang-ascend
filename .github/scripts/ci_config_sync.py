@@ -12,14 +12,24 @@ Publish semantics:
   rc 0 = branch exists, rc 2 = branch provably absent, anything else is a
   transport/auth error. Only a provably absent branch may be initialized; a
   failed clone/fetch NEVER falls back to creating a new history.
-- Updates are pushed with a plain fast-forward push. A rejected push is
-  re-evaluated from the current remote head:
-    * if the concurrent update only touched unrelated files, this config is
-      re-applied on top of the new head;
-    * if the published device config changed concurrently, a conflict is
-      reported and nothing is overwritten.
+- The FIRST reliably observed remote snapshot (SHA + parsed config) is the
+  baseline of the whole operation and is never silently replaced on retries.
+  If the branch advances before that snapshot can be taken, the exact
+  first-observed SHA is fetched instead; if even that fails, the sync stops
+  and asks to be re-run rather than building on an unverified new head.
+- Updates are pushed with a plain fast-forward push. After a rejected push
+  the current head is compared against the baseline:
+    * remote devices equal this sync's target => semantic no-op success;
+    * remote devices differ from the baseline => conflict reported, nothing
+      written (never overwrite another task's value);
+    * only unrelated files changed => this config is re-applied on the new
+      head, keeping all files and history.
 - Same-value resyncs are semantic no-ops: equal normalized device list and
   schema_version mean the snapshot (head SHA and updated_at) stays untouched.
+- Every git subcommand that mutates state (init, remote add, checkout, add,
+  config, commit, diff --cached) has its exit code checked; a failed
+  command goes to an explicit error path and can never masquerade as a
+  successful no-op.
 - Commits carry a fixed bot identity set locally in the temporary repository;
   no global git configuration or ambient identity is used.
 - The token travels in an http extraHeader, never in URLs, and every printed
@@ -33,13 +43,24 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 
 BOT_NAME = "tilelang-ci-config-sync[bot]"
 BOT_EMAIL = "tilelang-ci-config-sync[bot]@users.noreply.github.com"
 
 _DEVICE_RE = re.compile(r"[0-9]+")
+
+
+class SyncStepError(Exception):
+    """A git/parse step failed; the attempt is abandoned, later retried."""
+
+    def __init__(self, stage, detail):
+        super().__init__("%s: %s" % (stage, detail))
+        self.stage = stage
+
+
+class SyncFatalError(Exception):
+    """The operation cannot proceed safely at all (no silent retry)."""
 
 
 def normalize_devices(raw):
@@ -80,7 +101,8 @@ def parse_published(path):
     Returns (status, devices_tuple_or_None, detail) where status is one of:
     - "missing": file absent
     - "corrupt": malformed JSON / wrong types / duplicates
-    - "migrate": valid structure but schema_version != 1
+    - "migrate": valid structure but schema_version is not exactly int 1
+      (missing, unknown, bool, string, float are all treated as unsupported)
     - "valid":   well-formed, current schema; devices tuple set
     """
     if not os.path.isfile(path):
@@ -93,7 +115,8 @@ def parse_published(path):
         return ("corrupt", None, "not valid JSON: %s" % exc)
     if not isinstance(doc, dict) or "a3_devices" not in doc:
         return ("corrupt", None, "missing a3_devices field")
-    if doc.get("schema_version") != 1:
+    # bool is an int subclass in Python; only a plain int 1 is current.
+    if type(doc.get("schema_version")) is not int or doc.get("schema_version") != 1:
         return ("migrate", None, "unsupported schema_version %r" % (doc.get("schema_version"),))
     raw_list = doc["a3_devices"]
     if not isinstance(raw_list, list) or not raw_list:
@@ -145,6 +168,12 @@ def sync_publish(raw, *, token, remote_url, branch="ci-config",
     def run(args, cwd=None):
         return ps(git_base + args, cwd=cwd, capture_output=True, text=True)
 
+    def run_checked(args, cwd=None, stage="git command"):
+        proc = run(args, cwd=cwd)
+        if proc.returncode != 0:
+            raise SyncStepError(stage, sanitize(proc.stderr) or "rc=%d" % proc.returncode)
+        return proc
+
     try:
         devices = normalize_devices(raw)
     except ValueError as exc:
@@ -153,8 +182,13 @@ def sync_publish(raw, *, token, remote_url, branch="ci-config",
     desired = tuple(devices)
 
     tmp = tempfile.mkdtemp(prefix="ci-config-sync-")
-    prev_pushed = False
-    prev_state = None
+    # Baseline = the first reliably observed remote snapshot. It is
+    # established once and never replaced, so retries cannot silently adopt
+    # a different concurrent state.
+    baseline_set = False
+    baseline_sha = None        # "" when the branch was provably absent
+    baseline_state = None      # tuple of devices, or None (absent/corrupt)
+    first_observed_sha = None
     last_error = "unknown error"
     try:
         for _attempt in range(retries):
@@ -173,75 +207,122 @@ def sync_publish(raw, *, token, remote_url, branch="ci-config",
             else:
                 last_error = sanitize(ls.stderr) or "ls-remote failed (rc=%d)" % ls.returncode
                 continue
+            if first_observed_sha is None:
+                first_observed_sha = remote_sha
 
-            run(["init", "-q", tmp])
-            run(["remote", "add", "origin", remote_url], cwd=tmp)
+            try:
+                if exists:
+                    # Fetch the actual branch head and verify it matches what
+                    # ls-remote just reported. A fetch failure is a hard
+                    # error: it must never silently turn into a fresh history.
+                    run_checked(["init", "-q", tmp], stage="git init")
+                    run_checked(["remote", "add", "origin", remote_url], cwd=tmp,
+                                stage="git remote add")
+                    fet = run(["fetch", "-q", "--depth", "1", "origin",
+                               "refs/heads/%s:refs/heads/work" % branch], cwd=tmp)
+                    if fet.returncode != 0:
+                        raise SyncStepError("git fetch",
+                                            sanitize(fet.stderr) or "rc=%d" % fet.returncode)
+                    run_checked(["checkout", "-q", "work"], cwd=tmp, stage="git checkout")
+                    head = run(["rev-parse", "HEAD"], cwd=tmp)
+                    if head.returncode != 0:
+                        raise SyncStepError("git rev-parse",
+                                            sanitize(head.stderr) or "rc=%d" % head.returncode)
+                    if head.stdout.strip() != remote_sha:
+                        if not baseline_set:
+                            # The branch advanced before we could snapshot the
+                            # first observed head. Try to snapshot that exact
+                            # SHA; if that is impossible, fail and ask for a
+                            # re-run instead of adopting a new baseline.
+                            bysha = run(["fetch", "-q", "--depth", "1", "origin",
+                                         first_observed_sha], cwd=tmp)
+                            if bysha.returncode != 0:
+                                raise SyncFatalError(
+                                    "reliable initial snapshot unavailable "
+                                    "(branch moved between ls-remote and fetch); "
+                                    "re-run the sync")
+                            run_checked(["checkout", "-q", "--detach", "FETCH_HEAD"],
+                                        cwd=tmp, stage="git checkout snapshot")
+                            _st, baseline_state, _dt = \
+                                parse_published(os.path.join(tmp, file))
+                            baseline_sha = first_observed_sha
+                            baseline_set = True
+                            print("::warning::config branch advanced before the initial "
+                                  "snapshot; continuing against baseline %s"
+                                  % first_observed_sha[:12])
+                            continue
+                        last_error = "config branch moved between ls-remote and fetch"
+                        continue
+                    status, cur_state, detail = parse_published(os.path.join(tmp, file))
+                    if not baseline_set:
+                        baseline_sha = remote_sha
+                        baseline_state = cur_state
+                        baseline_set = True
+                else:
+                    # Branch provably absent: initialize it. A concurrent
+                    # creation is still protected by the plain push below.
+                    run_checked(["init", "-q", tmp], stage="git init")
+                    run_checked(["remote", "add", "origin", remote_url], cwd=tmp,
+                                stage="git remote add")
+                    run_checked(["checkout", "-q", "-b", branch], cwd=tmp,
+                                stage="git checkout")
+                    status, cur_state, detail = ("missing", None, "config branch does not exist yet")
+                    if not baseline_set:
+                        baseline_sha = ""
+                        baseline_state = None
+                        baseline_set = True
+            except SyncStepError as exc:
+                last_error = str(exc)
+                continue
+            except SyncFatalError as exc:
+                print("::error::%s" % exc)
+                return 1
 
-            if exists:
-                # Fetch the actual branch head and verify it matches what
-                # ls-remote just reported. A fetch failure is a hard error:
-                # it must never silently turn into a fresh history.
-                fet = run(["fetch", "-q", "--depth", "1", "origin",
-                           "refs/heads/%s:refs/heads/work" % branch], cwd=tmp)
-                if fet.returncode != 0:
-                    last_error = sanitize(fet.stderr) or "fetch failed"
-                    continue
-                run(["checkout", "-q", "work"], cwd=tmp)
-                head = run(["rev-parse", "HEAD"], cwd=tmp)
-                if head.returncode != 0:
-                    last_error = sanitize(head.stderr) or "rev-parse failed"
-                    continue
-                if head.stdout.strip() != remote_sha:
-                    last_error = "config branch moved between ls-remote and fetch"
-                    continue
-                status, cur_state, detail = parse_published(os.path.join(tmp, file))
-            else:
-                # Branch provably absent: initialize it. A concurrent creation
-                # is still protected by the plain (non-force) push below.
-                run(["checkout", "-q", "-b", branch], cwd=tmp)
-                status, cur_state, detail = ("missing", None, "config branch does not exist yet")
-                remote_sha = ""
-
-            # 2. Semantic no-op check first: same devices + schema => done,
-            #    remote head and updated_at stay untouched.
+            # 2. Semantic no-op check first: remote equals this sync's target
+            #    => success without touching the remote.
             if status == "valid" and cur_state == desired:
                 print("configuration already current (%s); no publish needed" %
                       (",".join(str(d) for d in desired),))
                 return 0
 
-            # 3. Conflict check: we already raced once (previous push was
-            #    rejected) and the published config semantically changed in
-            #    the meantime => refuse to overwrite the other writer's value.
-            if prev_pushed:
-                if cur_state != prev_state:
-                    print("::error::concurrent update: published device config changed from %s to %s "
-                          "while this sync was running; refusing to overwrite it — re-run the sync"
-                          % (prev_state, cur_state))
-                    return 1
-                # equal state: only unrelated files changed; re-apply below.
+            # 3. Conflict check against the baseline: if the remote config
+            #    changed since our first snapshot and is not our target, we
+            #    must not overwrite the other writer's value.
+            if baseline_set and cur_state != baseline_state:
+                print("::error::concurrent update: published device config changed from %s to %s "
+                      "since this sync started; refusing to overwrite it — re-run the sync"
+                      % (baseline_state, cur_state))
+                return 1
+            # equal state: only unrelated files changed; re-apply below.
 
-            if status == "valid":
-                pass
-            elif exists:
+            if status != "valid" and exists:
                 print("::warning::existing published config needs repair (%s: %s); "
                       "publishing canonical configuration" % (status, detail))
 
             # 4. Write the canonical document on top of the current head and
             #    commit with the fixed bot identity (local repo config only).
-            payload = json.dumps(build_document(devices, now), indent=2, sort_keys=True) + "\n"
-            with open(os.path.join(tmp, file), "w", encoding="utf-8") as fh:
-                fh.write(payload)
-            run(["add", "--", file], cwd=tmp)
-            added = run(["diff", "--cached", "--quiet"], cwd=tmp)
-            if added.returncode == 0:
-                print("no change to publish; configuration already current")
-                return 0
-            run(["config", "user.name", BOT_NAME], cwd=tmp)
-            run(["config", "user.email", BOT_EMAIL], cwd=tmp)
-            commit = run(["commit", "-q", "-m",
-                          "ci: update %s (%d device(s))" % (file, len(devices))], cwd=tmp)
-            if commit.returncode != 0:
-                last_error = sanitize(commit.stderr) or "commit failed"
+            try:
+                payload = json.dumps(build_document(devices, now),
+                                     indent=2, sort_keys=True) + "\n"
+                with open(os.path.join(tmp, file), "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                run_checked(["add", "--", file], cwd=tmp, stage="git add")
+                added = run(["diff", "--cached", "--quiet"], cwd=tmp)
+                if added.returncode == 0:
+                    print("no change to publish; configuration already current")
+                    return 0
+                if added.returncode != 1:
+                    raise SyncStepError("git diff",
+                                        sanitize(added.stderr) or "rc=%d" % added.returncode)
+                run_checked(["config", "user.name", BOT_NAME], cwd=tmp, stage="git config")
+                run_checked(["config", "user.email", BOT_EMAIL], cwd=tmp, stage="git config")
+                commit = run(["commit", "-q", "-m",
+                              "ci: update %s (%d device(s))" % (file, len(devices))], cwd=tmp)
+                if commit.returncode != 0:
+                    raise SyncStepError("git commit",
+                                        sanitize(commit.stderr) or "rc=%d" % commit.returncode)
+            except SyncStepError as exc:
+                last_error = str(exc)
                 continue
 
             # 5. Plain push: fast-forward when possible, refuses to create a
@@ -250,8 +331,6 @@ def sync_publish(raw, *, token, remote_url, branch="ci-config",
             if push.returncode == 0:
                 print("published %s on %s: %s" % (file, branch, ",".join(str(d) for d in devices)))
                 return 0
-            prev_pushed = True
-            prev_state = cur_state
             combined = (push.stdout or "") + (push.stderr or "")
             if "non-fast-forward" in combined or "fetch first" in combined:
                 last_error = "config branch advanced concurrently; re-evaluating"
