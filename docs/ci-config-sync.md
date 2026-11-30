@@ -23,17 +23,34 @@ Settings -> Secrets and variables -> Actions -> Variables).
 
 ## First-time deployment order
 
-The change is split into two independently deployable commits so the consumer
-is never switched on before a first valid snapshot exists:
+The change is split into two independently deployable commit groups so the
+consumer is never switched on before a first valid snapshot exists. The
+initial delivery (commits `e572e779`, `3cfa363c`, `462548b6`) must be merged
+together with the follow-up hardening commits listed below — the earlier
+sync-side commit alone is NOT safe to deploy on its own.
 
-1. Merge commit 1 (`Sync CI config` workflow + `sync_ci_config.py` scripts).
-   Nothing consumes the snapshot yet.
+- Group 1 (sync side): initial commit `e572e779` **plus** the follow-up commit
+  "[CI] Harden config sync publisher against concurrent branch loss" (rewrite
+  of `.github/scripts/sync_ci_config.py` + new `.github/scripts/ci_config_sync.py`).
+  Files in this group: `.github/workflows/sync_ci_config.yml`,
+  `.github/scripts/sync_ci_config.py`, `.github/scripts/ci_config_sync.py`.
+  Nothing consumes the snapshot yet.
+- Group 2 (consumer side): initial commit `3cfa363c` **plus** the follow-up
+  commit "[CI] Pin config fetch source to the official ci-config snapshot"
+  (rewrite of `.github/scripts/fetch_a3_devices.sh` + new
+  `.github/scripts/a3_config_fetch.sh`). Files in this group:
+  `.github/workflows/ci_cd.yml`, `.github/scripts/fetch_a3_devices.sh`,
+  `.github/scripts/a3_config_fetch.sh`, `.github/scripts/validate_a3_devices.py`.
+
+Deployment:
+
+1. Merge group 1. Nothing consumes the snapshot yet.
 2. Ensure the repository variable `A3_CI_DEVICE_LIST` is set, then run
    `Sync CI config` once on the default branch: this creates the `ci-config`
    branch and publishes the first `a3-devices.json`.
 3. Verify the `ci-config` branch and `a3-devices.json` exist and are publicly
    readable.
-4. Merge commit 2 (the `ci_cd.yml` consumer change + fetch/validate scripts).
+4. Merge group 2 (the `ci_cd.yml` consumer change + fetch/validate scripts).
 5. Run one manual CI job and one fork PR CI job; both must log the same
    config source, SHA and device list.
 
@@ -51,13 +68,23 @@ New jobs use the new snapshot; in-flight jobs keep the snapshot they fetched.
 ## Required settings
 
 - The `Sync CI config` workflow needs `contents: write` (declared in the
-  workflow file, scoped to that workflow only).
+  workflow file, scoped to the sync job only).
 - Production sync runs only when `github.repository == tile-ai/tilelang-ascend`
   and the ref is `refs/heads/ascendc_pto`; keep that branch as the default
   branch (it currently is), or update both guards together if the default
   changes.
-- No PAT, no server-side device list, no runner restart, no branch protection
-  changes are required.
+- Sync commits are authored by the fixed bot identity
+  `tilelang-ci-config-sync[bot] <tilelang-ci-config-sync[bot]@users.noreply.github.com>`,
+  set locally in the temporary repository by the script itself; no global git
+  identity, PAT or ambient environment is required.
+- Branch protection: this assumes the existing protection rules on
+  `ci-config` allow the workflow token to push. If protection rejects the
+  push, the sync fails loudly and leaves the previous snapshot intact — the
+  tool never weakens or bypasses protection rules.
+- The fetch consumer reads the fixed source `tile-ai/tilelang-ascend` ->
+  `ci-config` -> `a3-devices.json` via the official GitHub endpoints only;
+  no environment variable can redirect it.
+- No PAT, no server-side device list, no runner restart are required.
 
 ## Rollback
 
@@ -65,10 +92,11 @@ To revert the published device list, restore the previous value of
 `A3_CI_DEVICE_LIST` in the web UI and run `Sync CI config` again. If the last
 published file is broken (should not happen: a failed sync never overwrites
 it), re-run the sync with a corrected variable; the previous snapshot on
-`ci-config` remains intact until a successful publish.
+`ci-config` remains intact until a successful publish. A same-value resync is
+a no-op: it does not create a commit and keeps the previous `updated_at`.
 
-To roll back the consumer change itself, revert commit 2 (the `ci_cd.yml`
+To roll back the consumer change itself, revert group 2 (the `ci_cd.yml`
 change + fetch/validate scripts) in a normal PR; the snapshot on `ci-config`
-is unaffected. In an emergency, revert commit 2 first — do not "disable" the
+is unaffected. In an emergency, revert group 2 first — do not "disable" the
 feature by setting an invalid device list, because a failed fetch fails every
 A3 job before tests start.
