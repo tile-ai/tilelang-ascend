@@ -228,19 +228,24 @@ def sync_publish(raw, *, token, remote_url, branch="ci-config",
                     if head.returncode != 0:
                         raise SyncStepError("git rev-parse",
                                             sanitize(head.stderr) or "rc=%d" % head.returncode)
-                    if head.stdout.strip() != remote_sha:
-                        if not baseline_set:
-                            # The branch advanced before we could snapshot the
-                            # first observed head. Try to snapshot that exact
-                            # SHA; if that is impossible, fail and ask for a
-                            # re-run instead of adopting a new baseline.
+                    head_sha = head.stdout.strip()
+                    consistent = head_sha == remote_sha
+                    if not baseline_set:
+                        if not first_observed_sha:
+                            raise SyncFatalError(
+                                "reliable initial snapshot unavailable "
+                                "(no first-observed SHA); re-run the sync")
+                        if not consistent or remote_sha != first_observed_sha:
+                            # The first observed head can no longer be adopted:
+                            # snapshot that exact SHA as the immutable baseline,
+                            # or fail asking for a re-run. A later-observed head
+                            # must never silently replace the first one.
                             bysha = run(["fetch", "-q", "--depth", "1", "origin",
                                          first_observed_sha], cwd=tmp)
                             if bysha.returncode != 0:
                                 raise SyncFatalError(
-                                    "reliable initial snapshot unavailable "
-                                    "(branch moved between ls-remote and fetch); "
-                                    "re-run the sync")
+                                    "reliable initial snapshot unavailable (branch advanced "
+                                    "before the initial snapshot could be taken); re-run the sync")
                             run_checked(["checkout", "-q", "--detach", "FETCH_HEAD"],
                                         cwd=tmp, stage="git checkout snapshot")
                             _st, baseline_state, _dt = \
@@ -251,6 +256,8 @@ def sync_publish(raw, *, token, remote_url, branch="ci-config",
                                   "snapshot; continuing against baseline %s"
                                   % first_observed_sha[:12])
                             continue
+                    if not consistent:
+                        # baseline already established; transient mid-attempt move
                         last_error = "config branch moved between ls-remote and fetch"
                         continue
                     status, cur_state, detail = parse_published(os.path.join(tmp, file))
@@ -272,6 +279,14 @@ def sync_publish(raw, *, token, remote_url, branch="ci-config",
                         baseline_state = None
                         baseline_set = True
             except SyncStepError as exc:
+                # Once a remote state has been observed but the baseline has not
+                # yet been established, any step failure is fatal: retrying
+                # could silently adopt a later (concurrently changed) head as
+                # the baseline and overwrite the other writer's value.
+                if first_observed_sha is not None and not baseline_set:
+                    print("::error::reliable initial snapshot could not be established "
+                          "(%s); re-run the sync" % exc)
+                    return 1
                 last_error = str(exc)
                 continue
             except SyncFatalError as exc:
