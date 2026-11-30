@@ -13,25 +13,6 @@ SCRIPTS="$ROOT/.github/scripts"
 LOG="$VERIFY_DIR/verification.log"
 WORK="$(mktemp -d)"
 MOCK_PID=""; MOCK_PID2=""; MOCK_PID3=""; STUB_PID=""; STUB_PID2=""
-# Terminate-and-await for processes started by this script only. Uses a
-# bounded kill/poll loop instead of the wait builtin: under some shells the
-# wait builtin never returns when SIGCHLD delivery is delayed, and this suite
-# must not hang on its own mock cleanup.
-stop_child() { # pid
-  local pid="$1" i
-  [ -n "$pid" ] || return 0
-  kill "$pid" 2>/dev/null || true
-  for i in $(seq 1 50); do
-    kill -0 "$pid" 2>/dev/null || return 0
-    sleep 0.1
-  done
-  kill -9 "$pid" 2>/dev/null || true
-  for i in $(seq 1 20); do
-    kill -0 "$pid" 2>/dev/null || return 0
-    sleep 0.1
-  done
-  return 0
-}
 cleanup() {
   stop_child "$MOCK_PID"
   stop_child "$MOCK_PID2"
@@ -48,38 +29,16 @@ check() {
 : > "$LOG"
 PY="python3"
 
-wait_http() { # $1=portfile $2=probe-path
-  local i p=""
-  for i in $(seq 1 40); do
-    [ -s "$1" ] && p="$(cat "$1")"
-    if [ -n "$p" ] && curl -fsSL -o /dev/null "http://127.0.0.1:${p}$2" 2>/dev/null; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  return 1
-}
+# shared service/cleanup helpers (stop_child, start_stub, wait_http)
+. "$VERIFY_DIR/harness_helpers.sh"
 
 echo "=== 0a. unrelated stub services occupy the legacy fixed ports ===" | tee -a "$LOG"
 # These stubs stand in for unrelated test services. They are started BY this
 # script (so they may be stopped by it) and must survive the whole suite:
-# the suite must never kill or rely on fixed ports.
-stub() {
-  "$PY" -c '
-import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
-class H(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
-    def log_message(self, *a): pass
-try:
-    HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
-except OSError:
-    pass
-' "$1"
-}
-stub 38129 & STUB_PID=$!
-stub 38130 & STUB_PID2=$!
+# the suite must never kill or rely on fixed ports. start_stub exec's into
+# python, so STUB_PID is the service pid itself.
+start_stub 38129 & STUB_PID=$!
+start_stub 38130 & STUB_PID2=$!
 
 echo "=== 0. syntax and no-backdoor static checks ===" | tee -a "$LOG"
 $PY -c 'import yaml,sys
@@ -142,6 +101,10 @@ check "malformed json fails" "$(val_bad '{not json' && echo ok || echo FAIL)"
 check "non-dict fails" "$(val_bad '[0,1]' && echo ok || echo FAIL)"
 check "empty list fails" "$(val_bad '{"schema_version":1,"a3_devices":[]}' && echo ok || echo FAIL)"
 check "newline injection fails" "$(val_bad '{"schema_version":1,"a3_devices":["0\n1"]}' && echo ok || echo FAIL)"
+
+echo "=== 0c. harness cleanup & reaping regressions (cleanup_eof_tests.py) ===" | tee -a "$LOG"
+$PY "$VERIFY_DIR/cleanup_eof_tests.py" 2>&1 | tee -a "$LOG"
+check "harness cleanup/reaping regressions" "$(grep -q 'CLEANUP TESTS: pass=.*fail=0' "$LOG" && echo ok || echo FAIL)"
 
 echo "=== 1. sync publish regressions (sync_tests.py) ===" | tee -a "$LOG"
 $PY "$VERIFY_DIR/sync_tests.py" 2>&1 | tee -a "$LOG" >/dev/null
@@ -364,7 +327,7 @@ if grep -q 'vars.A3_CI_DEVICE_LIST' "$ROOT/.github/workflows/ci_cd.yml"; then ch
 grep -q 'bash .github/scripts/fetch_a3_devices.sh' "$ROOT/.github/workflows/ci_cd.yml" && check "fetch script wired" ok || check "fetch script wired" FAIL
 grep -q 'not an A3 runner' "$ROOT/.github/workflows/ci_cd.yml" && check "non-A3 no-request path present" ok || check "non-A3 no-request path present" FAIL
 if grep -q 'pull_request_target' "$ROOT/.github/workflows/ci_cd.yml"; then check "no PR code execution via pull_request_target" FAIL; else check "no PR code execution via pull_request_target" ok; fi
-if grep -nE 'fuser[[:space:]]+-[k]|pkil[l]' "$VERIFY_DIR/run_local_verification.sh"; then
+if grep -nE 'fuser[[:space:]]+-[k]|pkil[l]' "$VERIFY_DIR/run_local_verification.sh" "$VERIFY_DIR/harness_helpers.sh" "$VERIFY_DIR/cleanup_eof_tests.py"; then
   check "no process-killing calls in verify suite" FAIL
 else
   check "no process-killing calls in verify suite" ok
