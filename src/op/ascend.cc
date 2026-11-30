@@ -86,8 +86,6 @@ AscendCopy::AscendCopy(Array<PrimExpr> args, BufferMap vmap) : args_(args) {
   if (args.size() >= 9) {
     realN = args[8];
   }
-  // Per-tensor dequant scale for the quantized L0C->GM epilogue. Absent for
-  // every existing caller; defined only when T.copy was given scale=...
   if (args.size() >= 10) {
     deqScale = args[9];
   }
@@ -531,10 +529,8 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                << ", dst = " << dst.scope();
   }
 
-  // The per-tensor dequant scale is a Fixpipe-side quantization knob: it only
-  // exists on the L0C->GM epilogue. Reject it everywhere else loudly rather
-  // than silently dropping the scale (a caller who quantizes UB->GM would get
-  // unquantized output and never notice).
+  // The scale is a Fixpipe-side knob; reject it on any other scope pair
+  // rather than silently dropping it.
   if (deqScale.defined() && !config.l0c2gm) {
     LOG(FATAL) << "scale is only supported on wmma.accumulator -> global "
                   "copies, got src = "
@@ -865,10 +861,6 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     // relu flag among them). The ascendc codegen picks it up off the end and
     // emits it in the position the C++ helper expects.
     new_args.push_back(unitFlag);
-    // The dequant scale rides behind unitFlag (same tail-append contract):
-    // absent for every unquantized copy, present only for the quantized
-    // epilogue. The ascendc codegen emits it after unitFlag; the PTO codegen
-    // ignores it (pto has no fixpipe quantization path).
     if (deqScale.defined()) {
       new_args.push_back(deqScale);
     }

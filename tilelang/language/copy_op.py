@@ -306,24 +306,19 @@ def npu_copy_v2(
             epilogue without the manual UB dequant round-trip). None -> plain
             copy, byte-identical to before. Only valid on
             ``wmma.accumulator -> global`` copies of a RowMajor GM output;
-            supported (accumulator, output) dtype pairs follow the A2 fixpipe
-            quant-mode matrix: float32 -> int8/uint8 (quantize), int32 ->
-            int8/uint8 (quantize), int32 -> float16 (dequantize).
+            supported (accumulator, output) dtype pairs: float32 -> int8/uint8
+            (quantize), int32 -> int8/uint8 (quantize), int32 -> float16
+            (dequantize).
 
-            Measured A2 hardware contract (verified bit-exact on NPU):
-            the effective scale is taken at half precision (the deq multiply
-            rides a half-precision channel), and 8-bit outputs follow
-            UNSIGNED saturation: ``sat_u8(rint(acc * fp16(scale)))`` --
-            negative products clamp to 0 and values >= 256 saturate at 255,
-            with the bits stored raw into the 8-bit container (an int8 output
-            therefore carries uint8 semantics; signed int8 quantization is
-            not what this hardware path computes). The int32 -> float16 mode
-            dequantizes signed: ``half(acc * fp16(scale))``. When comparing
-            against a reference, allow +/-1 on 8-bit outputs around rounding
-            boundaries: exact ties and power-of-two scales take internal
-            normalisation paths whose tie handling differs (tie values may
-            round down). Ignored by the pto target (it has no fixpipe
-            quantization path). Per-channel granularity is not supported yet.
+            A2 hardware behaviour: the effective scale is taken at half
+            precision, and 8-bit outputs follow UNSIGNED saturation --
+            ``sat_u8(rint(acc * fp16(scale)))``: negative products clamp to 0,
+            values >= 256 saturate at 255, and the bits are stored raw into the
+            container (an int8 output therefore carries uint8 semantics).
+            int32 -> float16 dequantizes signed: ``half(acc * fp16(scale))``.
+            Allow +/-1 on 8-bit outputs around rounding boundaries when
+            comparing against a reference. Ignored by the pto target.
+            Per-channel granularity is not supported yet.
 
     Raises:
         TypeError: If copy extents cannot be deduced from arguments
@@ -337,11 +332,7 @@ def npu_copy_v2(
         else:
             ir.assert_structural_equal(src.shape, dst.shape)
 
-    # The per-tensor quantized epilogue is a Fixpipe-side hardware path: the
-    # (accumulator, output) dtype pair must be one the A2 fixpipe quant-mode
-    # matrix covers, and the scale must be a compile-time float. Validate
-    # before src/dst are rebased to region calls below, while the raw
-    # Buffer/BufferLoad forms are still at hand.
+    # Validate before src/dst are rebased to region calls below.
     if scale is not None:
 
         def _buf_dtype(data):
