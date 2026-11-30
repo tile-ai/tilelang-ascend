@@ -1,3 +1,4 @@
+=== 0a. unrelated stub services occupy the legacy fixed ports ===
 === 0. syntax and no-backdoor static checks ===
 PASS: workflow YAML syntax
 PASS: fetch entry bash syntax
@@ -10,6 +11,26 @@ PASS: sync entry pins production target
 PASS: sync entry: missing token rejected
 PASS: sync entry: empty variable rejected
 PASS: sync entry: invalid variable rejected
+=== 0b. validate_a3_devices.py strict schema ===
+PASS: schema 1 valid, order preserved
+PASS: schema 1 valid single device
+PASS: missing schema_version rejected
+PASS: schema_version 99 rejected
+PASS: schema_version true rejected
+PASS: schema_version "1" rejected
+PASS: schema_version 1.0 rejected
+PASS: schema_version null rejected
+PASS: empty raw fails
+PASS: non-numeric fails
+PASS: negative fails
+PASS: float fails
+PASS: bool fails
+PASS: duplicate fails
+PASS: missing field fails
+PASS: malformed json fails
+PASS: non-dict fails
+PASS: empty list fails
+PASS: newline injection fails
 === 1. sync publish regressions (sync_tests.py) ===
 PASS: first create exits 0 [published a3-devices.json on ci-config: 0,1,2]
 PASS: first create: branch exists
@@ -27,7 +48,7 @@ PASS: fetch failure: keep.txt unchanged
 PASS: ls-remote failure exits nonzero
 PASS: ls-remote failure: no branch created
 PASS: create race: conflict exit
-PASS: create race: conflict message [::error::concurrent update: published device config changed from None to (7,) while this sync was running; refusing to overwrite it — re-run the sync]
+PASS: create race: conflict message [::error::concurrent update: published device config changed from None to (7,) since this sync started; refusing to overwrite it — re-run the sync]
 PASS: create race: competing history intact
 PASS: create race: competing devices intact
 PASS: create race same value: no-op success [configuration already current (2,3); no publish needed]
@@ -37,6 +58,25 @@ PASS: mid-run config change: conflict exit
 PASS: mid-run config change: conflict message
 PASS: mid-run config change: other writer preserved
 PASS: mid-run config change: devices preserved
+PASS: early-window race: conflict exit
+PASS: early-window race: conflict message [::error::concurrent update: published device config changed from (0,) to (7,) since this sync started; refusing to overwrite it — re-run the sync]
+PASS: early-window race: competitor SHA intact
+PASS: early-window race: competitor devices intact
+PASS: early-window race (unadvertised SHA): nonzero exit
+PASS: early-window race (unadvertised SHA): asks to re-run
+PASS: early-window race (unadvertised SHA): competitor SHA intact
+PASS: early-window race (unadvertised SHA): devices intact
+PASS: git add failure: nonzero exit
+PASS: git add failure: error names the stage [::error::failed to publish a3-devices.json: git add: fatal: index.lock exists]
+PASS: git add failure: does not claim success
+PASS: git add failure: remote SHA unchanged
+PASS: git add failure: devices unchanged
+PASS: git config failure: nonzero exit
+PASS: git config failure: remote unchanged
+PASS: git checkout failure: nonzero exit
+PASS: git checkout failure: remote unchanged
+PASS: git diff failure: nonzero exit
+PASS: git diff failure: remote unchanged
 PASS: unrelated concurrent change: re-applied, exit 0 [published a3-devices.json on ci-config: 2]
 PASS: unrelated concurrent change: devices applied
 PASS: unrelated concurrent change: noise.txt kept
@@ -44,7 +84,7 @@ PASS: unrelated concurrent change: full history kept
 PASS: same value over time: exit 0
 PASS: same value over time: reports no-op
 PASS: same value over time: HEAD unchanged
-PASS: same value over time: updated_at unchanged [2026-11-30T04:40:53+00:00 vs 2026-11-30T04:40:53+00:00]
+PASS: same value over time: updated_at unchanged [2026-11-30T08:05:49+00:00 vs 2026-11-30T08:05:49+00:00]
 PASS: 00,01 normalizes to 0,1: no-op
 PASS: 0,00 duplicate rejected
 PASS: actual change: publishes
@@ -60,7 +100,7 @@ PASS: empty variable rejected, no write
 PASS: invalid token rejected, no write
 PASS: leading-zero duplicate rejected, no write
 PASS: temporary sync directories cleaned up
-SYNC TESTS: pass=49 fail=0
+SYNC TESTS: pass=68 fail=0
 PASS: sync publish regression driver
 === 2. fetch lib (a3_config_fetch.sh) via local http mock ===
 PASS: seed publish via library
@@ -73,13 +113,18 @@ PASS: missing file error message
 PASS: HTTP 500 on raw file fails
 PASS: HTTP 500 error message
 PASS: oversized file fails
+PASS: lib rejects schema_version 99
+PASS: lib writes no devices on schema 99
 PASS: unreachable raw source fails
-=== 3. production fetch entry: source cannot be redirected ===
+=== 3. production fetch entry: fixed source + strict schema ===
 PASS: production entry exits 0 despite hostile env
 PASS: production entry outputs published devices
 PASS: every request hit the official hosts
 PASS: no request to redirected host
 PASS: token only sent to API host
+PASS: production entry rejects schema 99 (nonzero)
+PASS: production entry writes no devices on schema 99
+PASS: production entry error names validation
 === 4. ci_cd.yml checks ===
 PASS: fetch step inner shell syntax + no trigger gate
 PASS: build step outer shell + docker argv
@@ -89,5 +134,9 @@ PASS: no vars injection in ci_cd
 PASS: fetch script wired
 PASS: non-A3 no-request path present
 PASS: no PR code execution via pull_request_target
+PASS: no process-killing calls in verify suite
+=== 5. legacy-port stub services survived the whole suite ===
+PASS: unrelated service on legacy port 38129 alive
+PASS: unrelated service on legacy port 38130 alive
 
-RESULT: pass=36 fail=0
+RESULT: pass=63 fail=0

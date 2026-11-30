@@ -244,6 +244,90 @@ def main():
         check("mid-run config change: other writer preserved", branch_sha(b4) == advanced["sha"])
         check("mid-run config change: devices preserved", published_devices(b4) == (8,))
 
+        # New: race injected BETWEEN the first ls-remote and the fetch.
+        # The first observed SHA (with devices 0) must remain the baseline;
+        # a concurrent publish of 7 must never be overwritten by our 1.
+        bare_ab = new_bare(root)
+        git_run(["config", "uploadpack.allowReachableSHA1InWant", "true"], bare=bare_ab)
+        sync("0", bare_ab)
+        raced = {}
+
+        def race_early():
+            raced["sha"] = make_commit_on(bare_ab, devices=(7,), msg="concurrent 7")
+
+        rc, out = sync("1", bare_ab, retries=4,
+                       ps=wrap(lambda a: any(x == "fetch" for x in a), race_early)[0])
+        check("early-window race: conflict exit", rc == 1)
+        check("early-window race: conflict message", "concurrent update" in out,
+              out.strip().splitlines()[-1] if out.strip() else "")
+        check("early-window race: competitor SHA intact", branch_sha(bare_ab) == raced["sha"])
+        check("early-window race: competitor devices intact", published_devices(bare_ab) == (7,))
+
+        # Same window, but the server cannot serve the exact first SHA:
+        # must fail with an explicit re-run request, never adopt a new baseline.
+        bare_au = new_bare(root)
+        sync("0", bare_au)
+        raced2 = {}
+
+        def race_early_unadv():
+            raced2["sha"] = make_commit_on(bare_au, devices=(7,), msg="concurrent 7u")
+
+        rc, out = sync("1", bare_au, retries=3,
+                       ps=wrap(lambda a: any(x == "fetch" for x in a), race_early_unadv)[0])
+        check("early-window race (unadvertised SHA): nonzero exit", rc == 1)
+        check("early-window race (unadvertised SHA): asks to re-run", "re-run the sync" in out)
+        check("early-window race (unadvertised SHA): competitor SHA intact",
+              branch_sha(bare_au) == raced2["sha"])
+        check("early-window race (unadvertised SHA): devices intact",
+              published_devices(bare_au) == (7,))
+
+        # New: failing git subcommands must not masquerade as success.
+        def is_add(argv):
+            for i, a in enumerate(argv):
+                if a == "add" and (i == 0 or argv[i - 1] != "remote"):
+                    return True
+            return False
+
+        bare_gf = new_bare(root)
+        sync("0", bare_gf)
+        before_gf = branch_sha(bare_gf)
+        rc, out = sync("1", bare_gf, retries=2,
+                       ps=fail_runner(is_add, rc=128, err="fatal: index.lock exists"))
+        check("git add failure: nonzero exit", rc == 1)
+        check("git add failure: error names the stage", "git add" in out,
+              out.strip().splitlines()[-1] if out.strip() else "")
+        check("git add failure: does not claim success", "no change to publish" not in out and
+              "published" not in out)
+        check("git add failure: remote SHA unchanged", branch_sha(bare_gf) == before_gf)
+        check("git add failure: devices unchanged", published_devices(bare_gf) == (0,))
+
+        bare_go = new_bare(root)
+        sync("0", bare_go)
+        before_go = branch_sha(bare_go)
+        rc, out = sync("1", bare_go, retries=2,
+                       ps=fail_runner(lambda a: any(x == "config" for x in a),
+                                      rc=128, err="cannot lock config"))
+        check("git config failure: nonzero exit", rc == 1)
+        check("git config failure: remote unchanged", branch_sha(bare_go) == before_go)
+
+        bare_gc = new_bare(root)
+        sync("0", bare_gc)
+        before_gc = branch_sha(bare_gc)
+        rc, out = sync("1", bare_gc, retries=2,
+                       ps=fail_runner(lambda a: any(x == "checkout" for x in a),
+                                      rc=128, err="checkout refused"))
+        check("git checkout failure: nonzero exit", rc == 1)
+        check("git checkout failure: remote unchanged", branch_sha(bare_gc) == before_gc)
+
+        bare_gd = new_bare(root)
+        sync("0", bare_gd)
+        before_gd = branch_sha(bare_gd)
+        rc, out = sync("1", bare_gd, retries=2,
+                       ps=fail_runner(lambda a: any(x == "diff" for x in a),
+                                      rc=128, err="diff index failure"))
+        check("git diff failure: nonzero exit", rc == 1)
+        check("git diff failure: remote unchanged", branch_sha(bare_gd) == before_gd)
+
         b5 = new_bare(root)
         sync("0", b5)
         base5 = branch_sha(b5)

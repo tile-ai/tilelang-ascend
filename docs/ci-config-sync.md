@@ -14,6 +14,10 @@ Settings -> Secrets and variables -> Actions -> Variables).
    `a3-devices.json` on the `ci-config` branch. It only runs on the trusted
    default branch `ascendc_pto` of `tile-ai/tilelang-ascend`, on GitHub-hosted
    runners, and never executes PR code. No server login, no runner restart.
+   The first reliably observed remote snapshot (SHA + config) is the baseline
+   of the whole run: if another sync publishes concurrently, the run either
+   reports a conflict (config value changed) or re-applies on top of
+   unrelated-file-only changes — it never overwrites the other task's value.
 3. CI jobs (manual `workflow_dispatch`, scheduled, and fork PRs) all fetch the
    same snapshot: they resolve the `ci-config` branch head SHA once, read
    `a3-devices.json` at that SHA, and use that device list for the whole job.
@@ -30,17 +34,20 @@ together with the follow-up hardening commits listed below — the earlier
 sync-side commit alone is NOT safe to deploy on its own.
 
 - Group 1 (sync side): initial commit `e572e779` **plus** the follow-up commit
-  "[CI] Harden config sync publisher against concurrent branch loss" (rewrite
-  of `.github/scripts/sync_ci_config.py` + new `.github/scripts/ci_config_sync.py`).
-  Files in this group: `.github/workflows/sync_ci_config.yml`,
-  `.github/scripts/sync_ci_config.py`, `.github/scripts/ci_config_sync.py`.
-  Nothing consumes the snapshot yet.
+  "[CI] Harden config sync publisher against concurrent branch loss"
+  (`faabb20d`: first-guard version — NOT sufficient alone) **plus** the commit
+  "[CI] Keep initial snapshot baseline across concurrent config updates"
+  (final sync-side fixes: first-observed-snapshot baseline and exit-code
+  checking of every git subcommand). Files in this group:
+  `.github/workflows/sync_ci_config.yml`, `.github/scripts/sync_ci_config.py`,
+  `.github/scripts/ci_config_sync.py`. Nothing consumes the snapshot yet.
 - Group 2 (consumer side): initial commit `3cfa363c` **plus** the follow-up
   commit "[CI] Pin config fetch source to the official ci-config snapshot"
-  (rewrite of `.github/scripts/fetch_a3_devices.sh` + new
-  `.github/scripts/a3_config_fetch.sh`). Files in this group:
-  `.github/workflows/ci_cd.yml`, `.github/scripts/fetch_a3_devices.sh`,
-  `.github/scripts/a3_config_fetch.sh`, `.github/scripts/validate_a3_devices.py`.
+  **plus** the commit "[CI] Enforce strict schema_version in the config
+  validator" (consumers reject any schema_version other than the plain integer
+  1). Files in this group: `.github/workflows/ci_cd.yml`,
+  `.github/scripts/fetch_a3_devices.sh`, `.github/scripts/a3_config_fetch.sh`,
+  `.github/scripts/validate_a3_devices.py`.
 
 Deployment:
 
@@ -84,6 +91,10 @@ New jobs use the new snapshot; in-flight jobs keep the snapshot they fetched.
 - The fetch consumer reads the fixed source `tile-ai/tilelang-ascend` ->
   `ci-config` -> `a3-devices.json` via the official GitHub endpoints only;
   no environment variable can redirect it.
+- Published snapshots must carry `schema_version: 1` (plain JSON integer).
+  Consumers reject missing, unknown, boolean, string or float versions before
+  tests start; the sync publisher repairs/migrates non-conforming documents
+  instead of treating them as current.
 - No PAT, no server-side device list, no runner restart are required.
 
 ## Rollback
