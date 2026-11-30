@@ -366,11 +366,20 @@ def _gemm_v0_quant_kernel(M, N, K, block_M, block_N, K_L1, in_dtype="int8", acc_
     return main
 
 
+def _deq_scale_reg(scale):
+    # The deq scale register keeps the fp32 exponent and rounds the mantissa
+    # to 11 significant bits (round-to-nearest); it is not an fp16 conversion.
+    bits = torch.tensor(scale, dtype=torch.float32).view(torch.int32).to(torch.int64)
+    rounded = bits + 0xFFF + ((bits >> 13) & 1)
+    reg = (rounded & ~0x1FFF).to(torch.int32)
+    return reg.view(torch.float32).item()
+
+
 def _quant_ref(acc_f32, scale, out_dtype):
-    # A2 fixpipe contract: effective scale at half precision, 8-bit outputs
-    # unsigned-saturate, int32 -> half dequantizes signed (see T.copy docstring).
-    scale_h = torch.tensor(scale, dtype=torch.float32).to(torch.float16).to(torch.float32)
-    x = acc_f32 * scale_h
+    # A2 fixpipe contract: 8-bit outputs unsigned-saturate, int32 -> half
+    # dequantizes signed, and the scale rides the register format above
+    # (see T.copy docstring).
+    x = acc_f32 * _deq_scale_reg(scale)
     if out_dtype in (torch.int8, torch.uint8):
         return torch.round(x).clamp(0, 255).to(torch.uint8).to(out_dtype)
     return x.to(torch.float16)
@@ -458,6 +467,57 @@ def test_copy_scale_rejects_non_l0c_scope():
 
     with pytest.raises(Exception, match="scale is only supported"):
         _compile(main, "ascendc")
+
+
+def test_gemm_v0_quant_register_scale_format():
+    # Locks the deq scale register format: the fp32 exponent is preserved and
+    # the mantissa rounds to 11 significant bits. An IEEE fp16 conversion
+    # would flush 2**-26 to zero and quantize everything to 0.
+    M = N = K = 128
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), "float16"),
+        B: T.Tensor((K, N), "float16"),
+        C: T.Tensor((M, N), "uint8"),
+    ):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            A_L1 = T.alloc_L1((M, K), "float16")
+            B_L1 = T.alloc_L1((K, N), "float16")
+            C_L0 = T.alloc_L0C((M, N), "float32")
+            with T.Scope("C"):
+                T.copy(A[0, 0], A_L1)
+                T.copy(B[0, 0], B_L1)
+                T.gemm_v0(A_L1, B_L1, C_L0, init=True)
+                T.copy(C_L0, C[0, 0], scale=2.0**-26)
+
+    kernel = _compile(main, "ascendc")
+    a = torch.zeros(M, K, dtype=torch.float16, device="npu")
+    b = torch.zeros(K, N, dtype=torch.float16, device="npu")
+    for i, n in enumerate([1, 2, 4]):
+        a[i, :n] = 16384.0
+        b[:n, i] = 16384.0  # acc[i, i] = 2**28 * n
+    c = torch.zeros(M, N, dtype=torch.uint8, device="npu")
+    kernel(a, b, c)
+    torch.npu.synchronize()
+    got = [c.cpu()[i, i].item() for i in range(3)]
+    assert got == [4, 8, 16], f"expected [4, 8, 16] (fp32-exponent register), got {got}"
+
+
+def test_copy_scale_rejects_negative(capfd):
+    # The deq register packs the fp32 bits via sign-extension; a negative
+    # scale would smear 1s into the control bits. The frontend rejects it.
+    with pytest.raises(Exception, match="diagnostic"):
+        _gemm_v0_quant_kernel(256, 256, 256, 128, 128, 128, "int8", "int32", "int8", -0.5)
+    assert ">= 0" in capfd.readouterr().err
+
+
+def test_gemm_v0_quant_rejected_on_pto():
+    # The pto codegen prefix-matches copy_l0c_to_gm_quant as a plain store
+    # and would silently drop the scale; it must fail loudly instead.
+    program = _gemm_v0_quant_kernel(256, 256, 256, 128, 128, 128, "int8", "int32", "int8", 0.5)
+    with pytest.raises(Exception, match="pto target"):
+        _compile(program, "pto")
 
 
 # ============================================================

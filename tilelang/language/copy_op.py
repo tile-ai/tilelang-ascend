@@ -310,15 +310,18 @@ def npu_copy_v2(
             (quantize), int32 -> int8/uint8 (quantize), int32 -> float16
             (dequantize).
 
-            A2 hardware behaviour: the effective scale is taken at half
-            precision, and 8-bit outputs follow UNSIGNED saturation --
-            ``sat_u8(rint(acc * fp16(scale)))``: negative products clamp to 0,
+            A2 hardware behaviour: the deq scale register keeps the fp32
+            exponent and rounds the mantissa to 11 significant bits (NOT an
+            IEEE fp16 conversion -- extreme scales keep their fp32 range),
+            and 8-bit outputs follow UNSIGNED saturation:
+            ``sat_u8(rint(acc * scale_reg))``: negative products clamp to 0,
             values >= 256 saturate at 255, and the bits are stored raw into the
             container (an int8 output therefore carries uint8 semantics).
-            int32 -> float16 dequantizes signed: ``half(acc * fp16(scale))``.
+            int32 -> float16 dequantizes signed: ``half(acc * scale_reg)``.
             Allow +/-1 on 8-bit outputs around rounding boundaries when
-            comparing against a reference. Ignored by the pto target.
-            Per-channel granularity is not supported yet.
+            comparing against a reference. Rejected by the pto target (it
+            has no fixpipe quantization path). Per-channel granularity is
+            not supported yet. Scale must be >= 0.
 
     Raises:
         TypeError: If copy extents cannot be deduced from arguments
@@ -440,6 +443,14 @@ def npu_copy_v2(
                 copy_args.append(_as_expr(real_n) if real_n is not None else tir.IntImm("int32", 0))
         if scale is not None:
             if isinstance(scale, (int, float)):
+                if scale < 0:
+                    # catlass packs the fp32 bits via sign-extended int32 -> uint64,
+                    # so a negative scale smears 1s into the deq register's control
+                    # bits and flips the quantizer to signed mode. The quantize
+                    # semantics (sat_u8) are only defined for scale >= 0.
+                    raise ValueError(
+                        "copy scale must be >= 0: the fixpipe quantized epilogue is unsigned-saturating and a negative scale has no defined meaning"
+                    )
                 copy_args.append(tir.FloatImm("float32", float(scale)))
             else:
                 raise TypeError(f"copy scale must be a compile-time float, got {type(scale).__name__}")

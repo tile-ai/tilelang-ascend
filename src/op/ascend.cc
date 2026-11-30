@@ -87,6 +87,12 @@ AscendCopy::AscendCopy(Array<PrimExpr> args, BufferMap vmap) : args_(args) {
     realN = args[8];
   }
   if (args.size() >= 10) {
+    // A negative scale smears 1s into the deq register's control bits
+    // (catlass sign-extends the fp32 bits); reject constant negatives early.
+    if (const auto *scale_imm = args[9].as<FloatImmNode>()) {
+      ICHECK(scale_imm->value >= 0)
+          << "copy scale must be >= 0 (unsigned-saturating quantized epilogue)";
+    }
     deqScale = args[9];
   }
   std::tie(this->src, this->dst) = std::tie(bf[0], bf[1]);
