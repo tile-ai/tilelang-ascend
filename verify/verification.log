@@ -1,0 +1,52 @@
+=== 0. syntax: YAML + shell + python ===
+PASS: workflow YAML syntax
+PASS: fetch script bash syntax
+PASS: python scripts compile
+=== 1. validate_a3_devices.py ===
+PASS: valid order 0,2,1
+PASS: valid single 8
+PASS: empty raw fails
+PASS: non-numeric fails
+PASS: negative fails
+PASS: float fails
+PASS: bool fails
+PASS: duplicate fails
+PASS: missing field fails
+PASS: malformed json fails
+PASS: non-dict fails
+PASS: empty list fails
+PASS: newline injection fails
+=== 2. sync_ci_config.py (local bare) ===
+PASS: invalid input rejected
+PASS: no branch after invalid
+PASS: first sync creates branch
+PASS: published [0,1,2]
+PASS: same value is no-op
+PASS: update keeps unrelated
+PASS: updated to [3,4]
+PASS: leading-zero duplicate rejected
+PASS: leading zero normalizes to 0
+PASS: concurrent syncs both succeed
+PASS: concurrent result is one of the two values
+PASS: concurrent keeps unrelated files
+=== 3. fetch_a3_devices.sh (local http mock) ===
+PASS: fetch logs source + list
+PASS: fetch writes GITHUB_OUTPUT
+PASS: fetch returns published list
+PASS: raw fetch pinned to resolved SHA
+PASS: clean env ignores legacy runner var
+PASS: missing file fails
+PASS: missing file error message
+PASS: HTTP 500 on raw file fails
+PASS: HTTP 500 error message
+PASS: unreachable raw source fails
+=== 4. ci_cd.yml checks ===
+PASS: fetch step inner shell syntax + no trigger gate
+PASS: build step outer shell + docker argv
+PASS: snapshot wired into device list
+PASS: no local override fallback
+PASS: no vars injection in ci_cd
+PASS: fetch script wired
+PASS: non-A3 skip path present
+
+RESULT: pass=45 fail=0
