@@ -552,19 +552,6 @@ jobs:
           rm -rf build build-cache
           echo "Clean completed. Will build from scratch."
 
-      - name: Fetch A3 device config snapshot
-        id: a3-config
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          # 手动、定时与 fork PR 共用同一份已发布配置快照。
-          # A2 及其他非 A3 runner 不请求该配置；获取失败立即停止，不静默回退。
-          if [[ "${RUNNER_NAME:-}" == "ascend_cicd_a3" ]]; then
-            bash .github/scripts/fetch_a3_devices.sh
-          else
-            echo "not an A3 runner; skipping A3 config snapshot"
-          fi
-
       - name: Build and Test in Local Container
         run: |
           # 准备缓存目录
@@ -647,8 +634,9 @@ jobs:
           A3_DEVICE_LIST=""
 
           if [[ "${RUNNER_NAME:-}" == "ascend_cicd_a3" ]]; then
-            # 统一读取配置快照；runner 本地同名变量不再优先，也不回退单卡。
-            A3_DEVICE_LIST="${{ steps.a3-config.outputs.devices }}"
+            # A3 CI runs on a fixed set of devices 8-15; change the list here
+            # only. Validates and multicard-shards exactly as before.
+            A3_DEVICE_LIST="8,9,10,11,12,13,14,15"
             if [[ ! "${A3_DEVICE_LIST}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
               echo "::error::A3_CI_DEVICE_LIST must be a comma-separated list of non-negative integers (e.g. '0,1,2,3')."
               exit 1
