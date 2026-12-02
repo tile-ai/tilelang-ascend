@@ -25,7 +25,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _load_example() -> ModuleType:
+def _load_fused_sigmoid_gating_delta_rule_varlen_example() -> ModuleType:
     source = Path(__file__).with_name("fused_sigmoid_gating_delta_rule_varlen.py")
     spec = importlib.util.spec_from_file_location("_fused_sigmoid_gating_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -46,8 +46,8 @@ def _load_example() -> ModuleType:
 # state against golden(), so this drives it directly. The example's own guard
 # wraps the same call in a thread pool, which only matters when several cases
 # run at once and there is one.
-def test_fused_sigmoid_gating_delta_rule_varlen(isolated_kernel_cache) -> None:
-    example = _load_example()
+def test_fused_sigmoid_gating_delta_rule_varlen_accuracy(isolated_kernel_cache) -> None:
+    example = _load_fused_sigmoid_gating_delta_rule_varlen_example()
 
     # A hundred short sequences of alternating length, which is what makes this
     # the varlen case rather than a padded batch.

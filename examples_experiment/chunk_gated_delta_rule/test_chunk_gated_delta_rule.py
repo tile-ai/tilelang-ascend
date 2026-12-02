@@ -25,7 +25,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _load_example() -> ModuleType:
+def _load_chunk_gated_delta_rule_example() -> ModuleType:
     source = Path(__file__).with_name("chunk_gated_delta_rule.py")
     spec = importlib.util.spec_from_file_location("_chunk_gated_delta_rule_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -46,7 +46,7 @@ def _load_example() -> ModuleType:
 def test_chunk_gated_delta_rule_accuracy(isolated_kernel_cache) -> None:
     import torch
 
-    example = _load_example()
+    example = _load_chunk_gated_delta_rule_example()
 
     # The kernel only takes the varlen layout, so the batch dimension is one and
     # the sequences are concatenated behind cu_seqlens.

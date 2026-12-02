@@ -6,7 +6,7 @@ from types import ModuleType
 import pytest
 
 
-def _load_example() -> ModuleType:
+def _load_moe_token_unpermute_example() -> ModuleType:
     source = Path(__file__).with_name("moe_token_unpermute.py")
     spec = importlib.util.spec_from_file_location("_moe_token_unpermute_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -38,7 +38,7 @@ def _load_example() -> ModuleType:
 def test_unpermute_accuracy(torch_dtype_name, tilelang_dtype) -> None:
     import torch
 
-    example = _load_example()
+    example = _load_moe_token_unpermute_example()
 
     passed = example.test_unpermute_parameterized(pt_dtype=getattr(torch, torch_dtype_name), tl_dtype_str=tilelang_dtype)
 

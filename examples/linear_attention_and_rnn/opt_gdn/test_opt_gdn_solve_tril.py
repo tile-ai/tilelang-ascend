@@ -4,7 +4,7 @@ from pathlib import Path
 from types import ModuleType
 
 
-def _load_example() -> ModuleType:
+def _load_opt_gdn_solve_tril_example() -> ModuleType:
     source = Path(__file__).with_name("opt_gdn_solve_tril.py")
     spec = importlib.util.spec_from_file_location("_opt_gdn_solve_tril_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -25,7 +25,7 @@ def test_opt_gdn_solve_tril_accuracy() -> None:
     import torch
     import torch.nn.functional as F
 
-    example = _load_example()
+    example = _load_opt_gdn_solve_tril_example()
 
     # solve_tril dispatches on the chunk size, and the example drives the 128
     # wide path with a single chunk.

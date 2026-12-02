@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 
-def _run_example(*argv):
+def _run_flash_attn_bhsd_auto_pipeline_h32_d512_example(*argv):
     source = Path(__file__).parent / "auto_pipeline" / "h32_d512.py"
 
     # The example compiles the kernel and compares against the reference under
@@ -29,4 +29,4 @@ def test_flash_attn_bhsd_auto_pipeline_h32_d512_accuracy() -> None:
     # Head count and head dimension are what this variant is tuned for and stay
     # at the example's values; the batch and sequence length come down so that
     # a 512-wide head does not take the device on its own.
-    _run_example("--B", "1", "--S", "1024")
+    _run_flash_attn_bhsd_auto_pipeline_h32_d512_example("--B", "1", "--S", "1024")

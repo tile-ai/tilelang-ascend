@@ -24,7 +24,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _load_example() -> ModuleType:
+def _load_mtgr_ragged_segment_attention_example() -> ModuleType:
     source = Path(__file__).with_name("mtgr_ragged_segment_attention.py")
     spec = importlib.util.spec_from_file_location("_mtgr_ragged_segment_attention_for_test", source)
     if spec is None or spec.loader is None:
@@ -64,4 +64,4 @@ def test_mtgr_ragged_segment_attention_accuracy(case: str, isolated_kernel_cache
     # their tensors without naming one: this example moves each of its own to
     # the accelerator and keeps the mask on the host, so a default would put the
     # two on different devices. The example's __main__ does not set one either.
-    _load_example().test(CONFIGS[case])
+    _load_mtgr_ragged_segment_attention_example().test(CONFIGS[case])

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 
-def _run_example(*argv):
+def _run_flash_attn_bhsd_expert_h16_d128_example(*argv):
     source = Path(__file__).parent / "expert_v1" / "kernel.py"
 
     # The example compiles the kernel and compares against the reference under
@@ -37,7 +37,7 @@ def test_flash_attn_bhsd_expert_h16_d128_accuracy(q_heads: int, kv_heads: int) -
     # own values; the batch shrinks so several of these fit on one device.
     # The second case exercises the grouped path, which is where the expert
     # variant's manual synchronisation has the most to get wrong.
-    _run_example(
+    _run_flash_attn_bhsd_expert_h16_d128_example(
         "--B",
         "1",
         "--S",

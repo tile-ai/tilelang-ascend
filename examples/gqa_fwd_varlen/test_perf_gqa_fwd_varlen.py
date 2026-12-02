@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 
-def _run_example(*argv):
+def _run_perf_gqa_fwd_varlen_example(*argv):
     source = Path(__file__).with_name("perf_gqa_fwd_varlen.py")
 
     # The script is a benchmark, but every shape it benchmarks is compared
@@ -27,4 +27,4 @@ def test_perf_gqa_fwd_varlen_accuracy() -> None:
     # The smallest of the script's presets. The larger ones sweep sequence
     # length to time the kernel, which is not what is being checked here, and
     # they compare the same kernel against the same reference while doing it.
-    _run_example("--preset", "small")
+    _run_perf_gqa_fwd_varlen_example("--preset", "small")

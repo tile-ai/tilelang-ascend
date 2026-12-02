@@ -4,7 +4,7 @@ from pathlib import Path
 from types import ModuleType
 
 
-def _load_example() -> ModuleType:
+def _load_opt_gdn_chunk_scaled_dot_kkt_example() -> ModuleType:
     source = Path(__file__).with_name("opt_gdn_chunk_scaled_dot_kkt.py")
     spec = importlib.util.spec_from_file_location("_opt_gdn_kkt_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -24,7 +24,7 @@ def _load_example() -> ModuleType:
 def test_opt_gdn_chunk_scaled_dot_kkt_accuracy() -> None:
     import torch
 
-    example = _load_example()
+    example = _load_opt_gdn_chunk_scaled_dot_kkt_example()
 
     # The kernel walks CC chunks per iteration, so seq_len is a multiple of
     # chunk far larger than the plain gdn variant uses.

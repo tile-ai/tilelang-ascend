@@ -6,7 +6,7 @@ import pytest
 import torch
 
 
-def _load_example() -> ModuleType:
+def _load_topk_selector_example() -> ModuleType:
     source = Path(__file__).with_name("example_topk_selector.py")
     spec = importlib.util.spec_from_file_location("_example_topk_selector_for_test", source)
     if spec is None or spec.loader is None:
@@ -26,7 +26,7 @@ def _load_example() -> ModuleType:
     ids=["wide_rows_topk2048", "many_rows_topk128"],
 )
 def test_topk_selector_accuracy(batch: int, n: int, top_k: int) -> None:
-    example = _load_example()
+    example = _load_topk_selector_example()
 
     # Both cases are the ones the example runs itself. check_case compares the
     # selected indices against torch.topk and asserts the agreement is above

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 
-def _load_example() -> ModuleType:
+def _load_moe_token_utils_example() -> ModuleType:
     source = Path(__file__).with_name("moe_token_utils.py")
     spec = importlib.util.spec_from_file_location("_moe_token_utils_for_test", source)
     if spec is None or spec.loader is None:
@@ -25,13 +25,13 @@ def _load_example() -> ModuleType:
     [("float32", True), ("float", True), ("float16", False), ("bfloat16", False)],
 )
 def test_is_fp32_dtype(dtype: str, expected: bool) -> None:
-    assert _load_example().is_fp32_dtype(dtype) is expected
+    assert _load_moe_token_utils_example().is_fp32_dtype(dtype) is expected
 
 
 @pytest.mark.parametrize("hidden", [7168, 384])
 def test_auto_tile_h_keeps_hidden_size(hidden: int) -> None:
     # Both of these fit, so the hidden dimension is taken whole.
-    assert _load_example().auto_tile_h(hidden) == hidden
+    assert _load_moe_token_utils_example().auto_tile_h(hidden) == hidden
 
 
 @pytest.mark.parametrize(
@@ -46,7 +46,7 @@ def test_auto_tile_h_keeps_hidden_size(hidden: int) -> None:
 def test_auto_tile_t(tokens: int, cores: int, kwargs: dict, expected: int) -> None:
     # More tokens than cores can cover in one tile picks from the candidates;
     # fewer than one tile's worth collapses to the token count itself.
-    assert _load_example().auto_tile_t(tokens, cores, **kwargs) == expected
+    assert _load_moe_token_utils_example().auto_tile_t(tokens, cores, **kwargs) == expected
 
 
 @pytest.mark.parametrize(
@@ -55,7 +55,7 @@ def test_auto_tile_t(tokens: int, cores: int, kwargs: dict, expected: int) -> No
     ids=["already_long_enough", "padded"],
 )
 def test_pad_first_dim(target: int, expected: tuple) -> None:
-    module = _load_example()
+    module = _load_moe_token_utils_example()
     assert tuple(module.pad_first_dim(torch.zeros(3, 5), target).shape) == expected
 
 
@@ -65,5 +65,5 @@ def test_pad_first_dim(target: int, expected: tuple) -> None:
     ids=["already_wide_enough", "padded"],
 )
 def test_pad_last_dim(target: int, expected: tuple) -> None:
-    module = _load_example()
+    module = _load_moe_token_utils_example()
     assert tuple(module.pad_last_dim(torch.zeros(3, 5), target).shape) == expected

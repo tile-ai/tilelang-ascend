@@ -25,7 +25,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _run_example() -> ModuleType:
+def _run_linear_attention_causal_example() -> ModuleType:
     source = Path(__file__).with_name("linear_attention_causal.py")
     spec = importlib.util.spec_from_file_location("_linear_attention_causal_for_test", source)
     if spec is None or spec.loader is None:
@@ -42,9 +42,9 @@ def _run_example() -> ModuleType:
     return module
 
 
-def test_linear_attention_causal(isolated_kernel_cache) -> None:
+def test_linear_attention_causal_accuracy(isolated_kernel_cache) -> None:
     # This example has no main guard: it builds its tensors, runs the kernel and
     # compares against ref_linear_attention at module level, so executing the
     # module is running the check and a mismatch surfaces as the AssertionError
     # torch.testing raises.
-    _run_example()
+    _run_linear_attention_causal_example()

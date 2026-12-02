@@ -4,7 +4,7 @@ from pathlib import Path
 from types import ModuleType
 
 
-def _load_example() -> ModuleType:
+def _load_block_sparse_attn_example() -> ModuleType:
     source = Path(__file__).with_name("block_sparse_attn.py")
     spec = importlib.util.spec_from_file_location("_block_sparse_attn_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -27,11 +27,11 @@ def _load_example() -> ModuleType:
 # here would duplicate the part most likely to be transcribed wrong, so these
 # call it instead. Loading the example under a private module name keeps Pytest
 # from collecting its functions twice.
-def test_topk_sparse_attention() -> None:
-    example = _load_example()
-    example.test_topk_sparse_attention()
+def test_topk_sparse_attention_accuracy() -> None:
+    example = _load_block_sparse_attn_example()
+    example.test_topk_sparse_attention_accuracy()
 
 
-def test_topk_sparse_attention_qlen_lt_klen() -> None:
-    example = _load_example()
-    example.test_topk_sparse_attention_qlen_lt_klen()
+def test_topk_sparse_attention_qlen_lt_klen_accuracy() -> None:
+    example = _load_block_sparse_attn_example()
+    example.test_topk_sparse_attention_qlen_lt_klen_accuracy()

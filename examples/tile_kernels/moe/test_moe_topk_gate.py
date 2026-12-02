@@ -6,7 +6,7 @@ from types import ModuleType
 import pytest
 
 
-def _load_example() -> ModuleType:
+def _load_moe_topk_gate_example() -> ModuleType:
     source = Path(__file__).with_name("moe_topk_gate.py")
     spec = importlib.util.spec_from_file_location("_moe_topk_gate_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -36,13 +36,13 @@ _EXPERT_CONFIGS = [(16, 6), (72, 6), (144, 6), (256, 8)]
 
 @pytest.mark.parametrize("num_tokens", [4001, 8001])
 @pytest.mark.parametrize(("num_experts", "num_topk"), _EXPERT_CONFIGS)
-def test_topk_gate(num_tokens, num_experts, num_topk) -> None:
-    example = _load_example()
-    example.test_topk_gate({"num_tokens": num_tokens, "num_experts": num_experts, "num_topk": num_topk})
+def test_topk_gate_accuracy(num_tokens, num_experts, num_topk) -> None:
+    example = _load_moe_topk_gate_example()
+    example.test_topk_gate_accuracy({"num_tokens": num_tokens, "num_experts": num_experts, "num_topk": num_topk})
 
 
 @pytest.mark.parametrize("num_tokens", [4001, 8001])
 @pytest.mark.parametrize(("num_experts", "num_topk"), _EXPERT_CONFIGS)
-def test_topk_gate_backward(num_tokens, num_experts, num_topk) -> None:
-    example = _load_example()
-    example.test_topk_gate_backward({"num_tokens": num_tokens, "num_experts": num_experts, "num_topk": num_topk})
+def test_topk_gate_backward_accuracy(num_tokens, num_experts, num_topk) -> None:
+    example = _load_moe_topk_gate_example()
+    example.test_topk_gate_backward_accuracy({"num_tokens": num_tokens, "num_experts": num_experts, "num_topk": num_topk})

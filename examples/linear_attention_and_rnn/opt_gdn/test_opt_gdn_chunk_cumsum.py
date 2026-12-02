@@ -4,7 +4,7 @@ from pathlib import Path
 from types import ModuleType
 
 
-def _load_example() -> ModuleType:
+def _load_opt_gdn_chunk_cumsum_example() -> ModuleType:
     source = Path(__file__).with_name("opt_gdn_chunk_cumsum.py")
     spec = importlib.util.spec_from_file_location("_opt_gdn_chunk_cumsum_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -24,7 +24,7 @@ def _load_example() -> ModuleType:
 def test_opt_gdn_chunk_cumsum_accuracy() -> None:
     import torch
 
-    example = _load_example()
+    example = _load_opt_gdn_chunk_cumsum_example()
 
     # The kernel processes CC=8 chunks at a time, so seq_len has to be a
     # multiple of chunk * 8.

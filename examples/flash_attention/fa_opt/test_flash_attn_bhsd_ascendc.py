@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 
-def _run_example(*argv):
+def _run_flash_attn_bhsd_ascendc_example(*argv):
     source = Path(__file__).parent / "reference" / "ascendc.py"
 
     # The example builds its tensors and compares against the reference under a
@@ -29,4 +29,4 @@ def test_flash_attn_bhsd_ascendc_accuracy() -> None:
     # A batch of one over a quarter of the example's sequence length: the same
     # kernel and the same reference, sized so that several of these can be in
     # flight on one device without exhausting it.
-    _run_example("--B", "1", "--S", "1024")
+    _run_flash_attn_bhsd_ascendc_example("--B", "1", "--S", "1024")

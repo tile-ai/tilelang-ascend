@@ -25,7 +25,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _load_example() -> ModuleType:
+def _load_cumsum_kda_example() -> ModuleType:
     source = Path(__file__).with_name("example_cumsum_kda.py")
     spec = importlib.util.spec_from_file_location("_cumsum_kda_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -54,10 +54,10 @@ def _load_example() -> ModuleType:
         (2, 16, 256, 64, True, True),
     ],
 )
-def test_chunk_local_cumsum_scalar(batch, heads, seq_len, block_t, reverse, head_first, isolated_kernel_cache) -> None:
+def test_chunk_local_cumsum_scalar_accuracy(batch, heads, seq_len, block_t, reverse, head_first, isolated_kernel_cache) -> None:
     import torch
 
-    example = _load_example()
+    example = _load_cumsum_kda_example()
 
     shape = (batch, heads, seq_len) if head_first else (batch, seq_len, heads)
     torch.manual_seed(0)
@@ -78,10 +78,10 @@ def test_chunk_local_cumsum_scalar(batch, heads, seq_len, block_t, reverse, head
         (2, 16, 256, True, True),
     ],
 )
-def test_chunk_global_cumsum_scalar(batch, heads, seq_len, reverse, head_first, isolated_kernel_cache) -> None:
+def test_chunk_global_cumsum_scalar_accuracy(batch, heads, seq_len, reverse, head_first, isolated_kernel_cache) -> None:
     import torch
 
-    example = _load_example()
+    example = _load_cumsum_kda_example()
 
     shape = (batch, heads, seq_len) if head_first else (batch, seq_len, heads)
     torch.manual_seed(0)
@@ -102,10 +102,10 @@ def test_chunk_global_cumsum_scalar(batch, heads, seq_len, reverse, head_first, 
         (2, 16, 256, 32, 64, True, True),
     ],
 )
-def test_chunk_local_cumsum_vector(batch, heads, seq_len, s_dim, block_t, reverse, head_first, isolated_kernel_cache) -> None:
+def test_chunk_local_cumsum_vector_accuracy(batch, heads, seq_len, s_dim, block_t, reverse, head_first, isolated_kernel_cache) -> None:
     import torch
 
-    example = _load_example()
+    example = _load_cumsum_kda_example()
 
     shape = (batch, heads, seq_len, s_dim) if head_first else (batch, seq_len, heads, s_dim)
     torch.manual_seed(0)
@@ -126,10 +126,10 @@ def test_chunk_local_cumsum_vector(batch, heads, seq_len, s_dim, block_t, revers
         (2, 16, 256, 32, True, True),
     ],
 )
-def test_chunk_global_cumsum_vector(batch, heads, seq_len, s_dim, reverse, head_first, isolated_kernel_cache) -> None:
+def test_chunk_global_cumsum_vector_accuracy(batch, heads, seq_len, s_dim, reverse, head_first, isolated_kernel_cache) -> None:
     import torch
 
-    example = _load_example()
+    example = _load_cumsum_kda_example()
 
     shape = (batch, heads, seq_len, s_dim) if head_first else (batch, seq_len, heads, s_dim)
     torch.manual_seed(0)

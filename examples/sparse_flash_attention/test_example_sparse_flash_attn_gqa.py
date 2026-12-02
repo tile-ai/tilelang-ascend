@@ -4,7 +4,7 @@ from pathlib import Path
 from types import ModuleType
 
 
-def _run_example() -> ModuleType:
+def _run_sparse_flash_attn_gqa_example() -> ModuleType:
     source = Path(__file__).with_name("example_sparse_flash_attn_gqa.py")
     spec = importlib.util.spec_from_file_location("_example_sparse_flash_attn_gqa_for_test", source)
     if spec is None or spec.loader is None:
@@ -21,7 +21,7 @@ def _run_example() -> ModuleType:
     return module
 
 
-def test_sparse_flash_attn_gqa() -> None:
+def test_sparse_flash_attn_gqa_accuracy() -> None:
     import torch
 
     # This example has no main guard: it builds its tensors, runs the kernel and
@@ -31,6 +31,6 @@ def test_sparse_flash_attn_gqa() -> None:
     # while doing so, which is restored here because a test shares its process.
     previous = torch.get_default_device()
     try:
-        _run_example()
+        _run_sparse_flash_attn_gqa_example()
     finally:
         torch.set_default_device(previous)
