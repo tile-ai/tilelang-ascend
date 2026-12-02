@@ -17,8 +17,6 @@ with the minimal Ascend adaptations:
 import torch
 import torch.nn.functional as F
 
-from sparse_mla_topk_reducesum import sparse_mla_topk_reducesum
-
 ERR_RATIO_MAX = 1e-2
 ABS_ERR_MAX = 1e-3
 
@@ -69,6 +67,11 @@ def ref_mla_topk_softmax(Q: torch.Tensor, K: torch.Tensor, TopkIndices: torch.Te
 
 def test_sparse_mla_topk_reducesum_golden() -> None:
     """Golden tolerance gate for sparse_mla_topk_reducesum (pytest entry)."""
+    # Imported here rather than at module level, so that an operator that
+    # fails to import fails this test instead of interrupting the collection
+    # of every other test in the same run.
+    from sparse_mla_topk_reducesum import sparse_mla_topk_reducesum
+
     S, H, D, TAIL_D, TOPK = 2048, 16, 512, 64, 128
     torch.manual_seed(42)
 
@@ -97,9 +100,9 @@ def test_sparse_mla_topk_reducesum_golden() -> None:
     err_ratio = get_err_ratio(attn_score, ref_attn_score)
     print(f"attn_score err: {abs_err:.6f} ratio: {err_ratio:.6f}")
 
-    assert err_ratio <= ERR_RATIO_MAX and abs_err <= ABS_ERR_MAX, (
-        f"attn_score exceeds tolerance (err_ratio <= {ERR_RATIO_MAX:g}, abs_err <= {ABS_ERR_MAX:g})"
-    )
+    assert (
+        err_ratio <= ERR_RATIO_MAX and abs_err <= ABS_ERR_MAX
+    ), f"attn_score exceeds tolerance (err_ratio <= {ERR_RATIO_MAX:g}, abs_err <= {ABS_ERR_MAX:g})"
     print(f"PASS: attn_score within tolerance (err_ratio <= {ERR_RATIO_MAX:g}, abs_err <= {ABS_ERR_MAX:g})")
 
 
