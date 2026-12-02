@@ -24,7 +24,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _load_example() -> ModuleType:
+def _load_cross_entro_example() -> ModuleType:
     source = Path(__file__).with_name("example_cross_entro.py")
     spec = importlib.util.spec_from_file_location("_cross_entro_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -42,4 +42,4 @@ def test_cross_entropy_loss_accuracy(isolated_kernel_cache) -> None:
     # to 262144 and ones that do not divide the block); check_case() compares
     # the loss and log-probabilities with torch.testing.assert_close, so the
     # first mismatch is raised from inside it.
-    _load_example().main([])
+    _load_cross_entro_example().main([])

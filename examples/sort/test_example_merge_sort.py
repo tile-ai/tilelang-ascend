@@ -19,7 +19,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _load_example() -> ModuleType:
+def _load_merge_sort_example() -> ModuleType:
     source = Path(__file__).with_name("example_merge_sort.py")
     spec = importlib.util.spec_from_file_location("_merge_sort_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -32,7 +32,7 @@ def _load_example() -> ModuleType:
 def test_merge_sort_accuracy(isolated_kernel_cache) -> None:
     import torch
 
-    example = _load_example()
+    example = _load_merge_sort_example()
     # Keep the example's seed and case order so each case consumes the same
     # random stream as the original main() on the same runtime.
     torch.manual_seed(42)

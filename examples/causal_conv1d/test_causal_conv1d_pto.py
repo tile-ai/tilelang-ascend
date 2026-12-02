@@ -24,7 +24,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _load_example() -> ModuleType:
+def _load_causal_conv1d_pto_example() -> ModuleType:
     source = Path(__file__).with_name("causal_conv1d_pto.py")
     spec = importlib.util.spec_from_file_location("_causal_conv1d_pto_for_test", source)
     if spec is None or spec.loader is None:
@@ -43,4 +43,4 @@ def test_causal_conv1d_pto_accuracy(dtype_name: str, isolated_kernel_cache) -> N
     # Same kernel and check as causal_conv1d.py, compiled for target="pto".
     # _run_test() compares against causal_conv1d_fn_ref with
     # torch.testing.assert_close, so a mismatch is raised from inside it.
-    _load_example()._run_test(dtype_name, getattr(torch, dtype_name))
+    _load_causal_conv1d_pto_example()._run_test(dtype_name, getattr(torch, dtype_name))

@@ -24,7 +24,7 @@ def restore_cache_switch():
             tilelang.disable_cache()
 
 
-def _run_example() -> None:
+def _run_group_norm_example() -> None:
     source = Path(__file__).with_name("example_group_norm.py")
 
     # The example's cases and their checks live under a __main__ guard, so it
@@ -45,4 +45,4 @@ def test_group_norm_accuracy(restore_cache_switch) -> None:
     # failing case is recorded rather than raised, and at the end the example
     # calls exit(1) if any case failed; that SystemExit is reported by Pytest
     # as a failure of this test, after the per-case [PRECISION_FAIL] lines.
-    _run_example()
+    _run_group_norm_example()

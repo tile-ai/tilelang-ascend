@@ -24,7 +24,7 @@ def restore_cache_switch():
             tilelang.disable_cache()
 
 
-def _load_example() -> ModuleType:
+def _load_lightning_indexer_dynamic_shape_example() -> ModuleType:
     source = Path(__file__).with_name("example_lightning_indexer_dynamic_shape.py")
     spec = importlib.util.spec_from_file_location("_lightning_indexer_dynamic_shape_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -42,7 +42,7 @@ def test_lightning_indexer_dynamic_shape_accuracy(restore_cache_switch, capsys) 
     # verdict only by printing "Test passed!" or "Test failed! ..." and returns
     # normally either way. Its own verdict is therefore read from the output and
     # asserted here.
-    _load_example().test_indexer()
+    _load_lightning_indexer_dynamic_shape_example().test_indexer()
 
     output = capsys.readouterr().out
     assert "Test passed!" in output, output[-2000:]

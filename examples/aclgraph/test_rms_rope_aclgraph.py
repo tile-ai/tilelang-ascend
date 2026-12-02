@@ -24,7 +24,7 @@ def restore_cache_switch():
             tilelang.disable_cache()
 
 
-def _run_example(*argv) -> None:
+def _run_rms_rope_aclgraph_example(*argv) -> None:
     source = Path(__file__).with_name("rms_rope_aclgraph.py")
 
     # The example captures RMS norm followed by RoPE into an NPU graph, replays
@@ -43,4 +43,4 @@ def test_rms_rope_aclgraph_accuracy(restore_cache_switch) -> None:
     # The example's default shape (batch 16, 64 heads, hidden 512, RoPE dim 256)
     # is small enough to run as is. A mismatch surfaces as the AssertionError
     # torch.testing raises after the graph replay.
-    _run_example()
+    _run_rms_rope_aclgraph_example()

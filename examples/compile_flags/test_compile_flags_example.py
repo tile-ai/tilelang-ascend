@@ -25,7 +25,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _run_example() -> ModuleType:
+def _run_compile_flags_example() -> ModuleType:
     source = Path(__file__).with_name("compile_flags_example.py")
     spec = importlib.util.spec_from_file_location("_compile_flags_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -44,10 +44,10 @@ def _run_example() -> ModuleType:
     return module
 
 
-def test_compile_flags_example(isolated_kernel_cache) -> None:
+def test_compile_flags_example_accuracy(isolated_kernel_cache) -> None:
     # This example has no main guard: at module level it compiles the same
     # kernel once with custom Bisheng flags and once with the defaults, and
     # compares both outputs against torch.sigmoid. Executing the module is
     # running the check, and a mismatch in either kernel surfaces as the
     # AssertionError torch.testing raises.
-    _run_example()
+    _run_compile_flags_example()

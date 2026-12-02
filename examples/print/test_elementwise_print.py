@@ -25,7 +25,7 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _run_example() -> ModuleType:
+def _run_elementwise_print_example() -> ModuleType:
     source = Path(__file__).with_name("elementwise_print.py")
     spec = importlib.util.spec_from_file_location("_elementwise_print_for_test", source)
     if spec is None or spec.loader is None:
@@ -44,9 +44,9 @@ def _run_example() -> ModuleType:
     return module
 
 
-def test_elementwise_print(isolated_kernel_cache) -> None:
+def test_elementwise_print_accuracy(isolated_kernel_cache) -> None:
     # This example has no main guard: at module level it compiles a bitwise AND
     # kernel with device-side printf and dump_tensor enabled, runs it, and
     # compares against a & b. Executing the module is running the check, and a
     # mismatch surfaces as the AssertionError torch.testing raises.
-    _run_example()
+    _run_elementwise_print_example()
