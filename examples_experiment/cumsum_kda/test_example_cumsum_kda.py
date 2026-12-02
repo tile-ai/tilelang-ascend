@@ -6,6 +6,25 @@ from types import ModuleType
 import pytest
 
 
+@pytest.fixture
+def isolated_kernel_cache(tmp_path):
+    """Give the case its own kernel cache directory.
+
+    The Example clears the kernel cache when it is imported, and here that
+    import happens inside every fork. Against the shared directory that would
+    delete kernels the other operator tests in the same Pytest invocation are
+    compiling into; against this one it deletes nothing anyone else holds.
+    """
+    import tilelang.cache
+
+    previous = tilelang.cache.get_cache_dir()
+    tilelang.cache.set_cache_dir(str(tmp_path))
+    try:
+        yield
+    finally:
+        tilelang.cache.set_cache_dir(str(previous))
+
+
 def _load_example() -> ModuleType:
     source = Path(__file__).with_name("example_cumsum_kda.py")
     spec = importlib.util.spec_from_file_location("_cumsum_kda_example_for_test", source)
@@ -35,7 +54,7 @@ def _load_example() -> ModuleType:
         (2, 16, 256, 64, True, True),
     ],
 )
-def test_chunk_local_cumsum_scalar(batch, heads, seq_len, block_t, reverse, head_first) -> None:
+def test_chunk_local_cumsum_scalar(batch, heads, seq_len, block_t, reverse, head_first, isolated_kernel_cache) -> None:
     import torch
 
     example = _load_example()
@@ -59,7 +78,7 @@ def test_chunk_local_cumsum_scalar(batch, heads, seq_len, block_t, reverse, head
         (2, 16, 256, True, True),
     ],
 )
-def test_chunk_global_cumsum_scalar(batch, heads, seq_len, reverse, head_first) -> None:
+def test_chunk_global_cumsum_scalar(batch, heads, seq_len, reverse, head_first, isolated_kernel_cache) -> None:
     import torch
 
     example = _load_example()
@@ -83,7 +102,7 @@ def test_chunk_global_cumsum_scalar(batch, heads, seq_len, reverse, head_first) 
         (2, 16, 256, 32, 64, True, True),
     ],
 )
-def test_chunk_local_cumsum_vector(batch, heads, seq_len, s_dim, block_t, reverse, head_first) -> None:
+def test_chunk_local_cumsum_vector(batch, heads, seq_len, s_dim, block_t, reverse, head_first, isolated_kernel_cache) -> None:
     import torch
 
     example = _load_example()
@@ -107,7 +126,7 @@ def test_chunk_local_cumsum_vector(batch, heads, seq_len, s_dim, block_t, revers
         (2, 16, 256, 32, True, True),
     ],
 )
-def test_chunk_global_cumsum_vector(batch, heads, seq_len, s_dim, reverse, head_first) -> None:
+def test_chunk_global_cumsum_vector(batch, heads, seq_len, s_dim, reverse, head_first, isolated_kernel_cache) -> None:
     import torch
 
     example = _load_example()

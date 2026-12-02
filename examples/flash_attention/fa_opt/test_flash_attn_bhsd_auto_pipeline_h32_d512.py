@@ -6,7 +6,7 @@ import torch
 
 
 def _run_example(*argv):
-    source = Path(__file__).with_name("flash_attn_bhsd_auto_pipeline_h32_d512.py")
+    source = Path(__file__).parent / "auto_pipeline" / "h32_d512.py"
 
     # The example compiles the kernel and compares against the reference under
     # a __main__ guard, so it has to be executed under that name; importing it

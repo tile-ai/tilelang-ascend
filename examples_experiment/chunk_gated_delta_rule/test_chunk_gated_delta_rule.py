@@ -3,6 +3,27 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
+import pytest
+
+
+@pytest.fixture
+def isolated_kernel_cache(tmp_path):
+    """Give the case its own kernel cache directory.
+
+    The Example clears the kernel cache when it is imported, and here that
+    import happens inside every fork. Against the shared directory that would
+    delete kernels the other operator tests in the same Pytest invocation are
+    compiling into; against this one it deletes nothing anyone else holds.
+    """
+    import tilelang.cache
+
+    previous = tilelang.cache.get_cache_dir()
+    tilelang.cache.set_cache_dir(str(tmp_path))
+    try:
+        yield
+    finally:
+        tilelang.cache.set_cache_dir(str(previous))
+
 
 def _load_example() -> ModuleType:
     source = Path(__file__).with_name("chunk_gated_delta_rule.py")
@@ -22,7 +43,7 @@ def _load_example() -> ModuleType:
     return module
 
 
-def test_chunk_gated_delta_rule_accuracy() -> None:
+def test_chunk_gated_delta_rule_accuracy(isolated_kernel_cache) -> None:
     import torch
 
     example = _load_example()

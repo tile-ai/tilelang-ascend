@@ -6,7 +6,7 @@ import torch
 
 
 def _run_example(*argv):
-    source = Path(__file__).with_name("flash_attn_bhsd_ascendc.py")
+    source = Path(__file__).parent / "reference" / "ascendc.py"
 
     # The example builds its tensors and compares against the reference under a
     # __main__ guard, so it has to be executed under that name; importing it

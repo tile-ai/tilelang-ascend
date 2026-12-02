@@ -6,7 +6,7 @@ import torch
 
 
 def test_xattention_accuracy() -> None:
-    source = Path(__file__).with_name("xattention.py")
+    source = Path(__file__).parent / "expert_v1" / "kernel.py"
 
     # Shapes, head counts and the decode step are module-level constants here,
     # and the comparison against the reference happens under a __main__ guard,
