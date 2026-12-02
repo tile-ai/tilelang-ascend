@@ -33,7 +33,6 @@ direct write, barrier_all after each gemm group while no flag is pending
 (deadlock rule 2 respected).
 """
 
-import ctypes
 import os
 from math import gcd
 
@@ -102,8 +101,8 @@ def set_bf16_native(enabled: bool) -> None:
 # back into the subnormal range (V1x rms 4.5e-8, worse than rev2), and k<=10 is
 # flat, so k=8 keeps the most margin on both sides.
 _HILO_K = 8
-_HILO_UP = float(2 ** _HILO_K)      # residual plane scale (exact)
-_HILO_DN = float(2 ** -_HILO_K)     # pairing-plane scale (exact)
+_HILO_UP = float(2**_HILO_K)  # residual plane scale (exact)
+_HILO_DN = float(2**-_HILO_K)  # pairing-plane scale (exact)
 
 # -----------------------------------------------------------------------------
 # Stage 3 iter-9 (rev3 case-13 fix): dynamic per-tensor tier scaling (fp32 only)
@@ -148,18 +147,17 @@ _HILO_DN = float(2 ** -_HILO_K)     # pairing-plane scale (exact)
 # fp16/bf16 never run the amax pass nor the post scale (k == 0 path only).
 _TIER_FMAX = 65000.0
 _TIER_STEP = 16
-_TIER_STEPS = 8                     # 65000 * 2**(16i), i = 0..7 -> k <= 128
+_TIER_STEPS = 8  # 65000 * 2**(16i), i = 0..7 -> k <= 128
 _TIER_THR = [_TIER_FMAX * (2.0 ** (_TIER_STEP * i)) for i in range(_TIER_STEPS)]
-_TIER_DN = 2.0 ** -8                # one tier step of the down factor (exact)
-_TIER_UP = 2.0 ** 8                 # one tier step of the up factor (exact)
-_AMAX_CHUNK = 8192                  # floats per UB tile in the amax kernel
+_TIER_DN = 2.0**-8  # one tier step of the down factor (exact)
+_TIER_UP = 2.0**8  # one tier step of the up factor (exact)
+_AMAX_CHUNK = 8192  # floats per UB tile in the amax kernel
 # One `T.reduce_max` per tile: msprof puts the whole amax kernel at 0.23-0.25
 # TB/s on cases 2/5/20, the same effective rate the (pure DMA + cast) prep and
 # post kernels reach on this pod, i.e. the pass is bandwidth-bound rather than
 # reduce-bound.  (An element-wise fold formulation was measured as "not
 # cheaper" and does not lower here: 1-D UB sub-regions do not become
 # BufferRegions.)
-
 
 
 def _amax_plan(n):
@@ -172,14 +170,8 @@ def _amax_plan(n):
     return _AMAX_CHUNK, (n + _AMAX_CHUNK - 1) // _AMAX_CHUNK
 
 
-def set_bf16_native(enabled: bool) -> None:
-    """Switch the bf16 pipeline (native GEMM vs double-cast fallback)."""
-    global _BF16_NATIVE
-    _BF16_NATIVE = bool(enabled)
-
-
+_GATHER_OFFSET_CACHE = {}
 _WEIGHT_OFF_CACHE = {}
-_ONES_CACHE = {}
 
 
 def _weight_off_table(Cin, TAPS, Cin_pad, K_pad, src_row):
@@ -204,30 +196,6 @@ def _weight_off_table(Cin, TAPS, Cin_pad, K_pad, src_row):
     return off
 
 
-def _const_tile(rows, cols, dtype_str, value, full=False):
-    """Constant [rows, cols] device tile (numpy-built + one H2D, cached).
-
-    Used for the 16-wide bias-group B operand: column 0 = `value`, the rest 0
-    (`full=False`, the legacy plane form [b, 0 x 15]), or the whole tile =
-    `value` (`full=True`, the r5-2 1x1 band path whose plane broadcasts the
-    raw bias over all 16 group columns -- 16 * b * value must equal b, so the
-    full tile carries 1/16).  Same metadata-table pattern as the OFF table
-    (host never runs an aclnn op).
-    """
-    key = (rows, cols, dtype_str, value, full)
-    t = _ONES_CACHE.get(key)
-    if t is None:
-        arr = np.zeros((rows, cols), dtype=np.float32)
-        if value != 0.0:
-            if full:
-                arr[:, :] = value
-            else:
-                arr[:, 0] = value
-        t = torch.from_numpy(arr).to(_torch_dtype(dtype_str)).to("npu")
-        _ONES_CACHE[key] = t
-    return t
-
-
 # Stage 3 iter-5 (c01 item): the weight-prep launch used to get one block per
 # output channel for every Cout <= 128, i.e. 3-7 waves of a per-row gather whose
 # per-block payload is a few KB -- c01 paid 12.5 us against the ~5 us one-wave
@@ -245,112 +213,6 @@ def _weight_cob(Cout):
     while (Cout + cob - 1) // cob > target and cob < 32:
         cob *= 2
     return cob
-
-
-try:
-    from torch_npu._C import _npu_getCurrentRawStream as _raw_stream
-except ImportError:  # pragma: no cover - very old torch_npu
-    _raw_stream = None
-
-
-def _stream_of(dev_idx):
-    """Raw current-stream handle for a device index (fast C path)."""
-    if _raw_stream is not None:
-        try:
-            return _raw_stream(dev_idx)
-        except Exception:
-            globals()["_raw_stream"] = None  # permanent fallback
-    return torch.npu.current_stream().npu_stream
-
-
-_DISABLED = bool(os.environ.get("CONV2D_NO_FAST", ""))
-
-# id(kernel) -> (kernel, bound_or_None): strong refs keep id() stable.
-_BINDS = {}
-
-
-def _bind(kernel):
-    """Build a direct-dispatch callable for a compiled JITKernel.
-
-    Returns None (-> stock path) for anything but fully-static,
-    all-tensor-parameter kernels.
-    """
-    try:
-        ad = kernel.adapter
-    except Exception:
-        return None
-    try:
-        if dict(ad.dynamic_symbolic_map):
-            return None
-        if list(ad.auto_gm_idx):
-            return None
-        lib_call = getattr(ad.lib, "call", None)
-        if lib_call is None:
-            return None
-        params = ad.params
-        n = len(params)
-        result_idx = list(ad.result_idx)
-        ws_idx = list(ad.workspace_idx)
-        alloc = set(result_idx) | set(ws_idx)
-        buf_idxs = {i for (i, _) in ad.buffer_dtype_map.values()}
-        if buf_idxs != set(range(n)):
-            return None
-        shapes = []
-        dtypes = []
-        for p in params:
-            dt = getattr(p, "dtype", None)
-            if not isinstance(dt, torch.dtype):
-                return None
-            shp = []
-            for d in p.shape:
-                if isinstance(d, int):
-                    shp.append(d)
-                else:
-                    v = getattr(d, "value", None)  # tir.IntImm
-                    if v is None:
-                        return None
-                    shp.append(int(v))
-            shapes.append(tuple(shp))
-            dtypes.append(dt)
-    except Exception:
-        return None
-
-    if _raw_stream is not None:
-        try:
-            dev = torch.npu.current_device()
-            if _raw_stream(dev) != torch.npu.current_stream().npu_stream:
-                return None
-        except Exception:
-            return None
-
-    in_order = [i for i in range(n) if i not in alloc]
-    n_in = len(in_order)
-    single_out = len(result_idx) == 1
-    c_void_p = ctypes.c_void_p
-    empty = torch.empty
-
-    def bound(*inputs):
-        if len(inputs) != n_in:
-            raise TypeError("fast: expected %d inputs, got %d" % (n_in, len(inputs)))
-        t0 = inputs[0]
-        dev = t0.device
-        tensors = [None] * n
-        for slot, i in enumerate(in_order):
-            tensors[i] = inputs[slot]
-        if single_out:
-            r = result_idx[0]
-            tensors[r] = empty(shapes[r], dtype=dtypes[r], device=dev)
-        for i in result_idx:
-            if tensors[i] is None:
-                tensors[i] = empty(shapes[i], dtype=dtypes[i], device=dev)
-        for i in ws_idx:
-            if tensors[i] is None:
-                tensors[i] = empty(shapes[i], dtype=dtypes[i], device=dev)
-        args = [c_void_p(t.data_ptr()) for t in tensors]
-        lib_call(args, _stream_of(dev.index if dev.index is not None else 0))
-        return tensors[result_idx[0]] if single_out else [tensors[i] for i in result_idx]
-
-    return bound
 
 
 def fast(kernel, *args):
@@ -403,35 +265,20 @@ def _emit_m_end(flat, m_start, BLOCK_M, Cout):
     return T.min(m_start + BLOCK_M, Cout)
 
 
-def _l0_dual_kl(BLOCK_M, BLOCK_N, bk, l0_planes=1, l0_planes_b=None):
-    """Largest kL0 (multiple of 16, <=128, dividing bk) fitting both L0 dual slots.
+def _tap_c0(kb, tap, k_blocks, BLOCK_K, Cin_pad):
+    """Channel-interval start of (kb, tap); TIR primitives only."""
+    return T.max(kb * BLOCK_K - tap * Cin_pad, 0)
 
-    Stage 3 iter-4 V4 pipeline: the L0A/L0B ping-pong runs continuously across
-    the whole k sweep, so both slots are live at once and the per-slot budget
-    is the full 64KB.  ``l0_planes`` counts the operand planes that share one
-    L0 buffer: 1 for the fp16/bf16 path, 2 for the fp32 hi/lo path (a_hi +
-    a_lo share L0A, b_hi + b_lo share L0B), i.e.
-    2 slots * l0_planes * kL0 * dim * 2 bytes <= 64KB.
 
-    ``l0_planes_b`` overrides the L0B (N-side) plane count: the fp32 rev3
-    kernel keeps three weight planes in L0A but only two x planes in L0B, so
-    the two 64KB budgets differ (BM=128 can afford 3, BN=256 can only afford
-    2 -- which is what keeps kL0 at 32).
-    """
-    if l0_planes_b is None:
-        l0_planes_b = l0_planes
-    # kL0 only has to be a multiple of 16 that divides BLOCK_K: walking every
-    # multiple of 16 (not just the powers of two) keeps the L0 step count low
-    # for BLOCK_K values like 240/144/48 that have no large power-of-two factor.
-    for kl in range(min(bk, 128), 15, -16):
-        if bk % kl:
-            continue
-        if 2 * l0_planes * BLOCK_M * kl * 2 > 64 * 1024:
-            continue
-        if 2 * l0_planes_b * BLOCK_N * kl * 2 > 64 * 1024:
-            continue
-        return kl
-    return 0
+def _tap_c1(kb, tap, k_blocks, BLOCK_K, Cin_pad):
+    """Channel-interval end of (kb, tap)."""
+    return T.min(Cin_pad, kb * BLOCK_K + BLOCK_K - tap * Cin_pad)
+
+
+def _pick_block_w(block_n, row_width):
+    """Run width that divides BOTH the tile width and the row width."""
+    assert row_width % 16 == 0 and block_n % 16 == 0
+    return gcd(block_n, row_width)
 
 
 def _bk_candidates(cinp, taps):
@@ -444,147 +291,6 @@ def _bk_candidates(cinp, taps):
         if cinp % bk == 0 and bk <= cinp and bk not in cands:
             cands.append(bk)
     return [bk for bk in cands if bk % 16 == 0 and bk <= 512]
-
-
-def _pick_tiling_v4(
-    cinp,
-    taps,
-    BLOCK_M,
-    row_w,
-    n_cols,
-    grid_mn,
-    split,
-    bn0,
-    bn_max=256,
-    l1_budget=448 * 1024,
-    ncores=20,
-):
-    """Stage 3 iter-4 tiling: widen BLOCK_N, then take the widest BLOCK_K.
-
-    L1 operand traffic of a k sweep is ``(BM+BN) * K * 2`` per block over
-    ``M*Ntot/(BM*BN)`` blocks, so the *total* scales with
-    ``(BM+BN)/(BM*BN)`` and BLOCK_K does not enter it: 128x256 = the full 128KB
-    L0C is the byte optimum compared with the pre-iter-4 128x128 (-25%).
-
-    The widening is deliberately one-directional: it starts from ``bn0``, the
-    pre-iter-4 BLOCK_N (``_pick_block_k``, proven on device), and only accepts
-    a larger tile that does not add waves -- ``ceil(grid/ncores)`` must not
-    grow.  A case that already fits in a single wave keeps ``bn0`` outright
-    (there the block *latency*, not the traffic, is the critical path, so a
-    smaller block wins even at a higher total byte count).  BLOCK_K then only
-    decides the DMA chunk width and the copy count, so it takes the widest
-    strip that fits the exact L1 budget for the chosen BLOCK_N.
-
-    Returns ``(BLOCK_K, kL0Size, BLOCK_N, r_segs)``.
-    """
-    w_tiles, x_tiles, l0_planes = (3, 4, 3) if split else (1, 2, 1)
-    l0_planes_b = 2 if split else 1
-    # bias-plane reserve: the fp32 rev3 kernel allocates two weight bias groups
-    # (b_hi, b_res*2^K) plus two unit tiles (1, 2^-K); the fp16/bf16 kernel one
-    # of each.  The fp16 reserve keeps the pre-iter-8 conservative form so its
-    # tilings stay byte-identical.
-    bias_w, bias_x = (2, 2) if split else (w_tiles, x_tiles)
-    bn_cap = min(bn_max, 131072 // (4 * BLOCK_M))  # L0C 128KB fp32
-    cands = _bk_candidates(cinp, taps)
-
-    def _bk_for(bn, min_kb=1):
-        for bk in cands:
-            if taps * cinp // bk < min_kb:
-                continue
-            kl = _l0_dual_kl(BLOCK_M, bn, bk, l0_planes, l0_planes_b)
-            if kl == 0:
-                continue
-            l1 = (w_tiles * BLOCK_M + x_tiles * bn) * bk * 2 + (
-                bias_w * BLOCK_M + bias_x * bn
-            ) * 16 * 2
-            if l1 > l1_budget:
-                continue
-            return bk, kl
-        return None
-
-    def _nb(bn):
-        return (n_cols + bn - 1) // bn
-
-    base_waves = (grid_mn * _nb(bn0) + ncores - 1) // ncores
-    if row_w <= 256:
-        r_max = max(1, min(256, bn_cap) // row_w)
-        k0 = max(1, bn0 // row_w)
-        bns = [k * row_w for k in range(r_max, k0 - 1, -1)]
-    else:
-        bns = [d for d in range(min(row_w, bn_cap), 15, -16) if row_w % d == 0 and d >= bn0]
-    if not bns:
-        bns = [bn0]
-    if base_waves <= 1:
-        bns = [bn0] if bn0 in bns else bns[:1]
-    # A single-wave case lives on block latency, not on traffic, so it also
-    # wants K split over >= 2 k-blocks: with one k-block nothing can overlap
-    # the L1 load (c12 was one load -> stage -> mma chain).
-    min_kb = 2 if base_waves <= 1 else 1
-    best = None
-    for bn in bns:  # descending: prefer the fewest blocks / bytes
-        got = _bk_for(bn, min_kb)
-        if got is None:
-            continue
-        waves = (grid_mn * _nb(bn) + ncores - 1) // ncores
-        if waves > base_waves:
-            continue
-        bk, kl = got
-        if bn >= bn0 or best is None:
-            best = (bn, bk, kl)
-            break
-    if best is None:
-        for bn in bns:
-            got = _bk_for(bn, 1)
-            if got is not None:
-                best = (bn, got[0], got[1])
-                break
-    if best is None:
-        raise NotImplementedError("conv2d: no BLOCK_N fits the L0/L1 budgets")
-    bn, bk, kl = best
-    # ---- Stage 3 iter-5 (c12 item, r5-1 generalized): one-wave-filling
-    # narrow tile ----
-    # For a single-wave tiny case the per-block critical path is the x-side
-    # *command count* -- taps * r_segs separate MTE2 strip copies of a few
-    # hundred bytes each (c12: cinp=16 -> 32B rows, 144 copies per block =
-    # 47 of its 50.7 us GEMM, ~0.3 us per copy measured) -- plus the serial
-    # (BM + BN) * K load chain, and idle cores cost nothing.  Narrowing
-    # BLOCK_N to the largest tile that still fills exactly one wave cuts
-    # r_segs (fewer strip copies AND fewer per-step B bytes) and raises the
-    # block count toward ncores for free.  iter-5 gated this on "the whole K
-    # strip is one BLOCK_K candidate" (c12 only); r5-1 drops that gate after
-    # re-measuring the small-case set on the tasks-v2.1.0 anchors: c09 ran
-    # grid=3 (17 cores idle) at BN=128/r_segs=8 -- 240 strip copies and a
-    # 540 KB serial chain per block.  BLOCK_K is re-picked per BLOCK_N from
-    # the same candidate list, and a smaller BLOCK_N only relaxes the L0/L1
-    # budgets, so BLOCK_K (and with it the L0C accumulation order) never
-    # changes -> the results stay bit-identical.
-    if _TINY_BN:
-        nb_target = max(1, ncores // grid_mn)
-        if (
-            row_w <= 256
-            and bn // row_w >= 4              # row-segment expansion dominates
-            and grid_mn * _nb(bn) <= ncores   # final grid is a single wave today
-        ):
-            bn_t = _ceil_to(max(row_w, (n_cols + nb_target - 1) // nb_target), row_w)
-            # nb_target = ncores // grid_mn lands the block count on exactly one
-            # wave; the ceil above can overshoot by one block, in which case the
-            # next multiple of row_w up restores the single wave.
-            bn_t = min(bn_t, bn)
-            if (
-                bn_t >= 16
-                and bn_t <= bn_cap
-                and (grid_mn * _nb(bn_t) + ncores - 1) // ncores <= 1
-            ):
-                got = _bk_for(bn_t, 2) or _bk_for(bn_t, 1)
-                # r5-1 measurement: every narrowing that kept BLOCK_K won
-                # (c09 gemm -17.8%) and the one that had to re-pick it
-                # (c19, 288 -> 96 = 2x the k-blocks) regressed ~2% -- so the
-                # narrowing is r_segs/grid play only; a BLOCK_K change is a
-                # disqualifier, the case keeps its iter-4 config.
-                if got is not None and got[0] == bk:
-                    bn, bk, kl = bn_t, got[0], got[1]
-    r_segs = max(1, bn // row_w) if row_w <= 256 else 1
-    return bk, kl, bn, r_segs
 
 
 def _pick_block_k(cinp, taps, BLOCK_M, bn_target, l1_bufs=2, l1_budget=384 * 1024):
@@ -634,297 +340,8 @@ def _pick_block_k(cinp, taps, BLOCK_M, bn_target, l1_bufs=2, l1_budget=384 * 102
 # an over-budget geometry) keeps the two standalone launches.
 
 _UB_LIMIT = 196352  # ASCEND_A2A3_UB_SIZE (src/target/codegen_ascend.cc)
-_UB_SLACK = 8192
 _PREP_FUSE = os.environ.get("CONV2D_PREP_FUSE", "1") == "1"
 _PREP_PATH = None  # last path taken by conv_2d: "fused" / "split" (diagnostics)
-
-
-def _prep_nhwc_ub(C_chunk, Wpad_t, elem, in_elem, cast_mode):
-    """UB bytes of the single-plane prep branch (src/dst/zrow/raw/tmp)."""
-    ZR = 16
-    raw_n = C_chunk if cast_mode == 1 else 1
-    return (
-        2 * C_chunk * Wpad_t * elem  # src + dst
-        + ZR * C_chunk * elem  # zrow
-        + raw_n * Wpad_t * in_elem  # raw
-        + raw_n * Wpad_t * 4  # tmp
-    )
-
-
-def _prep_hilo_ub(C_chunk, Wpad_t, gax=0):
-    """UB bytes of the fp32 hi/lo prep branch."""
-    ZR = 16
-    return (
-        C_chunk * Wpad_t * (4 + 2 + 2 + 4 + 2)  # w32 hi16 lo16 cl32 cl16
-        + 2 * Wpad_t * C_chunk * 2  # dh + dl
-        + ZR * C_chunk * 2  # zrow
-        + _amax_ub(gax)
-    )
-
-
-def _amax_ub(g):
-    """UB bytes of a consumer-side amax table (padded) + max/factor scalars."""
-    if not g:
-        return 0
-    return _ceil_to(g, 8) * 4 + 4 + 4
-
-
-def _weight_ub(src_pad, Kpad, in_elem, out_elem):
-    """UB bytes of the single-plane weight branch."""
-    return (
-        src_pad * in_elem  # a_in
-        + src_pad * out_elem  # a_out
-        + Kpad * out_elem  # wt
-        + Kpad * 4  # off
-        + in_elem
-        + 4
-        + out_elem
-    )
-
-
-def _weight_split_ub(src_pad, Kpad, gaw=0, gax=0):
-    """UB bytes of the fp32 hi/lo weight branch (incl. the r3-2 fg publisher)."""
-    return (
-        src_pad * 4  # w32
-        + src_pad * 2  # hi16
-        + src_pad * 4  # hi32
-        + src_pad * 2  # lo16
-        + Kpad * 2  # wt
-        + Kpad * 4  # off
-        + 4
-        + 2
-        + 4
-        + 4
-        + 2
-        + _amax_ub(gaw)
-        + _fg_pub_ub(gax, gaw)
-    )
-
-
-def _fg_pub_ub(gax, gaw):
-    """UB bytes of the r3-2 fg publisher branch (both tables + scalars)."""
-    return _amax_ub(gax) + _amax_ub(gaw) + 28
-
-
-def _fused_ub_ok(ub_prep, ub_wt, ub_pub=0):
-    """Take the fused launch only when max(branch) fits UB with slack."""
-    return _PREP_FUSE and max(ub_prep, ub_wt, ub_pub) + _UB_SLACK <= _UB_LIMIT
-
-# =============================================================================
-# Preprocessing kernels (Vector scope): NCHW -> NHWC padded plane
-# =============================================================================
-
-
-
-
-_GATHER_OFFSET_CACHE = {}
-_WEIGHT_OFF_CACHE = {}
-
-
-def _weight_off_table(Cin, TAPS, Cin_pad, K_pad, src_row):
-    """Tap-major vgather byte-offset table (uint32, device-resident, cached
-    per geometry; numpy-built + one H2D -- the _GATHER_OFFSET_CACHE pattern).
-
-    off[k] = ((k % Cin_pad) * TAPS + (k // Cin_pad)) * 2 bytes for valid
-    (ci < Cin, tap < TAPS) positions, else the zero slot at src_row.
-    """
-    key = (Cin, TAPS, Cin_pad, K_pad)
-    off = _WEIGHT_OFF_CACHE.get(key)
-    if off is None:
-        k = np.arange(K_pad, dtype=np.int64)
-        tap = k // Cin_pad
-        ci = k % Cin_pad
-        valid = (tap < TAPS) & (ci < Cin)
-        elem = np.where(valid, ci * TAPS + tap, src_row)
-        off = torch.from_numpy((elem * 2).astype(np.uint32)).to("npu")
-        _WEIGHT_OFF_CACHE[key] = off
-    return off
-
-
-def _weight_cob(Cout):
-    """COB channels per weight block: target ~64-128 blocks."""
-    cob = 1
-    while (Cout + cob - 1) // cob > 128 and cob < 32:
-        cob *= 2
-    return cob
-
-
-try:
-    from torch_npu._C import _npu_getCurrentRawStream as _raw_stream
-except ImportError:  # pragma: no cover - very old torch_npu
-    _raw_stream = None
-
-
-def _stream_of(dev_idx):
-    """Raw current-stream handle for a device index (fast C path)."""
-    if _raw_stream is not None:
-        try:
-            return _raw_stream(dev_idx)
-        except Exception:
-            globals()["_raw_stream"] = None  # permanent fallback
-    return torch.npu.current_stream().npu_stream
-
-
-_DISABLED = bool(os.environ.get("CONV2D_NO_FAST", ""))
-
-# id(kernel) -> (kernel, bound_or_None): strong refs keep id() stable.
-_BINDS = {}
-
-
-def _bind(kernel):
-    """Build a direct-dispatch callable for a compiled JITKernel.
-
-    Returns None (-> stock path) for anything but fully-static,
-    all-tensor-parameter kernels.
-    """
-    try:
-        ad = kernel.adapter
-    except Exception:
-        return None
-    try:
-        if dict(ad.dynamic_symbolic_map):
-            return None
-        if list(ad.auto_gm_idx):
-            return None
-        lib_call = getattr(ad.lib, "call", None)
-        if lib_call is None:
-            return None
-        params = ad.params
-        n = len(params)
-        result_idx = list(ad.result_idx)
-        ws_idx = list(ad.workspace_idx)
-        alloc = set(result_idx) | set(ws_idx)
-        buf_idxs = {i for (i, _) in ad.buffer_dtype_map.values()}
-        if buf_idxs != set(range(n)):
-            return None
-        shapes = []
-        dtypes = []
-        for p in params:
-            dt = getattr(p, "dtype", None)
-            if not isinstance(dt, torch.dtype):
-                return None
-            shp = []
-            for d in p.shape:
-                if isinstance(d, int):
-                    shp.append(d)
-                else:
-                    v = getattr(d, "value", None)  # tir.IntImm
-                    if v is None:
-                        return None
-                    shp.append(int(v))
-            shapes.append(tuple(shp))
-            dtypes.append(dt)
-    except Exception:
-        return None
-
-    if _raw_stream is not None:
-        try:
-            dev = torch.npu.current_device()
-            if _raw_stream(dev) != torch.npu.current_stream().npu_stream:
-                return None
-        except Exception:
-            return None
-
-    in_order = [i for i in range(n) if i not in alloc]
-    n_in = len(in_order)
-    single_out = len(result_idx) == 1
-    c_void_p = ctypes.c_void_p
-    empty = torch.empty
-
-    def bound(*inputs):
-        if len(inputs) != n_in:
-            raise TypeError("fast: expected %d inputs, got %d" % (n_in, len(inputs)))
-        t0 = inputs[0]
-        dev = t0.device
-        tensors = [None] * n
-        for i, inp in zip(in_order, inputs):
-            tensors[i] = inp
-        for i in alloc:  # fresh output/workspace each call (stock semantics)
-            tensors[i] = empty(shapes[i], dtype=dtypes[i], device=dev)
-        args = [c_void_p(t.data_ptr()) for t in tensors]
-        args.append(c_void_p(_stream_of(t0.get_device())))
-        lib_call(*args)
-        if single_out:
-            return tensors[result_idx[0]]
-        if result_idx:
-            return [tensors[i] for i in result_idx]
-        return None
-
-    return bound
-
-
-def fast(kernel, *args):
-    """Dispatch ``kernel`` with explicit output tensors (stock path).
-
-    Stage 2 uses the stock call so callers pass pre-allocated outputs
-    (y_flat NCHW views etc.); the Cython-bypass direct binding above
-    requires output auto-allocation and is re-enabled as a Stage 3
-    host-overhead item.
-    """
-    return kernel(*args)
-
-
-def _ceil16(v):
-    return (v + 15) // 16 * 16
-
-
-def _emit_cid_decompose(cid, flat, m_blocks, n_blocks, BLOCK_M, Cout):
-    """Emit the (n, m_start, bn) decomposition inside a kernel body.
-
-    flat (N_img*m_blocks == 1) avoids the TIR div/mod chain entirely --
-    compound div indices in the weight-copy start and the fixpipe dst row
-    were the last verified breaking shape.  Non-flat shapes keep the
-    general decomposition (L1 extensions; to revisit if they mis-lower).
-    """
-    if flat:
-        n = 0
-        m_start = 0
-        bn = cid
-    else:
-        n = cid // (m_blocks * n_blocks)
-        rem = cid % (m_blocks * n_blocks)
-        m_start = (rem // n_blocks) * BLOCK_M
-        bn = rem % n_blocks
-    return n, m_start, bn
-
-
-def _emit_m_end(flat, m_start, BLOCK_M, Cout):
-    """Per-image fixpipe row end: min(m_start + BLOCK_M, Cout).
-
-    Output is a single (N_img*Cout, n_cols) buffer, so a buffer-level clamp
-    cannot stop an image's garbage weight-pad rows (m_start+tailM .. m_start+
-    BLOCK_M) from spilling into the NEXT image's channel rows: the row end
-    must clamp to the per-image channel count itself.  flat folds to a
-    Python literal (byte-identical to the old buffer-clamped code); non-flat
-    keeps the runtime TIR min (the same Select-clamp shape the fixpipe arg
-    lowering already evaluates correctly).
-    """
-    if flat:
-        return min(BLOCK_M, Cout)
-    return T.min(m_start + BLOCK_M, Cout)
-
-
-def _tap_c0(kb, tap, k_blocks, BLOCK_K, Cin_pad):
-    """Channel-interval start of (kb, tap); TIR primitives only (the
-    plain-Python conditional form trips the TVM script parser on TIR
-    operands).  This TIR-max/min source-index form is the mode-D verified
-    shape; only the weight-copy and fixpipe extents needed constants."""
-    return T.max(kb * BLOCK_K - tap * Cin_pad, 0)
-
-
-def _tap_c1(kb, tap, k_blocks, BLOCK_K, Cin_pad):
-    """Channel-interval end of (kb, tap)."""
-    return T.min(Cin_pad, kb * BLOCK_K + BLOCK_K - tap * Cin_pad)
-
-
-def _pick_block_w(block_n, row_width):
-    """Run width that divides BOTH the tile width and the row width.
-
-    Both are 16-multiples, so gcd >= 16 always exists; a run therefore
-    never crosses a row boundary (no skipped-run holes in x_l1).
-    """
-    assert row_width % 16 == 0 and block_n % 16 == 0
-    return gcd(block_n, row_width)
 
 
 # =============================================================================
@@ -1060,8 +477,6 @@ def _pre_amax2_kernel(nx, gx, CHUNKX, nw, gw, CHUNKW):
                     T.copy(mw, AW[bid - gx : bid - gx + 1])
 
     return main
-
-
 
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
@@ -1279,9 +694,29 @@ def _pre_weight_kernel(
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
 def _pre_fused_plane_kernel(
-    N, Cin, Cin_pad, H, W, HP1, Wp, pt, in_dtype, out_dtype, cast_mode,
-    RPC, BK, Cout, TAPS, Kpad, K_eff, bias_len, has_bias, ones_w, COB,
-    src_row, src_pad,
+    N,
+    Cin,
+    Cin_pad,
+    H,
+    W,
+    HP1,
+    Wp,
+    pt,
+    in_dtype,
+    out_dtype,
+    cast_mode,
+    RPC,
+    BK,
+    Cout,
+    TAPS,
+    Kpad,
+    K_eff,
+    bias_len,
+    has_bias,
+    ones_w,
+    COB,
+    src_row,
+    src_pad,
 ):
     """fp16/bf16 input-plane prep + weight prep in ONE launch.
 
@@ -1410,9 +845,7 @@ def _pre_fused_plane_kernel(
 
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
-def _pre_weight_split_kernel(
-    Cout, Cin, TAPS, Cin_pad, Kpad, bias_col, bias_len, has_bias, COB, src_row, src_pad, GAW, GAX
-):
+def _pre_weight_split_kernel(Cout, Cin, TAPS, Cin_pad, Kpad, bias_col, bias_len, has_bias, COB, src_row, src_pad, GAW, GAX):
     """fp32 weight -> three tap-major fp16 planes (vgather), rev3 + tier.
 
       w'  = w * 2^-kw                    (tier scale, exact; kx==0 -> rev3)
@@ -1589,7 +1022,6 @@ def _pre_weight_split_kernel(
                                 T.copy(b_lo16, WTR[co, bias_col : bias_col + 1])
 
     return main
-
 
 
 # =============================================================================
@@ -1963,6 +1395,7 @@ def _gemm_hilo_kernel(
 
     return main
 
+
 # =============================================================================
 # Post-processing# =============================================================================
 # Post-processing: dense-grid repack with subsample (P2 fallback)
@@ -2070,9 +1503,7 @@ def _post_nchw_row_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dty
 
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
-def _post_nchw_band_tier_kernel(
-    N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dtype, RPC, COB, has_bias
-):
+def _post_nchw_band_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dtype, RPC, COB, has_bias):
     """Band vgather repack + fp32 tier unscale/bias (r7 hybrid-B).
 
     Same geometry as `_post_nchw_band_kernel`; the loaded band is multiplied
@@ -2130,9 +1561,7 @@ def _post_nchw_band_tier_kernel(
 
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
-def _post_nchw_row_tier_kernel(
-    N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dtype, RPC, COB, has_bias
-):
+def _post_nchw_row_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dtype, RPC, COB, has_bias):
     """Row-wise repack + fp32 tier unscale/bias (r7 hybrid-B)."""
     bands = (h_out + RPC - 1) // RPC
     cblocks = (Cout + COB - 1) // COB
@@ -2187,9 +1616,7 @@ def _post_nchw_row_tier_kernel(
 
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
-def _post_compact_kernel(
-    N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TIER=0, has_bias=False
-):
+def _post_compact_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TIER=0, has_bias=False):
     """[RPC, w_out_k] -> [RPC, w_out] band compression (DESIGN.md 1.4-7).
 
     Two wide DMAs per (n, co, band): the GM->UB load truncates each row to
@@ -2286,9 +1713,7 @@ def _post_compact_kernel(
 
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
-def _post_batch_kernel(
-    N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, has_bias=False
-):
+def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, has_bias=False):
     """Channel-batched [rows, w_k] -> [rows, w_out] compression (perf r3-1).
 
     One block owns COB *consecutive* channels of one image at FULL height:
@@ -2423,36 +1848,6 @@ def _pick_cchunk(cinp, wpad_t, elem_bytes, w_small=False):
     return 16
 
 
-def _alloc_weight_single(bias, Cout, Cin, taps, cinp, K_pad, in_dtype, gemm_dtype, w_rows):
-    """WT + OFF table + bias stub for the single-plane weight path.
-
-    Allocation split from the launch so the fused prep+weight kernel (Stage 3
-    iter-6) can fill the very same buffers with one launch.
-    """
-    has_bias = bias is not None
-    bias_len = Cout if has_bias else 1
-    wt = torch.empty((w_rows, K_pad), dtype=_torch_dtype(gemm_dtype), device="npu")
-    bias_arg = bias if has_bias else torch.empty((1,), dtype=_torch_dtype(in_dtype), device="npu")
-    src_row = Cin * taps
-    src_pad = _ceil16(src_row + 16)
-    off = _weight_off_table(Cin, taps, cinp, K_pad, src_row)
-    return wt, bias_arg, off, src_row, src_pad, bias_len, int(has_bias)
-
-
-def _alloc_weight_split(bias, Cout, Cin, taps, cinp, K_pad, w_rows):
-    """WT_hi / WT_dn / WT_res + OFF table + bias stub for the fp32 path (rev3)."""
-    has_bias = bias is not None
-    bias_len = Cout if has_bias else 1
-    wt = torch.empty((w_rows, K_pad), dtype=torch.float16, device="npu")
-    wtd = torch.empty((w_rows, K_pad), dtype=torch.float16, device="npu")
-    wtr = torch.empty((w_rows, K_pad), dtype=torch.float16, device="npu")
-    bias_arg = bias if has_bias else torch.empty((1,), dtype=torch.float32, device="npu")
-    src_row = Cin * taps
-    src_pad = _ceil16(src_row + 16)
-    off = _weight_off_table(Cin, taps, cinp, K_pad, src_row)
-    return wt, wtd, wtr, bias_arg, off, src_row, src_pad, bias_len, int(has_bias)
-
-
 def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=None):
     """Repack the dense GEMM output y [N*Cout, n_cols] into NCHW rows,
     subsampling rows by st and columns by cst.  Returns the NCHW view.
@@ -2484,9 +1879,7 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
                 if cob <= cob_ub:
                     y2 = y.view(N * Cout * h_out, w_k)
                     out2 = out_flat.view(N * Cout * h_out, w_out)
-                    kpost = _post_batch_kernel(
-                        N, Cout, h_out, w_out, w_k, out_dtype, cob, 1, bool(has_bias)
-                    )
+                    kpost = _post_batch_kernel(N, Cout, h_out, w_out, w_k, out_dtype, cob, 1, bool(has_bias))
                     fast(kpost, y2, fg_t, bias_arg, out2)
                     return out_flat.view(N, Cout, h_out, w_out)
         rpc = max(1, min(131072 // (max(w_out, 1) * elem), h_out))
@@ -2498,9 +1891,7 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
         ptarget = 128 if N * Cout * pbands <= 512 else 256
         while N * Cout * pbands // pcob > ptarget and pcob < 64:
             pcob *= 2
-        kpost = _post_compact_kernel(
-            N, Cout, h_out, w_out, w_k, out_dtype, rpc, pcob, 1, bool(has_bias)
-        )
+        kpost = _post_compact_kernel(N, Cout, h_out, w_out, w_k, out_dtype, rpc, pcob, 1, bool(has_bias))
         fast(
             kpost,
             y.view(N * Cout, h_out, w_k),
@@ -2555,7 +1946,7 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
     key = (w_out, int(cst), y.dtype)
     off = _GATHER_OFFSET_CACHE.get(key)
     if off is None:
-        off = torch.from_numpy((np.arange(w_out, dtype=np.uint32) * int(cst) * elem)).to(y.device)
+        off = torch.from_numpy(np.arange(w_out, dtype=np.uint32) * int(cst) * elem).to(y.device)
         _GATHER_OFFSET_CACHE[key] = off
     if cst > 1 and st == 1 and w_out % 16 == 0:
         band_rpc = max(1, min(140 * 1024 // ((w_k + w_out) * elem), h_out))
@@ -2652,6 +2043,7 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
     )
     return out_flat.view(N, Cout, h_out, w_out)
 
+
 def _gemm_dtype_for(in_dtype):
     """(gemm_dtype, cast_mode) from the input dtype and the bf16 switch."""
     if in_dtype == "bfloat16" and _BF16_NATIVE:
@@ -2712,8 +2104,20 @@ def _run_weight_single(w3d, bias, Cout, Cin, taps, Cin_pad, TAPS_pad, K_pad, K_e
 
 
 def _run_weight_split(
-    w3d, bias, Cout, Cin, taps, Cin_pad, TAPS_pad, K_pad, K_eff, ones_w, w_rows,
-    amax_w, amax_x, fg_t,
+    w3d,
+    bias,
+    Cout,
+    Cin,
+    taps,
+    Cin_pad,
+    TAPS_pad,
+    K_pad,
+    K_eff,
+    ones_w,
+    w_rows,
+    amax_w,
+    amax_x,
+    fg_t,
 ):
     """fp32 tier: fill WT_hi / WT_dn / WT_res + zero ONES strip.
 
@@ -2757,6 +2161,7 @@ def _run_weight_split(
         fg_t,
     )
     return wt, wtd, wtr, ones
+
 
 def _run_1x1(x, filter, bias, N, Cin, Cout, H, W, K_eff, K_pad, BLOCK_M, BN1, BLOCK_K, in_dtype, out_dtype):
     """P4 dispatch: direct GEMM over x_flat [N*Cin, H*W], no pad plane."""
@@ -2824,7 +2229,7 @@ def conv_2d(x, filter, bias, strides, pads, dilations=None):
     if bias is not None and not bias.is_contiguous():
         raise NotImplementedError("conv_2d requires contiguous bias")
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise NotImplementedError("fp16/bf16/fp32 only (got %s)" % x.dtype)
+        raise NotImplementedError(f"fp16/bf16/fp32 only (got {x.dtype})")
     if bias is not None and bias.dtype != x.dtype:
         raise NotImplementedError("bias dtype must match x dtype")
 
@@ -3106,6 +2511,7 @@ def conv_2d(x, filter, bias, strides, pads, dilations=None):
         out_dtype,
     )
 
+
 # =============================================================================
 # Standalone smoke self-test (PR 1558 format: `Kernel Output Match!`)
 # =============================================================================
@@ -3145,4 +2551,3 @@ def _smoke():
 
 if __name__ == "__main__":
     _smoke()
-
