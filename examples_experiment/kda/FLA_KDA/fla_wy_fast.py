@@ -134,7 +134,9 @@ def fla_wy_fwd_u_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             bh = bbh % H
             s0 = bs * BS
 
-            A_l1 = T.alloc_shared([BS, BS], "bfloat16")
+            a_bf = T.alloc_shared([BS, BS], "bfloat16")
+            a_ub = T.alloc_shared([BS, BS], "float32")
+            A_l1 = T.alloc_shared([BS, BS], "float32")
             beta_tile = T.alloc_shared([BS * H], "bfloat16")
             off_i32 = T.alloc_shared([BS], "int32")
             off_u32 = T.alloc_shared([BS], "uint32")
@@ -143,16 +145,15 @@ def fla_wy_fwd_u_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             bt2d = T.alloc_shared([BS, bDV], "float32")
             v_half = T.alloc_shared([BS, bDV], "bfloat16")
             v_ub = T.alloc_shared([BS, bDV], "float32")
-            vb_hi_ub = T.alloc_shared([BS, bDV], "bfloat16")
-            vb_hi_f32 = T.alloc_shared([BS, bDV], "float32")
-            vb_lo_f32 = T.alloc_shared([BS, bDV], "float32")
-            vb_lo_ub = T.alloc_shared([BS, bDV], "bfloat16")
-            vb_hi_l1 = T.alloc_shared([BS, bDV], "bfloat16")
-            vb_lo_l1 = T.alloc_shared([BS, bDV], "bfloat16")
+            vb_l1 = T.alloc_shared([BS, bDV], "float32")
             u_frag = T.alloc_fragment([BS, bDV], "float32")
             u_ub = T.alloc_shared([BS, bDV], "float32")
             u_half = T.alloc_shared([BS, bDV], "bfloat16")
 
+            # A staged to fp32 L1 once (outside the pipeline: A is only
+            # consumed by the gemm, which does not have the address bug)
+            T.copy(A[bb, s0 : s0 + BS, bh, :], a_bf)
+            T.copy(a_bf, a_ub)
             T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
             T.tile.arith_progression(off_i32, bh * 2, H * 2)
             T.reinterpretcast(off_u32, off_i32, "uint32_t")
@@ -160,26 +161,18 @@ def fla_wy_fwd_u_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             T.copy(bt_bf, bt)
 
             for i_v in T.Pipelined(DV // bDV, num_stages=2):
-                T.copy(A[bb, s0 : s0 + BS, bh, :], A_l1)
+                T.copy(a_ub, A_l1)
                 T.copy(
                     V[bb, s0 : s0 + BS, bh, i_v * bDV : (i_v + 1) * bDV],
                     v_half,
                 )
                 T.copy(v_half, v_ub)
-                # row-scalar broadcast via Broadcast DMA + one full-tile mul
-                # (64 thin per-row Muls -> 2 fat vector ops; antipattern
-                # "Vector Core 内逐元素/逐行 for loop 计算")
                 T.tile.broadcast(bt2d, bt, axis=1)
                 T.tile.mul(v_ub, v_ub, bt2d)
-                # bf16 hi/lo split of beta*v (A stays bf16: exact operand)
-                T.copy(v_ub, vb_hi_ub)
-                T.copy(vb_hi_ub, vb_hi_f32)
-                T.tile.sub(vb_lo_f32, v_ub, vb_hi_f32)
-                T.copy(vb_lo_f32, vb_lo_ub)
-                T.copy(vb_hi_ub, vb_hi_l1)
-                T.copy(vb_lo_ub, vb_lo_l1)
-                T.gemm_v0(A_l1, vb_hi_l1, u_frag, init=True)
-                T.gemm_v0(A_l1, vb_lo_l1, u_frag, init=False)
+                # native fp32 gemm (fp32 A/B correctness verified on this
+                # baseline; the historical hi/lo split is deleted)
+                T.copy(v_ub, vb_l1)
+                T.gemm_v0(A_l1, vb_l1, u_frag, init=True)
                 T.copy(u_frag, u_ub)
                 T.copy(u_ub, u_half)
                 T.copy(
@@ -215,7 +208,9 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             bh = bbh % H
             s0 = bs * BS
 
-            A_l1 = T.alloc_shared([BS, BS], "bfloat16")
+            a_bf = T.alloc_shared([BS, BS], "bfloat16")
+            a_ub = T.alloc_shared([BS, BS], "float32")
+            A_l1 = T.alloc_shared([BS, BS], "float32")
             beta_tile = T.alloc_shared([BS * H], "bfloat16")
             off_i32 = T.alloc_shared([BS], "int32")
             off_u32 = T.alloc_shared([BS], "uint32")
@@ -228,12 +223,7 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             gL_ub = T.alloc_shared([BS, bDK], "float32")
             gexp_ub = T.alloc_shared([BS, bDK], "float32")
             kbg_f32 = T.alloc_shared([BS, bDK], "float32")
-            kbg_hi_ub = T.alloc_shared([BS, bDK], "bfloat16")
-            kbg_hi_f32 = T.alloc_shared([BS, bDK], "float32")
-            kbg_lo_f32 = T.alloc_shared([BS, bDK], "float32")
-            kbg_lo_ub = T.alloc_shared([BS, bDK], "bfloat16")
-            kbg_hi_l1 = T.alloc_shared([BS, bDK], "bfloat16")
-            kbg_lo_l1 = T.alloc_shared([BS, bDK], "bfloat16")
+            kbg_l1 = T.alloc_shared([BS, bDK], "float32")
             w_frag = T.alloc_fragment([BS, bDK], "float32")
             w_ub = T.alloc_shared([BS, bDK], "float32")
             w_half = T.alloc_shared([BS, bDK], "bfloat16")
@@ -242,6 +232,8 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             kg_ub = T.alloc_shared([BS, bDK], "float32")
             kg_half = T.alloc_shared([BS, bDK], "bfloat16")
 
+            T.copy(A[bb, s0 : s0 + BS, bh, :], a_bf)
+            T.copy(a_bf, a_ub)
             T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
             T.tile.arith_progression(off_i32, bh * 2, H * 2)
             T.reinterpretcast(off_u32, off_i32, "uint32_t")
@@ -249,7 +241,7 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             T.copy(bt_bf, bt)
 
             for i_k in T.Pipelined(DK // bDK, num_stages=2):
-                T.copy(A[bb, s0 : s0 + BS, bh, :], A_l1)
+                T.copy(a_ub, A_l1)
                 T.copy(
                     K[bb, s0 : s0 + BS, bh, i_k * bDK : (i_k + 1) * bDK],
                     k_half,
@@ -265,15 +257,9 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
                 T.tile.broadcast(bt2d, bt, axis=1)
                 T.tile.mul(kbg_f32, k_ub, bt2d)
                 T.tile.mul(kbg_f32, kbg_f32, gexp_ub)
-                # bf16 hi/lo split of K_bg
-                T.copy(kbg_f32, kbg_hi_ub)
-                T.copy(kbg_hi_ub, kbg_hi_f32)
-                T.tile.sub(kbg_lo_f32, kbg_f32, kbg_hi_f32)
-                T.copy(kbg_lo_f32, kbg_lo_ub)
-                T.copy(kbg_hi_ub, kbg_hi_l1)
-                T.copy(kbg_lo_ub, kbg_lo_l1)
-                T.gemm_v0(A_l1, kbg_hi_l1, w_frag, init=True)
-                T.gemm_v0(A_l1, kbg_lo_l1, w_frag, init=False)
+                # native fp32 gemm (verified on this baseline; hi/lo deleted)
+                T.copy(kbg_f32, kbg_l1)
+                T.gemm_v0(A_l1, kbg_l1, w_frag, init=True)
                 T.copy(w_frag, w_ub)
                 T.copy(w_ub, w_half)
                 T.copy(
