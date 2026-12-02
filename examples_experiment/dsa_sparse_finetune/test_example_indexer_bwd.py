@@ -4,9 +4,6 @@ import sys
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from example_indexer_bwd import indexer_bwd_interface  # noqa: E402
-
 
 def ref_indexer_bwd(
     Q: torch.Tensor,
@@ -82,6 +79,14 @@ def test_kernel(
     D=128,
     topk=64,
 ):
+    # Imported here rather than at module level, so that an operator that
+    # fails to import fails this test instead of interrupting the collection
+    # of every other test in the same run.
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from example_indexer_bwd import indexer_bwd_interface
+
     torch.manual_seed(42)
     q = torch.randn((S, H, D)).npu().bfloat16()
     w = torch.randn((S, H)).npu().bfloat16()
