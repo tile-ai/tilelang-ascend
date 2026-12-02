@@ -100,9 +100,9 @@ def test_sparse_mla_topk_reducesum_golden() -> None:
     err_ratio = get_err_ratio(attn_score, ref_attn_score)
     print(f"attn_score err: {abs_err:.6f} ratio: {err_ratio:.6f}")
 
-    assert (
-        err_ratio <= ERR_RATIO_MAX and abs_err <= ABS_ERR_MAX
-    ), f"attn_score exceeds tolerance (err_ratio <= {ERR_RATIO_MAX:g}, abs_err <= {ABS_ERR_MAX:g})"
+    assert err_ratio <= ERR_RATIO_MAX and abs_err <= ABS_ERR_MAX, (
+        f"attn_score exceeds tolerance (err_ratio <= {ERR_RATIO_MAX:g}, abs_err <= {ABS_ERR_MAX:g})"
+    )
     print(f"PASS: attn_score within tolerance (err_ratio <= {ERR_RATIO_MAX:g}, abs_err <= {ABS_ERR_MAX:g})")
 
 
