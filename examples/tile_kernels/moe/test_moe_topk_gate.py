@@ -26,21 +26,23 @@ def _load_example() -> ModuleType:
 # The example is already written as Pytest cases and asserts the selected
 # indices against a stable topk, but nothing collects it: the legacy runner
 # skips test_*.py by name and this file is not one. Its own parameter set is
-# twenty expert configurations against two token counts, which is more than a
-# per-commit run needs, so these take the smallest, the largest and one in
-# between of the expert counts.
-_EXPERTS = [16, 72, 144]
+# ten (num_experts, num_topk) configurations, each against two token counts,
+# for the forward and the backward kernel alike, which is more than a
+# per-commit run needs. These take the smallest and the largest configuration
+# (the largest is also the only one that selects eight experts per token) and
+# two in between.
+_EXPERT_CONFIGS = [(16, 6), (72, 6), (144, 6), (256, 8)]
 
 
 @pytest.mark.parametrize("num_tokens", [4001, 8001])
-@pytest.mark.parametrize("num_experts", _EXPERTS)
-def test_topk_gate(num_tokens, num_experts) -> None:
+@pytest.mark.parametrize(("num_experts", "num_topk"), _EXPERT_CONFIGS)
+def test_topk_gate(num_tokens, num_experts, num_topk) -> None:
     example = _load_example()
-    example.test_topk_gate({"num_tokens": num_tokens, "num_experts": num_experts, "num_topk": 6})
+    example.test_topk_gate({"num_tokens": num_tokens, "num_experts": num_experts, "num_topk": num_topk})
 
 
 @pytest.mark.parametrize("num_tokens", [4001, 8001])
-@pytest.mark.parametrize("num_experts", _EXPERTS)
-def test_topk_gate_backward(num_tokens, num_experts) -> None:
+@pytest.mark.parametrize(("num_experts", "num_topk"), _EXPERT_CONFIGS)
+def test_topk_gate_backward(num_tokens, num_experts, num_topk) -> None:
     example = _load_example()
-    example.test_topk_gate_backward({"num_tokens": num_tokens, "num_experts": num_experts, "num_topk": 6})
+    example.test_topk_gate_backward({"num_tokens": num_tokens, "num_experts": num_experts, "num_topk": num_topk})
