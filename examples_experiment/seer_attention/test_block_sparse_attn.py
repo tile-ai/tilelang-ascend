@@ -29,9 +29,9 @@ def _load_block_sparse_attn_example() -> ModuleType:
 # from collecting its functions twice.
 def test_topk_sparse_attention_accuracy() -> None:
     example = _load_block_sparse_attn_example()
-    example.test_topk_sparse_attention_accuracy()
+    example.test_topk_sparse_attention()
 
 
 def test_topk_sparse_attention_qlen_lt_klen_accuracy() -> None:
     example = _load_block_sparse_attn_example()
-    example.test_topk_sparse_attention_qlen_lt_klen_accuracy()
+    example.test_topk_sparse_attention_qlen_lt_klen()
