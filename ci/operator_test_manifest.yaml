@@ -269,6 +269,9 @@ mappings:
   # examples_experiment/hadamard_transform
   examples_experiment/hadamard_transform/example_hadamard_transform.py: examples_experiment/hadamard_transform/test_example_hadamard_transform.py
 
+  # examples_experiment/kda
+  examples_experiment/kda/FLA_KDA/fla_chunk_inter.py: examples_experiment/kda/FLA_KDA/test_fla_chunk_inter.py
+
   # examples_experiment/random_1d
   examples_experiment/random_1d/random_1d.py: examples_experiment/random_1d/test_random_1d.py
 
