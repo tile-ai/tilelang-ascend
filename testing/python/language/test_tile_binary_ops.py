@@ -1,7 +1,10 @@
-"""Binary operator test infrastructure (T.tile.add, .sub, .mul, ...)."""
+"""T.tile binary operator tests (T.tile.max / T.tile.min).
 
-import inspect
-from typing import NamedTuple
+Self-contained suite: the two operators share the base test classes and kernel
+factories defined below, and each operator only supplies a spec. This replaces
+the former ``testing/python/base`` shared module so that changes to this file
+are always collected by the incremental CI run (it is a real ``test_*.py``).
+"""
 
 import pytest
 import torch
@@ -9,7 +12,89 @@ import torch
 import tilelang
 import tilelang.language as T
 
-from base.common import DTYPE_MAP, DEFAULT_PASS_CONFIGS, assert_close_npu, make_test_data, skip_if_missing
+
+# ---------------------------------------------------------------------------
+# Precision tolerance table — graded by dtype (NOT a flat 1e-2 for all)
+# ---------------------------------------------------------------------------
+TOLERANCE = {
+    "float32": {"rtol": 1e-5, "atol": 1e-5},
+    "float": {"rtol": 1e-5, "atol": 1e-5},
+    "float16": {"rtol": 1e-3, "atol": 1e-3},
+    "bfloat16": {"rtol": 7.8e-3, "atol": 7.8e-3},
+    "int8": {"rtol": 0, "atol": 0},
+    "int16": {"rtol": 0, "atol": 0},
+    "int32": {"rtol": 0, "atol": 0},
+    "uint8": {"rtol": 0, "atol": 0},
+    "uint16": {"rtol": 0, "atol": 0},
+    "uint32": {"rtol": 0, "atol": 0},
+}
+
+
+# ---------------------------------------------------------------------------
+# TileLang dtype string  →  torch dtype
+# ---------------------------------------------------------------------------
+DTYPE_MAP = {
+    "float": torch.float32,
+    "float32": torch.float32,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "int8": torch.int8,
+    "int16": torch.int16,
+    "int32": torch.int32,
+    "uint8": torch.uint8,
+    "uint16": torch.uint16,
+    "uint32": torch.uint32,
+}
+
+
+# ---------------------------------------------------------------------------
+# Default pass_configs for Developer mode tests
+# ---------------------------------------------------------------------------
+DEFAULT_PASS_CONFIGS = {
+    tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: True,
+    tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_SYNC: True,
+    tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: True,
+    tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: True,
+}
+
+
+# ---------------------------------------------------------------------------
+# Assertion helper — handles uint16/uint32 that torch-npu can't compare
+# ---------------------------------------------------------------------------
+def assert_close_npu(actual, expected, dtype, **override):
+    """Compare NPU output with golden reference using dtype-graded tolerance.
+
+    Usage:
+        assert_close_npu(result, expected, "float16")
+        assert_close_npu(result, expected, "float32", rtol=1e-4)  # override
+    """
+    tol = {**TOLERANCE.get(dtype, {"rtol": 1e-2, "atol": 1e-2}), **override}
+    # torch-npu doesn't support isclose for uint16/uint32
+    if dtype in ("uint16", "uint32"):
+        int_dtype = getattr(torch, dtype.replace("uint", "int"))
+        actual = actual.to(int_dtype)
+        expected = expected.to(int_dtype)
+    torch.testing.assert_close(actual, expected, **tol)
+
+
+# ---------------------------------------------------------------------------
+# Test data generator — integers for int types, randn for float types
+# ---------------------------------------------------------------------------
+def make_test_data(shape, dtype, *, low=-100, high=100, device="npu"):
+    """Generate random test data appropriate for the dtype.
+
+    - Integer types: uniform random in [low, high]
+    - Float types: standard normal
+    """
+    torch_dtype = DTYPE_MAP[dtype]
+    if dtype in ("int8", "int16", "int32", "uint8", "uint16", "uint32"):
+        return torch.randint(low, high, shape, dtype=torch_dtype, device=device)
+    return torch.randn(shape, dtype=torch_dtype, device=device)
+
+
+def skip_if_missing(op, attr):
+    if not getattr(op, attr):
+        pytest.skip(f"No {attr}")
 
 
 def make_binary_kernel(tile_op):
@@ -657,31 +742,63 @@ class _BinaryOpBoundary:
         torch.testing.assert_close(out.cpu().float(), self.op.golden(a, b[:64]).float(), rtol=1e-2, atol=1e-2)
 
 
-class BinaryOpTestClasses(NamedTuple):
-    Compile: type[_BinaryOpCompile]
-    E2E: type[_BinaryOpE2E]
-    Boundary: type[_BinaryOpBoundary]
+# ---------------------------------------------------------------------------
+# Operator specs and concrete test classes
+# ---------------------------------------------------------------------------
+max_spec = BinaryOpSpec(
+    name="max",
+    tile_op=T.tile.max,
+    golden=torch.maximum,
+    supported_dtypes=["float16", "float32", "int16", "int32"],
+    low_priority_dtypes=["float16", "int16", "int32"],
+    kernel_1d=make_1d_kernel(T.tile.max),
+    kernel_buffload=make_buffload_kernel(T.tile.max),
+    kernel_row_slice=make_row_slice_kernel(T.tile.max),
+    kernel_multidim_buffload=make_multidim_buffload_kernel(T.tile.max),
+    mismatch_kernels=(
+        lambda: make_src0_mismatch_kernel(T.tile.max),
+        lambda: make_region_mismatch_kernel(T.tile.max),
+        lambda: make_buffer_mismatch_kernel(T.tile.max),
+    ),
+)
+
+min_spec = BinaryOpSpec(
+    name="min",
+    tile_op=T.tile.min,
+    golden=torch.minimum,
+    supported_dtypes=["float16", "float32", "int16", "int32"],
+    low_priority_dtypes=["float16", "int16", "int32"],
+    kernel_1d=make_1d_kernel(T.tile.min),
+    kernel_buffload=make_buffload_kernel(T.tile.min),
+    kernel_row_slice=make_row_slice_kernel(T.tile.min),
+    kernel_multidim_buffload=make_multidim_buffload_kernel(T.tile.min),
+    mismatch_kernels=(
+        lambda: make_src0_mismatch_kernel(T.tile.min),
+        lambda: make_region_mismatch_kernel(T.tile.min),
+        lambda: make_buffer_mismatch_kernel(T.tile.min),
+    ),
+)
 
 
-def register_binary_op_tests(spec) -> BinaryOpTestClasses:
-    """Create TestTile{Name}Compile / E2E / Boundary classes in the caller's module.
+class TestTileMaxCompile(_BinaryOpCompile):
+    op = max_spec
 
-    Also creates ``_``-prefixed base classes and returns them as a
-    :class:`BinaryOpTestClasses` tuple so callers can subclass them for
-    override scenarios (e.g. extra parametrize decorators).
-    """
-    caller_globals = inspect.currentframe().f_back.f_globals
-    prefix = f"TestTile{spec.name.capitalize()}"
-    base_classes = []
-    for suffix, base in [
-        ("Compile", _BinaryOpCompile),
-        ("E2E", _BinaryOpE2E),
-        ("Boundary", _BinaryOpBoundary),
-    ]:
-        # Inject into globals (existing behavior, backward compatible)
-        cls = type(f"{prefix}{suffix}", (base,), {"op": spec})
-        caller_globals[cls.__name__] = cls
-        # Create _-prefixed version for override scenarios
-        base_cls = type(f"_{prefix}{suffix}", (base,), {"op": spec})
-        base_classes.append(base_cls)
-    return BinaryOpTestClasses(*base_classes)
+
+class TestTileMaxE2E(_BinaryOpE2E):
+    op = max_spec
+
+
+class TestTileMaxBoundary(_BinaryOpBoundary):
+    op = max_spec
+
+
+class TestTileMinCompile(_BinaryOpCompile):
+    op = min_spec
+
+
+class TestTileMinE2E(_BinaryOpE2E):
+    op = min_spec
+
+
+class TestTileMinBoundary(_BinaryOpBoundary):
+    op = min_spec
