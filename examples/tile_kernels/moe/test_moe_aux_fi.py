@@ -43,9 +43,10 @@ def _load_moe_aux_fi_example() -> ModuleType:
 
 
 def test_moe_aux_fi_accuracy(isolated_kernel_cache) -> None:
-    # The example is already written as Pytest cases (test_aux_fi, which checks
-    # against aux_fi_ref with np.testing.assert_allclose), but nothing collects
-    # it: the legacy runner skips test_*.py by name and this file is not one.
+    # The example is written as Pytest cases (test_aux_fi, which checks against
+    # aux_fi_ref with np.testing.assert_allclose), and its __main__ runs them
+    # through pytest.main(), which is how the legacy runner has been executing
+    # them. Registered here, they run in the operator Pytest session instead.
     # Its parameter set (24 cases at 4001 tokens without TK_FULL_TEST) comes
     # from the module itself, so the cases are run here in a loop rather than
     # copied into a parametrize list, and every failing one is reported.

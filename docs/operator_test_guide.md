@@ -89,7 +89,7 @@ pytest 分两步:先「收集」(把每个 `test_*.py` import 一遍,看看里�
 args = parser.parse_args()      # 它去读 sys.argv
 ```
 
-而 CI 跑的是 `pytest --forked -n 8 -m "..."`,`sys.argv` 里全是 pytest 的参数。算子的 parser 不认识 `--forked`,直接 `SystemExit`。
+而 CI 跑的是 `pytest --forked -n 4 -m "..."` 这样的命令(只提交已登记的测试文件时为 `-n 4`,改动算子目录或触发全量时为 `-n 8`),`sys.argv` 里全是 pytest 的参数。算子的 parser 不认识 `--forked`,直接 `SystemExit`。
 
 所以加载前把 `sys.argv` 临时换成算子自己的样子,加载完换回来 —— 样板里就是这么写的:
 
@@ -166,7 +166,7 @@ def _run_example(*argv) -> None:
 
 ### 算子会清编译缓存的,要隔离缓存目录
 
-有的算子在顶层或被测试调用的函数里执行 `tilelang.cache.clear_cache()`。CI 是 8 路并行,清的是共享的缓存目录,会把同一批其它测试正在编译的 kernel 删掉。这种测试加一个 fixture,把缓存目录临时指到用例自己的临时目录:
+有的算子在顶层或被测试调用的函数里执行 `tilelang.cache.clear_cache()`。CI 是多进程并行(`-n 4` 或 `-n 8`),清的是共享的缓存目录,会把同一批其它测试正在编译的 kernel 删掉。这种测试加一个 fixture,把缓存目录临时指到用例自己的临时目录:
 
 ```python
 @pytest.fixture
@@ -250,7 +250,7 @@ ci/operator_test_manifest.yaml       ← 名字已经预留好了，不用改，
 1. **加载算子那句写在测试函数里**,不写模块顶层 —— 写顶层的话一个算子失败会让整批测试 `Interrupted`
 2. 算子顶层有 `parse_args()` 的,**加载前后换掉 `sys.argv`**
 3. **别用 `subprocess` 包装原脚本** —— 覆盖率会记成 0
-4. **shape 挑小的** —— CI 是 8 路并行,照抄原文件的大 shape 容易 OOM
+4. **shape 挑小的** —— CI 是多进程并行(`-n 4` 或 `-n 8`),照抄原文件的大 shape 容易 OOM
 5. **确认真的执行了算子、失败会抛出来** —— 把金标改坏跑一次,应该 `failed`
 6. 算子会 `clear_cache()` 的,**隔离缓存目录**
 
