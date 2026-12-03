@@ -119,8 +119,9 @@ def make_buffload_kernel(tile_op):
 def make_multidim_buffload_kernel(tile_op):
     """Factory: multi-dimensional buffer-element scalar (S[1, 3]).
 
-    The front-end only uses the first index (flat index 1), which is what
-    constraint 7 documents — this kernel pins that behavior on hardware.
+    A multi-dimensional scalar BufferLoad resolves to the requested element:
+    S[1, 3] reads the element at the dense offset 1 * 8 + 3 = 11, not the
+    first index (S.flatten()[1]) the front-end used to forward silently.
     """
 
     def kernel(M, N, dtype="float"):
@@ -145,17 +146,28 @@ def make_multidim_buffload_kernel(tile_op):
 
 
 def run_multidim_buffload_op(kernel_factory, M, N, dtype, target, golden_fn):
-    """Multi-dim element access: result must equal golden(a, S.flat[1]) —
-    only the first index participates (constraint 7)."""
+    """Multi-dim element access: result must equal golden(a, S[1, 3]).
+
+    The scalar is the element S[1, 3] (dense offset 11), so a regression back
+    to "first index participates" (S.flatten()[1] == 1) is detected both by
+    the value check and by the explicit inequality guard below.
+    """
     func = kernel_factory(M, N, dtype=dtype)
     compiled = tilelang.compile(func, out_idx=[-1], pass_configs=DEFAULT_PASS_CONFIGS, target=target)
     torch.manual_seed(0)
     a = make_test_data((M, N), dtype, device="cpu")
-    s = torch.randn(2, 8, dtype=DTYPE_MAP[dtype])
+    # Distinct values: S[1, 3] == 11 while S.flatten()[1] == 1.
+    s = torch.arange(16, dtype=DTYPE_MAP[dtype]).reshape(2, 8)
     torch.npu.synchronize()
     b = compiled(a.npu(), s.npu())
     torch.npu.synchronize()
-    assert_close_npu(b.cpu(), golden_fn(a, s.view(-1)[1]), dtype)
+    result = b.cpu()
+    ref_requested_index = golden_fn(a, s[1, 3])
+    ref_first_index = golden_fn(a, s.view(-1)[1])
+    assert_close_npu(result, ref_requested_index, dtype)
+    assert not torch.allclose(result, ref_first_index), (
+        "multi-dim scalar BufferLoad regressed to the first index (S.flatten()[1]) instead of the requested element S[1, 3]"
+    )
 
 
 def make_row_slice_kernel(tile_op):
@@ -608,11 +620,10 @@ class _BinaryOpBoundary:
             golden_fn=self.op.golden,
         )
 
-    @pytest.mark.low_priority
     @pytest.mark.parametrize("target", ["ascendc", "pto"])
-    def test_multidim_buffload_takes_first_index(self, dtype, target):
-        """Multi-dim element access (S[1,3]) only uses the first index —
-        result equals golden(a, S.flatten()[1]) (constraint 7)."""
+    def test_multidim_buffload_takes_requested_index(self, dtype, target):
+        """Multi-dim element access (S[1,3]) resolves to the requested element —
+        result equals golden(a, S[1, 3]), not golden(a, S.flatten()[1])."""
         skip_if_missing(self.op, "kernel_multidim_buffload")
         run_multidim_buffload_op(self.op.kernel_multidim_buffload, 64, 128, dtype, target, golden_fn=self.op.golden)
 
