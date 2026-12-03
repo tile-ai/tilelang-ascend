@@ -10,63 +10,61 @@ bwd  (prepare_wy_repr_bwd): dA = -strict_tril(A_c^T @ S @ A_c^T),
                                   + rowsum((A_c^T@du) * v),
                             dg2 = K_bg * (A_c^T @ dw) + dg
 
-Developer mode, threads=1, bshd layout consumed directly (only zero-copy
-metadata views on the host side).
+REDESIGN STATUS (2026-12, WIP on toolchain baseline 52ef801f + catlass
+v2.2.0 + torch_npu 2.7.1.post11):
 
-Ascend toolchain adaptations (all empirically verified on 910B3):
+* Forward -- REDESIGNED, native fp32 GEMM. The historical bf16 hi/lo
+  operand splitting (2 gemms per tile, fp16-range limited) is deleted.
+  Native fp32 gemm_v0 was re-verified on this baseline: 64/64 matrix
+  cases (transpose_A/B x init/accumulate x magnitude regimes up to
+  3e4-squared dot products) pass with rel err < 7e-7. The generated
+  calls carry use_hf32=false (full fp32 mantissa). vs the upstream
+  Triton dtype semantics (beta*v / K_bg rounded to bf16 before the
+  GEMM): the native fp32 path is strictly closer to the fp32
+  mathematical reference for w and equal for u (whose error is
+  dominated by the bf16 output store), so the higher-precision path is
+  kept deliberately. Kernel count stays two (u / w+kg) -- the fused
+  single-kernel variants are blocked by toolchain constraints (see
+  below); perf is within measurement noise of the old hi/lo scheme
+  (median 4.766 vs 4.741 ms over 5 rounds).
 
-1. Kernel splitting. The C/V combine supports a SINGLE cross-core Pipelined
-   body per kernel, requires >= 2 loop iterations (extent-1 crashes codegen),
-   and mis-syncs V->C exchanges in plain serial loops. Each direction is
-   split into simple single-Pipelined kernels; cross-kernel accumulators
-   (dA partial, dbeta partial, S, Z) are handed over through GM.
+* Backward -- NOT REDESIGNED YET. The historical six-kernel pipeline
+  (k1/k2/v1/v2/z/da) is kept verbatim, still using fp16 hi/lo operand
+  splitting for every GEMM (fp32 gate 2^-10 is met via the split;
+  KNOWN LIMITATION: operands beyond the fp16 range, |x| > 65504 or
+  |x| < 2^-24, lose precision). The planned 2-kernel redesign is the
+  next phase; see the dev journal (redesign_fwd/PROGRESS.md).
 
-2. Emulated-precision GEMM. gemm_v0 with fp32 A/B is broken on this
-   toolchain (produces interleaved garbage even in isolation; no fp32 test
-   coverage exists in the repo). All GEMMs therefore run in reduced
-   precision with split operands accumulated in L0C:
-     * fwd: A stays bfloat16 (exact), the V-side product is split into
-       bfloat16 hi/lo (2 gemms) -> ~2^-16 relative error, far inside the
-       bf16 output gate (2^-6).
-     * bwd (fp32 gate 2^-10): every operand is split into fp16 hi/lo
-       (x = hi + lo, 3 gemms: hi@hi + hi@lo + lo@hi) -> ~2^-22 relative
-       error. KNOWN LIMITATION: operands beyond the fp16 range
-       (|x| > 65504 or |x| < 2^-24) lose precision (Boundary-class inputs).
-   Both schemes are validated against CPU mimics of the mixed-tolerance
-   gates.
+Toolchain constraints on this baseline, re-verified 2026-12:
 
-3. V->C exchanges (UB->L1) only happen inside the Pipelined loop: a
-   prologue exchange gets mis-versioned by the pipeline pass (stage-offset
-   reads of a once-written workspace).
+  FIXED (no longer applies):
+  - fp32 gemm_v0 corruption (#1921-era finding): fixed by the catlass
+    v2.2.0 bump; the hi/lo workaround in fwd is retired on that basis.
+  - multi-dim scalar BufferLoad index in T.tile binary ops: fixed
+    upstream (#1785).
 
-4. [B,S,H] beta loads use a flat-view span copy + arith_progression +
-   reinterpretcast + tile.gather (sub-32B strided DMA is unreliable, and
-   the gather chain breaks under threads=2 vid splitting).
+  STILL PRESENT (constrains kernel design):
+  - exactly ONE cross-core Pipelined body per kernel (codegen check);
+  - a Pipelined iteration containing >= 2 gemms corrupts the SECOND
+    gemm's first iteration (verified by u/w same-loop, u-removed and
+    order-swapped bisects; the reason the fwd stays two kernels);
+  - Pipelined extent must be exactly 2 (extent 1 crashes codegen,
+    extent >= 3 corrupts the 3rd iteration; #2007 unmerged), so
+    _pick_block_d forces block = dim // 2;
+  - GM stores from inside the Pipelined body trip the #2025
+    column-pack lowering (use-before-declaration of its scratch);
+  - V->C operand exchanges have no on-chip path: T.copy(UB, L1) is
+    lowered through an auto-injected GM workspace (visible in the
+    generated code as copy_gm_to_l1 from workspace_*), once per
+    pipeline stage (double-buffered per stage).
 
-5. The dbeta [B,S,H] scatter stages through a GM scratch with an explicit
-   MTE3->MTE2 flag sync (the compiler neither tracks aliased view params
-   nor keeps computed-source [64,1] scatters correct).
+  NOT RE-VERIFIED for this baseline (kept as-is, historical status):
+  - clear=False loop-carried reduce bug, exp lowering constraints,
+    out_idx absolute-index convention (harmless), L0C(fp32)->GM(bf16)
+    fixpipe conversion path (fwd stores via UB with explicit casts).
 
-6. Loop-carried reduce uses clear=True + T.tile.add accumulation (the
-   clear=False merge inside loops is a toolchain bug). exp only lowers on
-   bare buffer loads / whole tiles. Column-broadcast operands in 2D
-   T.Parallel are unsupported; row-scalar broadcasts and the fwd kg column
-   broadcast use T.tile.broadcast (axis=1 / axis=0) + full-tile 2D ops
-    instead of per-row serial tile loops (-26% .. -71% per kernel).
-
-7. out_idx uses absolute indices (auto-injected GM workspace params append
-   to the kernel signature and shift negative indices).
-
-8. L0C(fp32)->GM(bf16) direct fixpipe conversion is broken; fwd stores
-   stage through UB with an explicit cast copy. GM<->UB cast-on-copy for
-   bf16<->fp32 is equally broken (codegen emits a mismatched
-   copy_gm_to_ub<bfloat16_t> template call), so fwd loads keep a bf16
-   staging buffer + explicit UB cast.
-
-9. Host wrappers keep no internal torch.npu.synchronize (upstream wrapper
-   parity -- the do_bench harness owns synchronization) and cache the
-   strict-tril Msk constant once per (device, chunk) instead of
-   reconstructing it (CPU tril + H2D copy) on every call.
+Developer mode, threads=1, bshd layout consumed directly (zero-copy
+views on the host side only).
 """
 
 import tilelang
@@ -150,8 +148,12 @@ def fla_wy_fwd_u_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             u_ub = T.alloc_shared([BS, bDV], "float32")
             u_half = T.alloc_shared([BS, bDV], "bfloat16")
 
-            # A staged to fp32 L1 once (outside the pipeline: A is only
-            # consumed by the gemm, which does not have the address bug)
+            # A is read from GM once per kernel and cast to fp32 in UB
+            # (a_bf -> a_ub). Inside the pipeline each stage re-stages it
+            # into L1: T.copy(a_ub, A_l1) lowers to copy_gm_to_l1 from an
+            # auto-injected double-buffered GM workspace (no UB->L1
+            # on-chip path exists on this toolchain), so the generated
+            # code shows a per-iteration GM->L1 copy, not a single one.
             T.copy(A[bb, s0 : s0 + BS, bh, :], a_bf)
             T.copy(a_bf, a_ub)
             T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
@@ -169,8 +171,8 @@ def fla_wy_fwd_u_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
                 T.copy(v_half, v_ub)
                 T.tile.broadcast(bt2d, bt, axis=1)
                 T.tile.mul(v_ub, v_ub, bt2d)
-                # native fp32 gemm (fp32 A/B correctness verified on this
-                # baseline; the historical hi/lo split is deleted)
+                # native fp32 gemm (fp32 A/B verified on this baseline;
+                # hi/lo deleted; generated call carries use_hf32=false)
                 T.copy(v_ub, vb_l1)
                 T.gemm_v0(A_l1, vb_l1, u_frag, init=True)
                 T.copy(u_frag, u_ub)

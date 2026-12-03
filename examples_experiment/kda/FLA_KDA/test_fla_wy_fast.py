@@ -95,6 +95,43 @@ def fla_wy_fast_bwd_ref(k, v, beta, gk, A, dw, du, dk, dg):
     return dA, dk2, dv, dbeta, dg2
 
 
+def fla_wy_fast_fwd_ref_upstream_dtype(k, v, beta, gk, A, use_kg=True):
+    """Upstream Triton dtype-rounding mimic for the fwd.
+
+    Mirrors the reference implementation's intermediate casts:
+      u side: (beta * v) rounded back to v's dtype (bf16) before the GEMM;
+      w side: K_bg rounded back to k's dtype (bf16) before the GEMM;
+      GEMM accumulates in fp32 and the stored outputs are bf16.
+    Used alongside the pure-fp32 mathematical reference to separate
+    "algorithmic error" from "upstream dtype semantics" (review item).
+    """
+    B, S, H, DK = k.shape
+    DV = v.shape[-1]
+    C = A.shape[-1]
+    NT = S // C
+    k_f, v_f = k.float(), v.float()
+    b_f, g_f, A_f = beta.float(), gk.float(), A.float()
+    w = torch.empty(B, S, H, DK, dtype=k.dtype)
+    u = torch.empty(B, S, H, DV, dtype=v.dtype)
+    kg = torch.empty(B, S, H, DK, dtype=k.dtype) if use_kg else None
+    for i in range(NT):
+        sl = slice(i * C, (i + 1) * C)
+        A_c = A_f[:, sl, :, :]  # bf16-quantized operand, as upstream
+        b_c = b_f[:, sl, :]
+        k_c, v_c, g_c = k_f[:, sl], v_f[:, sl], g_f[:, sl]
+        # upstream: b_vb = (b_v * b_beta[:, None]).to(b_v.dtype)
+        V_b = (v_c * b_c.unsqueeze(-1)).to(v.dtype).float()
+        u[:, sl] = torch.einsum("bmhj,bjhd->bmhd", A_c, V_b).to(v.dtype)
+        # upstream: K_bg converted back to k's dtype before the GEMM
+        pow2 = torch.exp2(g_c)
+        K_bg = (k_c * b_c.unsqueeze(-1) * pow2).to(k.dtype).float()
+        w[:, sl] = torch.einsum("bmhj,bjhd->bmhd", A_c, K_bg).to(k.dtype)
+        if use_kg:
+            g_n = g_f[:, (i + 1) * C - 1, :, :]
+            kg[:, sl] = (k_c * torch.exp2(g_n.unsqueeze(1) - g_c)).to(k.dtype)
+    return w, u, kg
+
+
 # ============================================================================
 # Input construction (CPU randn + single H2D)
 # ============================================================================
@@ -178,5 +215,61 @@ if __name__ == "__main__":
             check_output("dv", dv, gdv, atol, rtol, max_abs_limit, required_ratio)
             check_output("dbeta", dbeta, gdbeta, atol, rtol, max_abs_limit, required_ratio)
             check_output("dg2", dg2, gdg2, atol, rtol, max_abs_limit, required_ratio)
+
+    # ========================================================================
+    # fwd coverage (review fix): shape/tiling edges + dtype-semantics duel
+    # ========================================================================
+    print("--- fwd coverage ---")
+    fwd_cov = [
+        # DK != DV (independent K/V tiling paths)
+        ("dk_ne_dv", (1, 128, 2, 128, 64), 301),
+        # chunk counts 1 / 2 / 3 (S = 64 / 128 / 192)
+        ("s64_1chunk", (1, 64, 2, 64, 64), 302),
+        ("s128_2chunk", (1, 128, 2, 64, 64), 303),
+        ("s192_3chunk", (1, 192, 2, 64, 64), 304),
+        # supported tiling extremes (block = dim // 2 in {16, 32, 48, 64})
+        ("d32_block16", (1, 128, 2, 32, 32), 305),
+        ("d96_block48", (1, 128, 2, 96, 96), 306),
+    ]
+    for name, shape, seed in fwd_cov:
+        B, S, H, DK, DV = shape
+        print(f"Testing fwd_cov_{name} with shape={shape}")
+        npu_in, cpu_in = make_fwd_inputs(B, S, H, DK, DV, 64, seed)
+        w, u, kg = fla_wy_fast_fwd(*npu_in)
+        torch.npu.synchronize()
+        gw, gu, gkg = fla_wy_fast_fwd_ref(*cpu_in)
+        atol, rtol, max_abs_limit, required_ratio = 2**-10, 2**-6, 1e0, 0.99
+        check_output("w", w, gw, atol, rtol, max_abs_limit, required_ratio)
+        check_output("u", u, gu, atol, rtol, max_abs_limit, required_ratio)
+        check_output("kg", kg, gkg, atol, rtol, max_abs_limit, required_ratio)
+
+    # unsupported dims must raise (not silently mis-tiling)
+    try:
+        make = make_fwd_inputs(1, 128, 2, 80, 80, 64, 307)
+        fla_wy_fast_fwd(*make[0])
+        raise AssertionError("DK=80 should have been rejected")
+    except ValueError:
+        print("Test pass! unsupported DK=80 raises ValueError")
+
+    # dtype-semantics duel: fp32-math reference AND upstream-dtype reference
+    print("Testing fwd_dtype_semantics (fp32 math vs upstream bf16 rounding)")
+    npu_in, cpu_in = make_fwd_inputs(1, 128, 4, 64, 64, 64, 308)
+    w, u, kg = fla_wy_fast_fwd(*npu_in)
+    torch.npu.synchronize()
+    gw32, gu32, _ = fla_wy_fast_fwd_ref(*cpu_in)
+    gwup, guup, _ = fla_wy_fast_fwd_ref_upstream_dtype(*cpu_in)
+    for name, out, g32, gup in (("w", w, gw32, gwup), ("u", u, gu32, guup)):
+        y = out.cpu().float()
+        e_math = (y - g32.float()).abs().max().item()
+        e_up = (gup.float() - g32.float()).abs().max().item()
+        e_duel = (y - gup.float()).abs().max().item()
+        print(f"  {name}: ours-vs-fp32math={e_math:.4g} "
+              f"upstream-vs-fp32math={e_up:.4g} ours-vs-upstream={e_duel:.4g}")
+        # the native fp32 path must be no further from fp32 math than the
+        # upstream dtype path is (higher-precision semantics retained)
+        assert e_math <= e_up + 1e-6, (
+            f"{name}: native fp32 path drifted further from fp32 math "
+            f"({e_math:.4g}) than the upstream dtype path ({e_up:.4g})")
+    print("Test pass! fwd dtype semantics: native fp32 >= upstream precision")
 
     print("Kernel Output Match!")
