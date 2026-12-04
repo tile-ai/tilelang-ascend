@@ -186,6 +186,8 @@ if __name__ == "__main__":
         ("l0_bwd_min", "bwd", (1, 128, 2, 64, 64), 1003, "L0"),
         ("l1_fwd_bench", "fwd", (1, 8192, 64, 128, 128), 2101, "L1"),
         ("l1_bwd_bench", "bwd", (1, 32768, 8, 128, 128), 2103, "L1"),
+        ("l0_bwd_dk64_dv128", "bwd", (1, 128, 2, 64, 128), 2105, "L0"),
+        ("l0_bwd_dk128_dv64", "bwd", (1, 128, 2, 128, 64), 2107, "L0"),
     ]
 
     for name, kind, shape, seed, level in test_configs:

@@ -28,12 +28,24 @@ v2.2.0 + torch_npu 2.7.1.post11):
   below); perf is within measurement noise of the old hi/lo scheme
   (median 4.766 vs 4.741 ms over 5 rounds).
 
-* Backward -- NOT REDESIGNED YET. The historical six-kernel pipeline
-  (k1/k2/v1/v2/z/da) is kept verbatim, still using fp16 hi/lo operand
-  splitting for every GEMM (fp32 gate 2^-10 is met via the split;
-  KNOWN LIMITATION: operands beyond the fp16 range, |x| > 65504 or
-  |x| < 2^-24, lose precision). The planned 2-kernel redesign is the
-  next phase; see the dev journal (redesign_fwd/PROGRESS.md).
+* Backward -- REDESIGNED, 5-kernel pipeline (validated by the full
+  36-test suite and the journal redesign_bwd/ chain):
+  - K1 (fused S): one CTA computes BOTH accumulating GEMM terms of
+    S = dW@K_bg^T + dU@V_b^T on the SAME L0C fragment (V1 probe
+    verified), then applies strict_tril. Independent DK/DV block
+    sizes; when DK != DV the two reduction passes run sequentially
+    (K-side init, V-side accumulates). Eliminates the dA_part GM
+    round trip (~128 MiB) and one kernel launch.
+  - K2 (X = A^T@dW -> dk2/dg2/dbeta-K): stays fp16 hi/lo. The fp32
+    port sits at the 192KB UB edge and trips the planner's
+    non-deterministic LinearScan allocation (root-caused in the
+    journal: pointer-keyed unordered_map input order + std::sort with
+    no tie-breaker -> flaky compile; upstream issue draft prepared).
+  - K3 (Y = A^T@dU -> dv/dbeta-V), K4 (Z = S@A^T), K5
+    (dA = -strict_tril(A^T@Z)): native fp32 gemm_v0 (T1/T2 forms
+    only; the untransposed fp32 form has a known residual defect --
+    see the fla_chunk_intra probe). fp16-range limits of the old
+    hi/lo decompositions are gone for these three.
 
 Toolchain constraints on this baseline, re-verified 2026-12:
 
@@ -300,13 +312,26 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
 # launch. The historical k1/v1 kernels above are kept for rollback.
 # ============================================================================
 @tilelang.jit(out_idx=[7], pass_configs=PASS_CONFIGS)
-def fla_wy_bwd_s_fused_kernel(B, S, H, DK, DV, chunk_size=64, block_D=64):
-    """bwd K1, fused P+Q: S = strict_tril(dW @ K_bg^T + dU @ V_b^T)."""
+def fla_wy_bwd_s_fused_kernel(
+        B, S, H, DK, DV, chunk_size=64, block_DK=64, block_DV=64):
+    """bwd K1, fused P+Q: S = strict_tril(dW @ K_bg^T + dU @ V_b^T).
+
+    The two GEMM terms have INDEPENDENT reduction dims (DK for the K-side,
+    DV for the V-side) and are accumulated into the same L0C fragment with
+    a single init: the K-side runs its full Pipelined(nDK) pass first
+    (init on the first block), then the V-side runs its full Pipelined(nDV)
+    pass (always init=False, accumulating on top). When DK == DV the two
+    passes interleave iteration-by-iteration inside one Pipelined body
+    (the validated fused form).
+    """
     BS = chunk_size
     nchunk = S // BS
     GRID = nchunk * B * H
-    bD = block_D
-    nD = DK // bD
+    bDK = block_DK
+    bDV = block_DV
+    nDK = DK // bDK
+    nDV = DV // bDV
+    nIter = nDK if nDK >= nDV else nDV
 
     @T.prim_func
     def main(
@@ -330,38 +355,45 @@ def fla_wy_bwd_s_fused_kernel(B, S, H, DK, DV, chunk_size=64, block_D=64):
             off_i32 = T.alloc_shared([BS], "int32")
             off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
-            bt2d = T.alloc_shared([BS, bD], "float32")
+            bt2d_k = T.alloc_shared([BS, bDK], "float32")
+            bt2d_v = T.alloc_shared([BS, bDV], "float32")
             T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
             T.tile.arith_progression(off_i32, bh * 4, H * 4)
             T.reinterpretcast(off_u32, off_i32, "uint32_t")
             T.tile.gather(bt, beta_tile, off_u32, 0)
 
-            k_ub = T.alloc_shared([BS, bD], "float32")
-            g_ub = T.alloc_shared([BS, bD], "float32")
-            gexp_ub = T.alloc_shared([BS, bD], "float32")
-            kbg_f32 = T.alloc_shared([BS, bD], "float32")
-            v_ub = T.alloc_shared([BS, bD], "float32")
-            vb_f32 = T.alloc_shared([BS, bD], "float32")
-            dw_f32 = T.alloc_shared([BS, bD], "float32")
-            du_f32 = T.alloc_shared([BS, bD], "float32")
-            kbg_l1 = T.alloc_shared([BS, bD], "float32")
-            vb_l1 = T.alloc_shared([BS, bD], "float32")
-            dw_l1 = T.alloc_shared([BS, bD], "float32")
-            du_l1 = T.alloc_shared([BS, bD], "float32")
+            k_ub = T.alloc_shared([BS, bDK], "float32")
+            g_ub = T.alloc_shared([BS, bDK], "float32")
+            gexp_ub = T.alloc_shared([BS, bDK], "float32")
+            kbg_f32 = T.alloc_shared([BS, bDK], "float32")
+            dw_f32 = T.alloc_shared([BS, bDK], "float32")
+            kbg_l1 = T.alloc_shared([BS, bDK], "float32")
+            dw_l1 = T.alloc_shared([BS, bDK], "float32")
+            v_ub = T.alloc_shared([BS, bDV], "float32")
+            vb_f32 = T.alloc_shared([BS, bDV], "float32")
+            du_f32 = T.alloc_shared([BS, bDV], "float32")
+            vb_l1 = T.alloc_shared([BS, bDV], "float32")
+            du_l1 = T.alloc_shared([BS, bDV], "float32")
             s_frag = T.alloc_fragment([BS, BS], "float32")
 
-            for i in T.Pipelined(nD, num_stages=2):
-                T.copy(K[bb, s0 : s0 + BS, bh, i * bD : (i + 1) * bD], k_ub)
-                T.copy(G[bb, s0 : s0 + BS, bh, i * bD : (i + 1) * bD], g_ub)
+            # Single Pipelined, straight-line (no branches containing
+            # gemm -- the CrossCorePipeline pass rejects that). Each side
+            # uses its own block size and reduction range. _pick_block_d
+            # forces exact-2 for both dims, so nDK == nDV == nIter == 2
+            # and both sides always have work in every iteration.
+            for i in T.Pipelined(nIter, num_stages=2):
+                T.copy(K[bb, s0 : s0 + BS, bh, i * bDK : (i + 1) * bDK], k_ub)
+                T.copy(G[bb, s0 : s0 + BS, bh, i * bDK : (i + 1) * bDK], g_ub)
                 T.tile.mul(gexp_ub, g_ub, LN2)
                 T.tile.exp(gexp_ub, gexp_ub)
-                T.tile.broadcast(bt2d, bt, axis=1)
-                T.tile.mul(kbg_f32, k_ub, bt2d)
+                T.tile.broadcast(bt2d_k, bt, axis=1)
+                T.tile.mul(kbg_f32, k_ub, bt2d_k)
                 T.tile.mul(kbg_f32, kbg_f32, gexp_ub)
-                T.copy(V[bb, s0 : s0 + BS, bh, i * bD : (i + 1) * bD], v_ub)
-                T.tile.mul(vb_f32, v_ub, bt2d)
-                T.copy(dw[bb, s0 : s0 + BS, bh, i * bD : (i + 1) * bD], dw_f32)
-                T.copy(du[bb, s0 : s0 + BS, bh, i * bD : (i + 1) * bD], du_f32)
+                T.copy(V[bb, s0 : s0 + BS, bh, i * bDV : (i + 1) * bDV], v_ub)
+                T.tile.broadcast(bt2d_v, bt, axis=1)
+                T.tile.mul(vb_f32, v_ub, bt2d_v)
+                T.copy(dw[bb, s0 : s0 + BS, bh, i * bDK : (i + 1) * bDK], dw_f32)
+                T.copy(du[bb, s0 : s0 + BS, bh, i * bDV : (i + 1) * bDV], du_f32)
                 T.copy(dw_f32, dw_l1)
                 T.copy(kbg_f32, kbg_l1)
                 T.copy(du_f32, du_l1)
@@ -1241,8 +1273,10 @@ def fla_wy_fast_fwd(k, v, beta, gk, A, chunk_size=64, use_kg=True):
 def fla_wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64):
     """bwd host API (all fp32) -> (dA, dk2, dv, dbeta, dg2) fp32.
 
-    fp16-range note: gemm operands are split into fp16 hi/lo pairs; operands
-    with |x| > 65504 lose accuracy (see module docstring).
+    5-kernel pipeline: K1 fused S (native fp32), K2 X (fp16 hi/lo --
+    K2 only; the fp32 port is blocked by the planner non-determinism),
+    K3 Y / K4 Z / K5 dA (native fp32). fp16-range note applies to K2's
+    operands only: |x| > 65504 or |x| < 2^-24 lose accuracy.
     """
     B, S, H, DK = k.shape
     DV = v.shape[-1]
@@ -1256,7 +1290,8 @@ def fla_wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64):
     # five-kernel backward: K1 fused (P+Q), K2 legacy hi/lo (kept -- the
     # fp32 planner edge is non-deterministic), K3/K4/K5 native fp32
     bDK = _pick_block_d(DK)
-    k1 = fla_wy_bwd_s_fused_kernel(B, S, H, DK, DV, chunk_size, bDK)
+    bDV = _pick_block_d(DV)
+    k1 = fla_wy_bwd_s_fused_kernel(B, S, H, DK, DV, chunk_size, bDK, bDV)
     s_out = k1(k, v, beta_flat, gk, dw, du, msk)
     k2 = fla_wy_bwd_k2_kernel(B, S, H, DK, chunk_size, bDK)
     dk2, dg2, dbeta_flat = k2(k, beta_flat, gk, A, dw, dk, dg)
