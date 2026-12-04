@@ -301,6 +301,94 @@ def test_adds(dtype, target, shape):
     run_test_adds(M, N, 64, 32, scalar, dtype, target=target)
 
 
+def max_scalar_from_multidim_buffer(M, N, block_M, block_N, dtype="float16", scope="ub"):
+    # "ub" resolves the scope at parse time; "shared" is only inferred as UB
+    # later by AscendInferBufferScope, so the scalar read must be addressed
+    # against the post-inference layout.
+    alloc = T.alloc_ub if scope == "ub" else T.alloc_shared
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),  # type: ignore
+        S: T.Tensor((2, 8), dtype),  # type: ignore
+        C: T.Tensor((M, N), dtype),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            a_ub = T.alloc_ub((block_M, block_N), dtype)
+            s_ub = alloc((2, 8), dtype)
+            c_ub = T.alloc_ub((block_M, block_N), dtype)
+            T.copy(A, a_ub)
+            T.copy(S, s_ub)
+            # Multi-dim BufferLoad must resolve to S[1, 3], not S.flatten()[1].
+            T.tile.max(c_ub, a_ub, s_ub[1, 3])
+            T.copy(c_ub, C)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float"])
+@pytest.mark.parametrize("target", ["ascendc", "pto"])
+@pytest.mark.parametrize("scope", ["ub", "shared"])
+def test_binary_scalar_from_multidim_buffer(dtype, target, scope, setup_random_seed):
+    # float16: 8 halves per row exercise the 32B-padded UB row stride;
+    # float: 8 floats per row keep the dense row-major stride.
+    M, N = 128, 128
+    func = max_scalar_from_multidim_buffer(M, N, M, N, dtype, scope)
+    func = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+
+    torch_dtype = torch.float32 if dtype == "float" else torch.float16
+    a = torch.randn(M, N, dtype=torch_dtype).npu()
+    # Distinct values: s[1, 3] == 11 while s.flatten()[1] == 1.
+    s = torch.arange(16, dtype=torch_dtype).reshape(2, 8).npu()
+
+    c = func(a, s)
+    torch.npu.synchronize()
+
+    ref_true_index = torch.max(a, s[1, 3])
+    ref_first_index = torch.max(a, s.view(-1)[1])
+    assert not torch.allclose(c, ref_first_index)
+    torch.testing.assert_close(c, ref_true_index, rtol=1e-2, atol=1e-2)
+
+
+def max_scalar_from_gm_input(M, N, block_M, block_N, dtype="float16"):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),  # type: ignore
+        S: T.Tensor((2, 8), dtype),  # type: ignore
+        C: T.Tensor((M, N), dtype),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            a_ub = T.alloc_ub((block_M, block_N), dtype)
+            c_ub = T.alloc_ub((block_M, block_N), dtype)
+            T.copy(A, a_ub)
+            # The scalar is loaded straight from the GM input tensor.
+            T.tile.max(c_ub, a_ub, S[1, 3])
+            T.copy(c_ub, C)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float"])
+@pytest.mark.parametrize("target", ["ascendc", "pto"])
+def test_binary_scalar_from_gm_input(dtype, target, setup_random_seed):
+    # GM keeps the dense layout, so S[1, 3] is at the dense offset 11.
+    M, N = 128, 128
+    func = max_scalar_from_gm_input(M, N, M, N, dtype)
+    func = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+
+    torch_dtype = torch.float32 if dtype == "float" else torch.float16
+    a = torch.randn(M, N, dtype=torch_dtype).npu()
+    s = torch.arange(16, dtype=torch_dtype).reshape(2, 8).npu()
+
+    c = func(a, s)
+    torch.npu.synchronize()
+
+    ref_true_index = torch.max(a, s[1, 3])
+    ref_first_index = torch.max(a, s.view(-1)[1])
+    assert not torch.allclose(c, ref_first_index)
+    torch.testing.assert_close(c, ref_true_index, rtol=1e-2, atol=1e-2)
+
+
 def bitwise_and(M, N, block_M, block_N, dtype="int16"):
     m_num = M // block_M
     n_num = N // block_N
@@ -2604,6 +2692,114 @@ def test_bitwise_xor_uint8_slice_sentinel(dtype, shape):
     assert_close_npu(c.cpu(), ref, dtype, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", ["int64", "uint64", "float16", "float32", "float64"])
+def test_bitwise_xor_unsupported_dtype_raises(dtype):
+    """Non-integer and 64-bit operands are rejected by the front-end."""
+    src0 = tir.decl_buffer((64, 128), dtype)
+    src1 = tir.decl_buffer((64, 128), dtype)
+    dst = tir.decl_buffer((64, 128), dtype)
+    with pytest.raises(ValueError, match="bitwise_xor: unsupported operand dtype"):
+        T.tile.bitwise_xor(dst, src0, src1)
+
+
+@pytest.mark.parametrize("dtype", ["int32", "uint32"])
+def test_bitwise_xor_int32_uint32_allowed(dtype):
+    """int32/uint32 pass the front-end; the lowering enforces target limits."""
+    src0 = tir.decl_buffer((64, 128), dtype)
+    src1 = tir.decl_buffer((64, 128), dtype)
+    dst = tir.decl_buffer((64, 128), dtype)
+    T.tile.bitwise_xor(dst, src0, src1)
+
+
+def test_bitwise_xor_operand_dtype_raises():
+    """Each of dst/src0/src1 is validated independently."""
+    src16 = tir.decl_buffer((64, 128), "int16")
+    src64 = tir.decl_buffer((64, 128), "int64")
+    with pytest.raises(ValueError, match="bitwise_xor: unsupported operand dtype"):
+        T.tile.bitwise_xor(src64, src16, src16)
+    with pytest.raises(ValueError, match="bitwise_xor: unsupported operand dtype"):
+        T.tile.bitwise_xor(src16, src64, src16)
+    with pytest.raises(ValueError, match="bitwise_xor: unsupported operand dtype"):
+        T.tile.bitwise_xor(src16, src16, src64)
+
+
+def test_bitwise_xor_unsupported_dtype_buffer_region_raises():
+    """BufferRegion operands route through the same dtype validation."""
+    buf = tir.decl_buffer((64, 128), "int64")
+    with pytest.raises(ValueError, match="bitwise_xor: unsupported operand dtype"):
+        T.tile.bitwise_xor(buf[0:64, 0:128], buf[0:64, 0:128], buf[0:64, 0:128])
+
+
+def _direct_xor_intrin(dst_dtype, src0_dtype, src1_dtype):
+    dst = tir.decl_buffer((64,), dst_dtype, scope="shared.ub")
+    src0 = tir.decl_buffer((64,), src0_dtype, scope="shared.ub")
+    src1 = tir.decl_buffer((64,), src1_dtype, scope="shared.ub")
+    xor = tir.call_intrin(
+        "handle",
+        tir.op.Op.get("tl.ascend_bitwise_xor"),
+        dst.access_ptr("w"),
+        src0.access_ptr("r"),
+        src1.access_ptr("r"),
+    )
+    block = tir.Block([], [], [], "root", tir.Evaluate(xor), alloc_buffers=[dst, src0, src1])
+    return tilelang.tvm.IRModule({"main": tir.PrimFunc([], tir.BlockRealize([], True, block))})
+
+
+@pytest.mark.parametrize("dtype", ["int32", "uint32"])
+def test_bitwise_xor_direct_intrinsic_lowering_rejects(dtype):
+    """The lowering check catches int32/uint32 even when bypassing the front-end."""
+    with pytest.raises(ValueError, match="only supported on PTO A5"):
+        tilelang.lower(_direct_xor_intrin(dtype, dtype, dtype), target="pto", platform="A3")
+
+
+@pytest.mark.parametrize("bad_operand", ["src0", "src1"])
+def test_bitwise_xor_direct_intrinsic_lowering_rejects_src(bad_operand):
+    """The lowering check validates src0/src1, not just dst."""
+    dtypes = ["int16", "int16", "int16"]
+    dtypes[1 if bad_operand == "src0" else 2] = "int32"
+    with pytest.raises(ValueError, match="only supported on PTO A5"):
+        tilelang.lower(_direct_xor_intrin(*dtypes), target="pto", platform="A3")
+
+
+@pytest.mark.parametrize(
+    ("target", "platform"),
+    [("pto", "A2"), ("pto", "A3"), ("ascendc", "A3")],
+)
+def test_bitwise_xor_int32_rejected_before_codegen(target, platform):
+    """int32 is unsupported on AscendC and PTO A2/A3 (rejected before codegen)."""
+    func = bitwise_xor(1024, 1024, 128, 256, dtype="int32")
+    with pytest.raises(ValueError, match="only supported on PTO A5"):
+        tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target, platform=platform)
+
+
+def test_bitwise_xor_int32_pto_a5_memory_planning_rejected():
+    """int32 on PTO A5 crashes OptimizeForTarget when memory planning is on."""
+    func = bitwise_xor(1024, 1024, 128, 256, dtype="int32")
+    with pytest.raises(ValueError, match="only supported on PTO A5"):
+        tilelang.compile(
+            func,
+            out_idx=[-1],
+            pass_configs={tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: True},
+            target="pto",
+            platform="A5",
+        )
+
+
+def test_bitwise_xor_int32_pto_a5_accepted():
+    """int32 is accepted on PTO A5 at the lowering/codegen stage only.
+
+    Uses ``tilelang.lower`` (not ``tilelang.compile``) and an explicit local
+    PassContext with memory planning disabled, so the A5 kernel is validated
+    down to codegen without building the JIT adapter or dlopen-ing the
+    cross-compiled A5 shared library on the host NPU.
+    """
+    func = bitwise_xor(1024, 1024, 128, 256, dtype="int32")
+    with tilelang.tvm.transform.PassContext(config={tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: False}):
+        artifact = tilelang.lower(func, target="pto", platform="A5")
+        assert artifact.kernel_source
+        assert "TXOR" in artifact.kernel_source or "TXor" in artifact.kernel_source
+
+
 def block_reduce_max(M, N, block_M, block_N, repeat, mask, dstRepStride, srcBlkStride, srcRepStride, dataBlockNum, dtype="float16"):
     m_num = M // block_M
     n_num = N // block_N
@@ -3305,6 +3501,96 @@ compare_dtype_target_params = [
 def test_compare(out_dtype, dtype, target, shape):
     M, N = shape
     run_test_compare(M, N, 128, 256, "LT", dtype, out_dtype, target)
+
+
+def compare_scalar_from_multidim_buffer(M, N, block_M, block_N, mode, dtype="float16", out_dtype="uint8", scope="ub"):
+    # "ub" resolves the scope at parse time; "shared" is only inferred as UB
+    # later by AscendInferBufferScope, so the scalar read must be addressed
+    # against the post-inference layout.
+    alloc = T.alloc_ub if scope == "ub" else T.alloc_shared
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),  # type: ignore
+        S: T.Tensor((2, 8), dtype),  # type: ignore
+        C: T.Tensor((M, N // 8), out_dtype),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            a_ub = T.alloc_ub((block_M, block_N), dtype)
+            s_ub = alloc((2, 8), dtype)
+            c_ub = T.alloc_ub((block_M, block_N // 8), out_dtype)
+            T.copy(A, a_ub)
+            T.copy(S, s_ub)
+            # Multi-dim BufferLoad must resolve to S[1, 3], not S.flatten()[1].
+            T.tile.compare(c_ub, a_ub, s_ub[1, 3], mode)
+            T.copy(c_ub, C)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float"])
+@pytest.mark.parametrize("target", ["ascendc", "pto"])
+@pytest.mark.parametrize("scope", ["ub", "shared"])
+def test_compare_scalar_from_multidim_buffer(dtype, target, scope, setup_random_seed):
+    # float16: 8 halves per row exercise the 32B-padded UB row stride;
+    # float: 8 floats per row keep the dense row-major stride.
+    M, N = 128, 256
+    func = compare_scalar_from_multidim_buffer(M, N, M, N, "LT", dtype, scope=scope)
+    func = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+
+    torch_dtype = torch.float32 if dtype == "float" else torch.float16
+    a = torch.randn(M, N, dtype=torch_dtype).npu()
+    # Distinct values: s[1, 3] == 11 while s.flatten()[1] == 1.
+    s = torch.arange(16, dtype=torch_dtype).reshape(2, 8).npu()
+
+    c = func(a, s)
+    torch.npu.synchronize()
+
+    ref_c = torch.zeros(M, N // 8, dtype=torch.uint8).npu()
+    ref_true_index = compare_and_set_bits(a, s[1, 3], ref_c, "uint8")
+    ref_first_index = compare_and_set_bits(a, s.view(-1)[1], ref_c, "uint8")
+    assert not torch.equal(c, ref_first_index)
+    torch.testing.assert_close(c, ref_true_index)
+
+
+def compare_scalar_from_gm_input(M, N, block_M, block_N, mode, dtype="float16", out_dtype="uint8"):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),  # type: ignore
+        S: T.Tensor((2, 8), dtype),  # type: ignore
+        C: T.Tensor((M, N // 8), out_dtype),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            a_ub = T.alloc_ub((block_M, block_N), dtype)
+            c_ub = T.alloc_ub((block_M, block_N // 8), out_dtype)
+            T.copy(A, a_ub)
+            # The scalar is loaded straight from the GM input tensor.
+            T.tile.compare(c_ub, a_ub, S[1, 3], mode)
+            T.copy(c_ub, C)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float"])
+@pytest.mark.parametrize("target", ["ascendc", "pto"])
+def test_compare_scalar_from_gm_input(dtype, target, setup_random_seed):
+    # GM keeps the dense layout, so S[1, 3] is at the dense offset 11.
+    M, N = 128, 256
+    func = compare_scalar_from_gm_input(M, N, M, N, "LT", dtype)
+    func = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+
+    torch_dtype = torch.float32 if dtype == "float" else torch.float16
+    a = torch.randn(M, N, dtype=torch_dtype).npu()
+    s = torch.arange(16, dtype=torch_dtype).reshape(2, 8).npu()
+
+    c = func(a, s)
+    torch.npu.synchronize()
+
+    ref_c = torch.zeros(M, N // 8, dtype=torch.uint8).npu()
+    ref_true_index = compare_and_set_bits(a, s[1, 3], ref_c, "uint8")
+    ref_first_index = compare_and_set_bits(a, s.view(-1)[1], ref_c, "uint8")
+    assert not torch.equal(c, ref_first_index)
+    torch.testing.assert_close(c, ref_true_index)
 
 
 def compare_slice(M, N, block_M, block_N, mode, dtype="float", out_dtype="uint8"):
@@ -8194,6 +8480,637 @@ def test_exp_experiment(dtype, col):
     ref[:, :col] = torch.exp(a[:, :col])  # only the window is exp'd; tail unchanged
 
     torch.testing.assert_close(c.cpu(), ref.cpu(), rtol=1e-2, atol=1e-2)
+
+
+# ===========================================================================
+# T.tile.max / T.tile.min edge & constraint tests
+#
+# Ported from the former testing/python/base binary-op framework, rewritten in
+# the same self-contained style as the rest of this file: plain kernel
+# factories plus parametrized test functions (no shared spec/base classes).
+#
+# Pruning notes:
+# - tensor-op-tensor / tensor-op-scalar basics are already covered by
+#   test_vec_max / test_vec_min / test_vec_maxs / test_vec_mins (same dtype,
+#   target and 1024x1024 matrix), so they are not duplicated here;
+# - compile-only cases are covered implicitly by every case below;
+# - the cases kept below are the ones with no existing coverage (multi-shape,
+#   tail blocks, 1D, 1D BufferLoad scalar, per-row BufferLoad, in-place,
+#   boundary values and the size-validation constraints).
+# ===========================================================================
+
+_TILE_BINOP_TOL = {
+    "float": (1e-5, 1e-5),
+    "float32": (1e-5, 1e-5),
+    "float16": (1e-3, 1e-3),
+}
+
+
+def _tile_binop_dtype(dtype):
+    return {
+        "float": torch.float32,
+        "float32": torch.float32,
+        "float16": torch.float16,
+        "int16": torch.int16,
+        "int32": torch.int32,
+    }[dtype]
+
+
+def _tile_binop_data(shape, dtype, device="npu"):
+    torch_dtype = _tile_binop_dtype(dtype)
+    if dtype in ("int16", "int32"):
+        return torch.randint(-100, 100, shape, dtype=torch_dtype, device=device)
+    return torch.randn(shape, dtype=torch_dtype, device=device)
+
+
+def _assert_tile_binop(actual, expected, dtype, rtol=None, atol=None):
+    if rtol is None or atol is None:
+        rtol, atol = _TILE_BINOP_TOL.get(dtype, (0, 0))
+    assert_close_npu(actual, expected, dtype, rtol=rtol, atol=atol)
+
+
+def _tile_binop_tensor_kernel(tile_op):
+    def kernel(M, N, block_M, block_N, dtype="float"):
+        m_num = M // block_M
+        n_num = N // block_N
+        VEC_NUM = 2
+
+        @T.prim_func
+        def main(
+            A: T.Tensor((M, N), dtype),  # type: ignore
+            B: T.Tensor((M, N), dtype),  # type: ignore
+            C: T.Tensor((M, N), dtype),  # type: ignore
+        ):
+            with T.Kernel(m_num * n_num, is_npu=True) as (cid, vid):
+                bx = cid // n_num
+                by = cid % n_num
+                a_ub = T.alloc_ub((block_M // VEC_NUM, block_N), dtype)
+                b_ub = T.alloc_ub((block_M // VEC_NUM, block_N), dtype)
+                c_ub = T.alloc_ub((block_M // VEC_NUM, block_N), dtype)
+                T.copy(A[bx * block_M + vid * block_M // VEC_NUM, by * block_N], a_ub)
+                T.copy(B[bx * block_M + vid * block_M // VEC_NUM, by * block_N], b_ub)
+                tile_op(c_ub, a_ub, b_ub)
+                T.copy(c_ub, C[bx * block_M + vid * block_M // VEC_NUM, by * block_N])
+
+        return main
+
+    return kernel
+
+
+def _tile_binop_1d_kernel(tile_op):
+    def kernel(N, dtype="float"):
+        @T.prim_func
+        def main(
+            A: T.Tensor((N,), dtype),  # type: ignore
+            B: T.Tensor((N,), dtype),  # type: ignore
+            C: T.Tensor((N,), dtype),  # type: ignore
+        ):
+            with T.Kernel(1, is_npu=True) as (cid, _):
+                a_ub = T.alloc_ub((N,), dtype)
+                b_ub = T.alloc_ub((N,), dtype)
+                c_ub = T.alloc_ub((N,), dtype)
+                T.copy(A, a_ub)
+                T.copy(B, b_ub)
+                tile_op(c_ub, a_ub, b_ub)
+                T.copy(c_ub, C)
+
+        return main
+
+    return kernel
+
+
+def _tile_binop_buffload_kernel(tile_op):
+    def kernel(M, N, m, dtype="float"):
+        @T.prim_func
+        def main(
+            A: T.Tensor((M, N), dtype),  # type: ignore
+            S: T.Tensor((m,), dtype),  # type: ignore
+            C: T.Tensor((M, N), dtype),  # type: ignore
+        ):
+            with T.Kernel(1, is_npu=True) as (cid, _):
+                a_ub = T.alloc_ub((M, N), dtype)
+                s_ub = T.alloc_ub((m,), dtype)
+                c_ub = T.alloc_ub((M, N), dtype)
+                T.copy(A, a_ub)
+                T.copy(S, s_ub)
+                tile_op(c_ub, a_ub, s_ub[3])
+                T.copy(c_ub, C)
+
+        return main
+
+    return kernel
+
+
+def _tile_binop_row_slice_kernel(tile_op):
+    def kernel(M, N, m, dtype="float"):
+        @T.prim_func
+        def main(
+            A: T.Tensor((M, N), dtype),  # type: ignore
+            S: T.Tensor((m,), dtype),  # type: ignore
+            C: T.Tensor((M, N), dtype),  # type: ignore
+        ):
+            with T.Kernel(1, is_npu=True) as (cid, _):
+                a_ub = T.alloc_ub((M, N), dtype)
+                s_ub = T.alloc_ub((m,), dtype)
+                c_ub = T.alloc_ub((M, N), dtype)
+                T.copy(A, a_ub)
+                T.copy(S, s_ub)
+                for h_i in range(M):
+                    tile_op(c_ub[h_i, :], a_ub[h_i, :], s_ub[h_i % m])
+                T.copy(c_ub, C)
+
+        return main
+
+    return kernel
+
+
+def _tile_binop_inplace_kernel(tile_op):
+    def kernel(M, N, block_M, block_N, dtype="float"):
+        m_num = M // block_M
+        n_num = N // block_N
+        VEC_NUM = 2
+
+        @T.prim_func
+        def main(
+            A: T.Tensor((M, N), dtype),  # type: ignore
+            B: T.Tensor((M, N), dtype),  # type: ignore
+            C: T.Tensor((M, N), dtype),  # type: ignore
+        ):
+            with T.Kernel(m_num * n_num, is_npu=True) as (cid, vid):
+                bx = cid // n_num
+                by = cid % n_num
+                a_ub = T.alloc_ub((block_M // VEC_NUM, block_N), dtype)
+                b_ub = T.alloc_ub((block_M // VEC_NUM, block_N), dtype)
+                T.copy(A[bx * block_M + vid * block_M // VEC_NUM, by * block_N], a_ub)
+                T.copy(B[bx * block_M + vid * block_M // VEC_NUM, by * block_N], b_ub)
+                tile_op(a_ub, a_ub, b_ub)
+                T.copy(a_ub, C[bx * block_M + vid * block_M // VEC_NUM, by * block_N])
+
+        return main
+
+    return kernel
+
+
+def _tile_binop_src0_mismatch_kernel(tile_op):
+    """dst(64) vs src0(128) -> traced-time assert (constraint 1)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float16"), B: T.Tensor((64,), "float16"), C: T.Tensor((64,), "float16")):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            a_ub = T.alloc_ub((128,), "float16")
+            b_ub = T.alloc_ub((64,), "float16")
+            c_ub = T.alloc_ub((64,), "float16")
+            T.copy(A, a_ub)
+            T.copy(B, b_ub)
+            tile_op(c_ub, a_ub, b_ub)
+            T.copy(c_ub, C)
+
+    return main
+
+
+def _tile_binop_region_mismatch_kernel(tile_op):
+    """src1 BufferRegion(32) vs dst(64) -> traced-time assert (constraint 2)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((64,), "float16"), B: T.Tensor((128,), "float16"), C: T.Tensor((64,), "float16")):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            a_ub = T.alloc_ub((64,), "float16")
+            b_ub = T.alloc_ub((128,), "float16")
+            c_ub = T.alloc_ub((64,), "float16")
+            T.copy(A, a_ub)
+            T.copy(B, b_ub)
+            tile_op(c_ub, a_ub, b_ub[0:32])
+            T.copy(c_ub, C)
+
+    return main
+
+
+def _tile_binop_buffer_mismatch_kernel(tile_op):
+    """src1 Buffer(128) vs dst(64) -> NOT validated (constraint 3)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((64,), "float16"), B: T.Tensor((128,), "float16"), C: T.Tensor((64,), "float16")):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            a_ub = T.alloc_ub((64,), "float16")
+            b_ub = T.alloc_ub((128,), "float16")
+            c_ub = T.alloc_ub((64,), "float16")
+            T.copy(A, a_ub)
+            T.copy(B, b_ub)
+            tile_op(c_ub, a_ub, b_ub)
+            T.copy(c_ub, C)
+
+    return main
+
+
+def _run_tile_binop(kernel_factory, M, N, block_M, block_N, dtype, target, golden):
+    func = kernel_factory(M, N, block_M, block_N, dtype=dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    a = _tile_binop_data((M, N), dtype)
+    b = _tile_binop_data((M, N), dtype)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    torch.npu.synchronize()
+    _assert_tile_binop(c, golden(a, b), dtype)
+
+
+def _run_tile_binop_1d(kernel_factory, N, dtype, target, golden):
+    func = kernel_factory(N, dtype=dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    a = _tile_binop_data((N,), dtype)
+    b = _tile_binop_data((N,), dtype)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    torch.npu.synchronize()
+    _assert_tile_binop(c, golden(a, b), dtype)
+
+
+def _tile_binop_scalar_values(dtype, m):
+    if dtype in ("float", "float32", "float16"):
+        values = [1.5, 2.0, 0.5, 3.0, 4.0, -1.0, 0.25, 0.75]
+    else:
+        values = [1, 2, 3, 4, 5, 6, 7, 8]
+    return torch.tensor(values, dtype=_tile_binop_dtype(dtype))[:m]
+
+
+def _run_tile_binop_buffload(kernel_factory, M, N, m, dtype, target, golden):
+    func = kernel_factory(M, N, m, dtype=dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    a = _tile_binop_data((M, N), dtype, device="cpu")
+    s = _tile_binop_scalar_values(dtype, m)
+    torch.npu.synchronize()
+    b = compiled(a.npu(), s.npu())
+    torch.npu.synchronize()
+    _assert_tile_binop(b.cpu(), golden(a, s[3]), dtype)
+
+
+def _run_tile_binop_row_slice(kernel_factory, M, N, m, dtype, target, golden):
+    func = kernel_factory(M, N, m, dtype=dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    a = _tile_binop_data((M, N), dtype, device="cpu")
+    s = _tile_binop_scalar_values(dtype, m)
+    torch.npu.synchronize()
+    b = compiled(a.npu(), s.npu())
+    torch.npu.synchronize()
+    ref = torch.stack([golden(a[h], s[h % m]) for h in range(M)])
+    _assert_tile_binop(b.cpu(), ref, dtype)
+
+
+def _tile_binop_boundary_dtypes():
+    return ["float", pytest.param("float16", marks=pytest.mark.low_priority)]
+
+
+_TARGETS = ["ascendc", "pto"]
+
+
+# ---- multi-shape / tiling -------------------------------------------------
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize(
+    "M,N,block_M,block_N",
+    [(256, 256, 64, 64), (512, 1024, 64, 128), (1024, 512, 128, 64), (2048, 2048, 128, 128)],
+)
+def test_tile_max_various_shapes(M, N, block_M, block_N, dtype, target, setup_random_seed):
+    _run_tile_binop(_tile_binop_tensor_kernel(T.tile.max), M, N, block_M, block_N, dtype, target, torch.maximum)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize(
+    "M,N,block_M,block_N",
+    [(256, 256, 64, 64), (512, 1024, 64, 128), (1024, 512, 128, 64), (2048, 2048, 128, 128)],
+)
+def test_tile_min_various_shapes(M, N, block_M, block_N, dtype, target, setup_random_seed):
+    _run_tile_binop(_tile_binop_tensor_kernel(T.tile.min), M, N, block_M, block_N, dtype, target, torch.minimum)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("M,N", [(100, 200), (107, 145), (255, 513)])
+def test_tile_max_tail_blocks(M, N, dtype, target, setup_random_seed):
+    """Non-multiple shapes: only full blocks participate (tail dropped)."""
+    block_M = 64 if M >= 64 else 32
+    block_N = 64 if N >= 64 else 32
+    M_aligned = (M // block_M) * block_M
+    N_aligned = (N // block_N) * block_N
+    _run_tile_binop(_tile_binop_tensor_kernel(T.tile.max), M_aligned, N_aligned, block_M, block_N, dtype, target, torch.maximum)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("M,N", [(100, 200), (107, 145), (255, 513)])
+def test_tile_min_tail_blocks(M, N, dtype, target, setup_random_seed):
+    """Non-multiple shapes: only full blocks participate (tail dropped)."""
+    block_M = 64 if M >= 64 else 32
+    block_N = 64 if N >= 64 else 32
+    M_aligned = (M // block_M) * block_M
+    N_aligned = (N // block_N) * block_N
+    _run_tile_binop(_tile_binop_tensor_kernel(T.tile.min), M_aligned, N_aligned, block_M, block_N, dtype, target, torch.minimum)
+
+
+# ---- 1D / scalar-from-buffer / row slice / inplace ------------------------
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("N", [256])
+def test_tile_max_1d(N, dtype, target, setup_random_seed):
+    _run_tile_binop_1d(_tile_binop_1d_kernel(T.tile.max), N, dtype, target, torch.maximum)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("N", [256])
+def test_tile_min_1d(N, dtype, target, setup_random_seed):
+    _run_tile_binop_1d(_tile_binop_1d_kernel(T.tile.min), N, dtype, target, torch.minimum)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_buffload(dtype, target, setup_random_seed):
+    _run_tile_binop_buffload(_tile_binop_buffload_kernel(T.tile.max), 64, 128, 8, dtype, target, torch.maximum)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_buffload(dtype, target, setup_random_seed):
+    _run_tile_binop_buffload(_tile_binop_buffload_kernel(T.tile.min), 64, 128, 8, dtype, target, torch.minimum)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_row_slice(dtype, target, setup_random_seed):
+    _run_tile_binop_row_slice(_tile_binop_row_slice_kernel(T.tile.max), 4, 128, 4, dtype, target, torch.maximum)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_row_slice(dtype, target, setup_random_seed):
+    _run_tile_binop_row_slice(_tile_binop_row_slice_kernel(T.tile.min), 4, 128, 4, dtype, target, torch.minimum)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_inplace(dtype, target, setup_random_seed):
+    func = _tile_binop_inplace_kernel(T.tile.max)(1024, 1024, 128, 128, dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    a = _tile_binop_data((1024, 1024), dtype)
+    b = _tile_binop_data((1024, 1024), dtype)
+    torch.npu.synchronize()
+    result = compiled(a, b)
+    torch.npu.synchronize()
+    _assert_tile_binop(result, torch.maximum(a, b), dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_inplace(dtype, target, setup_random_seed):
+    func = _tile_binop_inplace_kernel(T.tile.min)(1024, 1024, 128, 128, dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    a = _tile_binop_data((1024, 1024), dtype)
+    b = _tile_binop_data((1024, 1024), dtype)
+    torch.npu.synchronize()
+    result = compiled(a, b)
+    torch.npu.synchronize()
+    _assert_tile_binop(result, torch.minimum(a, b), dtype)
+
+
+# ---- boundary values ------------------------------------------------------
+@pytest.mark.parametrize("dtype", _tile_binop_boundary_dtypes())
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_large_values(dtype, target, setup_random_seed):
+    torch_dtype = _tile_binop_dtype(dtype)
+    if dtype in ("float", "float32"):
+        a = torch.full((256, 256), 1e30, dtype=torch_dtype, device="npu")
+        b = torch.full((256, 256), 1e30, dtype=torch_dtype, device="npu")
+    else:
+        a = torch.full((256, 256), 60000.0, dtype=torch_dtype, device="npu")
+        b = torch.full((256, 256), 1.0, dtype=torch_dtype, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.max)(256, 256, 64, 64, dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    assert c.shape == (256, 256)
+
+
+@pytest.mark.parametrize("dtype", _tile_binop_boundary_dtypes())
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_large_values(dtype, target, setup_random_seed):
+    torch_dtype = _tile_binop_dtype(dtype)
+    if dtype in ("float", "float32"):
+        a = torch.full((256, 256), 1e30, dtype=torch_dtype, device="npu")
+        b = torch.full((256, 256), 1e30, dtype=torch_dtype, device="npu")
+    else:
+        a = torch.full((256, 256), 60000.0, dtype=torch_dtype, device="npu")
+        b = torch.full((256, 256), 1.0, dtype=torch_dtype, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.min)(256, 256, 64, 64, dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    assert c.shape == (256, 256)
+
+
+@pytest.mark.parametrize("dtype", _tile_binop_boundary_dtypes())
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_zeros(dtype, target, setup_random_seed):
+    torch_dtype = _tile_binop_dtype(dtype)
+    a = torch.zeros(256, 256, dtype=torch_dtype, device="npu")
+    b = torch.zeros(256, 256, dtype=torch_dtype, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.max)(256, 256, 64, 64, dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    _assert_tile_binop(c, torch.zeros_like(a), dtype)
+
+
+@pytest.mark.parametrize("dtype", _tile_binop_boundary_dtypes())
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_zeros(dtype, target, setup_random_seed):
+    torch_dtype = _tile_binop_dtype(dtype)
+    a = torch.zeros(256, 256, dtype=torch_dtype, device="npu")
+    b = torch.zeros(256, 256, dtype=torch_dtype, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.min)(256, 256, 64, 64, dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    _assert_tile_binop(c, torch.zeros_like(a), dtype)
+
+
+@pytest.mark.parametrize("dtype", _tile_binop_boundary_dtypes())
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_negative_values(dtype, target, setup_random_seed):
+    torch_dtype = _tile_binop_dtype(dtype)
+    a = torch.full((256, 256), -5.0, dtype=torch_dtype, device="npu")
+    b = torch.full((256, 256), 3.0, dtype=torch_dtype, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.max)(256, 256, 64, 64, dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    _assert_tile_binop(c, torch.maximum(a, b), dtype)
+
+
+@pytest.mark.parametrize("dtype", _tile_binop_boundary_dtypes())
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_negative_values(dtype, target, setup_random_seed):
+    torch_dtype = _tile_binop_dtype(dtype)
+    a = torch.full((256, 256), -5.0, dtype=torch_dtype, device="npu")
+    b = torch.full((256, 256), 3.0, dtype=torch_dtype, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.min)(256, 256, 64, 64, dtype)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    _assert_tile_binop(c, torch.minimum(a, b), dtype)
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_inf_input(target, setup_random_seed):
+    a = torch.full((256, 256), float("inf"), dtype=torch.float16, device="npu")
+    b = torch.ones(256, 256, dtype=torch.float16, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.max)(256, 256, 64, 64, "float16")
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    _assert_tile_binop(c, torch.maximum(a, b), "float16")
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_inf_input(target, setup_random_seed):
+    a = torch.full((256, 256), float("inf"), dtype=torch.float16, device="npu")
+    b = torch.ones(256, 256, dtype=torch.float16, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.min)(256, 256, 64, 64, "float16")
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    _assert_tile_binop(c, torch.minimum(a, b), "float16")
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_nan_input(target, setup_random_seed):
+    a = torch.full((256, 256), float("nan"), dtype=torch.float16, device="npu")
+    b = torch.ones(256, 256, dtype=torch.float16, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.max)(256, 256, 64, 64, "float16")
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    assert c.shape == (256, 256)
+    assert torch.all(torch.isnan(c))
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_nan_input(target, setup_random_seed):
+    a = torch.full((256, 256), float("nan"), dtype=torch.float16, device="npu")
+    b = torch.ones(256, 256, dtype=torch.float16, device="npu")
+    func = _tile_binop_tensor_kernel(T.tile.min)(256, 256, 64, 64, "float16")
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    torch.npu.synchronize()
+    c = compiled(a, b)
+    assert c.shape == (256, 256)
+    assert torch.all(torch.isnan(c))
+
+
+@pytest.mark.parametrize("dtype", _tile_binop_boundary_dtypes())
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_minimum_shape(dtype, target, setup_random_seed):
+    _run_tile_binop(_tile_binop_tensor_kernel(T.tile.max), 64, 64, 64, 64, dtype, target, torch.maximum)
+
+
+@pytest.mark.parametrize("dtype", _tile_binop_boundary_dtypes())
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_minimum_shape(dtype, target, setup_random_seed):
+    _run_tile_binop(_tile_binop_tensor_kernel(T.tile.min), 64, 64, 64, 64, dtype, target, torch.minimum)
+
+
+# ---- multi-dim scalar (min; the max case already lives above) -------------
+def min_scalar_from_multidim_buffer(M, N, block_M, block_N, dtype="float16"):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),  # type: ignore
+        S: T.Tensor((2, 8), dtype),  # type: ignore
+        C: T.Tensor((M, N), dtype),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            a_ub = T.alloc_ub((block_M, block_N), dtype)
+            s_ub = T.alloc_ub((2, 8), dtype)
+            c_ub = T.alloc_ub((block_M, block_N), dtype)
+            T.copy(A, a_ub)
+            T.copy(S, s_ub)
+            # Multi-dim BufferLoad must resolve to S[1, 3], not S.flatten()[1].
+            T.tile.min(c_ub, a_ub, s_ub[1, 3])
+            T.copy(c_ub, C)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", _tile_binop_boundary_dtypes())
+@pytest.mark.parametrize("target", _TARGETS)
+def test_min_scalar_from_multidim_buffer(dtype, target, setup_random_seed):
+    M, N = 64, 128
+    func = min_scalar_from_multidim_buffer(M, N, M, N, dtype)
+    func = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+
+    torch_dtype = _tile_binop_dtype(dtype)
+    a = torch.randn(M, N, dtype=torch_dtype).npu()
+    s = torch.arange(16, dtype=torch_dtype).reshape(2, 8).npu()
+
+    c = func(a, s)
+    torch.npu.synchronize()
+
+    _assert_tile_binop(c, torch.minimum(a, s[1, 3]), dtype)
+    assert not torch.allclose(c, torch.minimum(a, s.view(-1)[1])), (
+        "multi-dim scalar BufferLoad regressed to the first index (S.flatten()[1]) instead of the requested element S[1, 3]"
+    )
+
+
+# ---- size-validation constraints (1/2/3) ----------------------------------
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_size_mismatch_src0(target):
+    """dst vs src0 size mismatch raises at trace time (constraint 1)."""
+    with pytest.raises((RuntimeError, AssertionError)):
+        tilelang.compile(_tile_binop_src0_mismatch_kernel(T.tile.max), out_idx=[-1], pass_configs=pass_configs, target=target)
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_size_mismatch_src0(target):
+    """dst vs src0 size mismatch raises at trace time (constraint 1)."""
+    with pytest.raises((RuntimeError, AssertionError)):
+        tilelang.compile(_tile_binop_src0_mismatch_kernel(T.tile.min), out_idx=[-1], pass_configs=pass_configs, target=target)
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_size_mismatch_region(target):
+    """src1 BufferRegion size mismatch raises at trace time (constraint 2)."""
+    with pytest.raises((RuntimeError, AssertionError)):
+        tilelang.compile(_tile_binop_region_mismatch_kernel(T.tile.max), out_idx=[-1], pass_configs=pass_configs, target=target)
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_size_mismatch_region(target):
+    """src1 BufferRegion size mismatch raises at trace time (constraint 2)."""
+    with pytest.raises((RuntimeError, AssertionError)):
+        tilelang.compile(_tile_binop_region_mismatch_kernel(T.tile.min), out_idx=[-1], pass_configs=pass_configs, target=target)
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_max_buffer_size_unvalidated(target, setup_random_seed):
+    """src1 Buffer size is NOT validated (constraint 3): only the first
+    dst.size elements participate."""
+    a = torch.randn(64, dtype=torch.float16)
+    b = torch.rand(128, dtype=torch.float16)
+    func = _tile_binop_buffer_mismatch_kernel(T.tile.max)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    out = compiled(a.npu(), b.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu().float(), torch.maximum(a, b[:64]).float(), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("target", _TARGETS)
+def test_tile_min_buffer_size_unvalidated(target, setup_random_seed):
+    """src1 Buffer size is NOT validated (constraint 3): only the first
+    dst.size elements participate."""
+    a = torch.randn(64, dtype=torch.float16)
+    b = torch.rand(128, dtype=torch.float16)
+    func = _tile_binop_buffer_mismatch_kernel(T.tile.min)
+    compiled = tilelang.compile(func, out_idx=[-1], pass_configs=pass_configs, target=target)
+    out = compiled(a.npu(), b.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu().float(), torch.minimum(a, b[:64]).float(), rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":
