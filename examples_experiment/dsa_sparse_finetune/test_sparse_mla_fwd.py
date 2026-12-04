@@ -29,7 +29,7 @@ def assert_tensors_similar(x, y, eps=1e-8, name="tensor", raise_assert=True):
             assert False  # noqa: B011
 
 
-def ref_sparse_mla_fwd_interface(Q, KV, Indices, offsets, sm_scale=None, is_casual=True):
+def golden_sparse_mla_fwd_interface(Q, KV, Indices, offsets, sm_scale=None, is_casual=True):
     Q = Q.float()
     KV = KV.float()
     all_o = []
@@ -107,8 +107,8 @@ def test_sparse_mla_fwd(
 
     if check_correctness:
         # otherwise may cause out of memory
-        ref_out = ref_sparse_mla_fwd_interface(q, kv, indices, offsets)
-        assert_tensors_similar(tl_out, ref_out, eps=1e-2, name="out")
+        golden_out = golden_sparse_mla_fwd_interface(q, kv, indices, offsets)
+        assert_tensors_similar(tl_out, golden_out, eps=1e-2, name="out")
         print("assert_tensors_similar passed")
 
     def fn():
@@ -167,8 +167,8 @@ def test_offsets_inplace_update_invalidates_cache():
     offsets.copy_(torch.tensor([0, 64, 256], dtype=torch.int32, device="npu"))
     indices = _build_indices(S, HKV, topk, offsets)
     tl_out, _ = sparse_mla_fwd_interface(q, kv, indices, offsets, block_I=64)
-    ref_out = ref_sparse_mla_fwd_interface(q, kv, indices, offsets)
-    assert_tensors_similar(tl_out, ref_out, eps=1e-2, name="out-after-inplace-offsets")
+    golden_out = golden_sparse_mla_fwd_interface(q, kv, indices, offsets)
+    assert_tensors_similar(tl_out, golden_out, eps=1e-2, name="out-after-inplace-offsets")
     print("in-place cu_seqlens cache invalidation passed")
 
 
@@ -201,8 +201,8 @@ def test_extreme_finite_inputs_no_nan(target="ascendc", topk=256):
     tl_out, tl_lse = sparse_mla_fwd_interface(q, kv, indices, offsets, block_I=64, target=target)
     assert not torch.isnan(tl_out.float()).any(), "Output must stay finite for legal bf16 extremes"
     assert not torch.isnan(tl_lse).any(), "Lse must stay finite for legal bf16 extremes"
-    ref_out = ref_sparse_mla_fwd_interface(q, kv, indices, offsets)
-    assert_tensors_similar(tl_out, ref_out, eps=1e-2, name=f"out-extreme-{target}-topk{topk}")
+    golden_out = golden_sparse_mla_fwd_interface(q, kv, indices, offsets)
+    assert_tensors_similar(tl_out, golden_out, eps=1e-2, name=f"out-extreme-{target}-topk{topk}")
     print(f"extreme finite inputs ({target}, topk={topk}) passed")
 
 
