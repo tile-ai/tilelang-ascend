@@ -31,6 +31,9 @@ mappings:
   examples/activation/swi_glu_v2.py: examples/activation/test_swi_glu_v2.py
   examples/activation/tanh.py: examples/activation/test_tanh.py
 
+  # examples/add_rms_norm_dynamic_quant
+  examples/add_rms_norm_dynamic_quant/add_rms_norm_dynamic_quant.py: examples/add_rms_norm_dynamic_quant/test_add_rms_norm_dynamic_quant.py
+
   # examples/autotune
   examples/autotune/example_gemm_autotune.py: examples/autotune/test_example_gemm_autotune.py
   examples/autotune/example_gemm_carver.py: examples/autotune/test_example_gemm_carver.py
@@ -41,11 +44,13 @@ mappings:
   # examples/cann-bench
   examples/cann-bench/cummin/example_cummin.py: examples/cann-bench/cummin/test_example_cummin.py
   examples/cann-bench/depthwise_conv_2d/depthwise_conv_2d.py: examples/cann-bench/depthwise_conv_2d/test_depthwise_conv_2d.py
+  examples/cann-bench/gather/gather.py: examples/cann-bench/gather/test_gather.py
   examples/cann-bench/group_norm/example_group_norm.py: examples/cann-bench/group_norm/test_example_group_norm.py
   examples/cann-bench/situ_glu_grad/example_situ_glu_grad.py: examples/cann-bench/situ_glu_grad/test_example_situ_glu_grad.py
 
   # examples/causal_conv1d
   examples/causal_conv1d/causal_conv1d.py: examples/causal_conv1d/test_causal_conv1d.py
+  examples/causal_conv1d/causal_conv1d_decode.py: examples/causal_conv1d/test_causal_conv1d_decode.py
   examples/causal_conv1d/causal_conv1d_pto.py: examples/causal_conv1d/test_causal_conv1d_pto.py
 
   # examples/compile_flags
@@ -58,7 +63,9 @@ mappings:
   examples/deepseek_v4/act_quant.py: examples/deepseek_v4/test_act_quant.py
   examples/deepseek_v4/hc_split_sinkhorn.py: examples/deepseek_v4/test_hc_split_sinkhorn.py
   examples/deepseek_v4/int8_gemm.py: examples/deepseek_v4/test_int8_gemm.py
+  examples/deepseek_v4/lightning_indexer.py: examples/deepseek_v4/test_lightning_indexer.py
   examples/deepseek_v4/sparse_attention.py: examples/deepseek_v4/test_sparse_attention.py
+  examples/deepseek_v4/sparse_flash_mla/sparse_flash_mla_api.py: examples/deepseek_v4/sparse_flash_mla/test_sparse_flash_mla_api.py
 
   # examples/developer_mode
   examples/developer_mode/flash_attn_bshd_developer.py: examples/developer_mode/test_flash_attn_bshd_developer.py
@@ -68,6 +75,9 @@ mappings:
   examples/developer_mode/matmul_add_developer_vec_cast.py: examples/developer_mode/test_matmul_add_developer_vec_cast.py
   examples/developer_mode/sparse_flash_attn_developer.py: examples/developer_mode/test_sparse_flash_attn_developer.py
   examples/developer_mode/sparse_flash_attn_developer_vid_reduce.py: examples/developer_mode/test_sparse_flash_attn_developer_vid_reduce.py
+
+  # examples/dynamic_quant
+  examples/dynamic_quant/dynamic_quant.py: examples/dynamic_quant/test_dynamic_quant.py
 
   # examples/elementwise
   examples/elementwise/elementwise_add.py: examples/elementwise/test_elementwise_add.py
@@ -79,6 +89,8 @@ mappings:
   examples/flash_attention/fa_opt/auto_pipeline/h16_d128.py: examples/flash_attention/fa_opt/test_flash_attn_bhsd_auto_pipeline_h16_d128.py
   examples/flash_attention/fa_opt/auto_pipeline/h32_d512.py: examples/flash_attention/fa_opt/test_flash_attn_bhsd_auto_pipeline_h32_d512.py
   examples/flash_attention/fa_opt/expert_v1/kernel.py: examples/flash_attention/fa_opt/test_flash_attn_bhsd_expert_h16_d128.py
+  examples/flash_attention/fa_opt/expert_v2/kernel.py: examples/flash_attention/fa_opt/test_flash_attn_bhsd_expert_v2.py
+  examples/flash_attention/fa_opt/expert_v3/kernel.py: examples/flash_attention/fa_opt/test_flash_attn_bhsd_expert_v3.py
 
   # examples/flash_attention
   examples/flash_attention/flash_attn_bhsd.py: examples/flash_attention/test_flash_attn_bhsd.py
@@ -141,6 +153,9 @@ mappings:
   # examples/linear_attention_and_rnn
   examples/linear_attention_and_rnn/opt_gdn_full.py: examples/linear_attention_and_rnn/test_opt_gdn_full.py
 
+  # examples/mhc_post
+  examples/mhc_post/example_mhc_post.py: examples/mhc_post/test_example_mhc_post.py
+
   # examples/moe_token_permute
   examples/moe_token_permute/moe_token_permute.py: examples/moe_token_permute/test_moe_token_permute.py
   examples/moe_token_permute/moe_token_permute_grad.py: examples/moe_token_permute/test_moe_token_permute_grad.py
@@ -164,6 +179,7 @@ mappings:
   examples/pipeline/sparse_flash_attn_gqa_pipeline_pto.py: examples/pipeline/test_sparse_flash_attn_gqa_pipeline_pto.py
 
   # examples/pos_embedding
+  examples/pos_embedding/RotaryPositionEmbedding/rope_half_interleaved.py: examples/pos_embedding/RotaryPositionEmbedding/test_rope_half_interleaved.py
   examples/pos_embedding/rms_norm.py: examples/pos_embedding/test_rms_norm_pos_embedding.py
   examples/pos_embedding/rms_rope_fused.py: examples/pos_embedding/test_rms_rope_fused.py
   examples/pos_embedding/rms_rope_fused_mask.py: examples/pos_embedding/test_rms_rope_fused_mask.py
@@ -185,7 +201,8 @@ mappings:
   examples/reduce/example_row_reduce_max_slice_buffer.py: examples/reduce/test_example_row_reduce_max_slice_buffer.py
 
   # examples/simple_fusion
-  examples/simple_fusion/example_simple_fusion.py: examples/simple_fusion/test_example_simple_fusion.py
+  examples/simple_fusion/matmul_add.py: examples/simple_fusion/test_matmul_add.py
+  examples/simple_fusion/matmul_add_infer_scope.py: examples/simple_fusion/test_matmul_add_infer_scope.py
 
   # examples/situ_glu
   examples/situ_glu/situ_glu.py: examples/situ_glu/test_situ_glu.py
@@ -213,6 +230,7 @@ mappings:
   examples/tile_kernels/mhc/head_compute_mix_kernel.py: examples/tile_kernels/mhc/test_head_compute_mix_kernel.py
 
   # examples/tile_kernels/moe
+  examples/tile_kernels/moe/moe_aux_fi.py: examples/tile_kernels/moe/test_moe_aux_fi.py
   examples/tile_kernels/moe/moe_topk_gate.py: examples/tile_kernels/moe/test_moe_topk_gate.py
   examples/tile_kernels/moe/moe_topk_sum_and_topk_group_idx.py: examples/tile_kernels/moe/test_moe_topk_sum_and_topk_group_idx.py
 
@@ -225,9 +243,13 @@ mappings:
   # examples/unsorted_segment_sum
   examples/unsorted_segment_sum/unsorted_segment_sum.py: examples/unsorted_segment_sum/test_unsorted_segment_sum.py
 
+  # examples/w4a4_matmul
+  examples/w4a4_matmul/example_w4a4_matmul.py: examples/w4a4_matmul/test_example_w4a4_matmul.py
+
   # examples/xattention
   examples/xattention/expert_v1/kernel.py: examples/xattention/test_xattention.py
   examples/xattention/expert_v1/paged.py: examples/xattention/test_xattention_paged.py
+  examples/xattention/expert_v2/kernel.py: examples/xattention/test_xattention_expert_v2.py
 
   # examples/xllm_kernels
   examples/xllm_kernels/fused_gdn_gating.py: examples/xllm_kernels/test_fused_gdn_gating.py
@@ -257,6 +279,10 @@ mappings:
 
   # examples_experiment/dsa
   examples_experiment/dsa/sparse_mla_bwd.py: examples_experiment/dsa/test_sparse_mla_bwd.py
+  examples_experiment/dsa/sparse_mla_topk_reducesum.py: examples_experiment/dsa/test_sparse_mla_topk_reducesum.py
+
+  # examples_experiment/dsa_sparse_finetune
+  examples_experiment/dsa_sparse_finetune/example_indexer_bwd.py: examples_experiment/dsa_sparse_finetune/test_example_indexer_bwd.py
 
   # examples_experiment/gemm_splitk
   examples_experiment/gemm_splitk/example_tilelang_gemm_splitk.py: examples_experiment/gemm_splitk/test_example_tilelang_gemm_splitk.py
