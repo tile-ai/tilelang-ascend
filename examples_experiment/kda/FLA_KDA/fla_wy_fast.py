@@ -934,6 +934,52 @@ def fla_wy_bwd_z_kernel(B, S, H, chunk_size=64):
 
 
 # ============================================================================
+# bwd K4 (redesign): Z = S @ A^T (native fp32)
+# Same task mapping / epilogue semantics as the historical
+# fla_wy_bwd_z_kernel above (kept for rollback); the fp16 hi/lo GEMM
+# decomposition (3 gemms + two 4-buffer cast chains) is replaced by a
+# single native fp32 gemm_v0 (use_hf32 defaults to false; T1 form covered
+# by the fwd 64/64 matrix). Only the A chain, the S chain, and the GEMM
+# are touched; the Z store stays line-for-line.
+# ============================================================================
+@tilelang.jit(out_idx=[2], pass_configs=PASS_CONFIGS)
+def fla_wy_bwd_z_fp32_kernel(B, S, H, chunk_size=64):
+    """bwd kernel 3, fp32 native: Z = S @ A_c^T."""
+    BS = chunk_size
+    nt, GRID = _grid_dims(B, S, H, BS)
+
+    @T.prim_func
+    def main(
+        S_in: T.Tensor((B, S, H, BS), "float32"),  # type: ignore
+        A: T.Tensor((B, S, H, BS), "float32"),  # type: ignore
+        Z: T.Tensor((B, S, H, BS), "float32"),  # type: ignore
+    ):
+        with T.Kernel(GRID, threads=1, is_npu=True) as (cid):
+            bs = cid % nt
+            bbh = cid // nt
+            bb = bbh // H
+            bh = bbh % H
+            s0 = bs * BS
+
+            A_l1 = T.alloc_shared([BS, BS], "float32")
+            s_l1 = T.alloc_shared([BS, BS], "float32")
+            z_frag = T.alloc_fragment([BS, BS], "float32")
+            z_ub = T.alloc_shared([BS, BS], "float32")
+
+            # A and S go GM -> L1 directly (fp32 inputs, no cast chain;
+            # the K2/K3-audited pattern)
+            T.copy(A[bb, s0 : s0 + BS, bh, :], A_l1)
+            T.copy(S_in[bb, s0 : s0 + BS, bh, :], s_l1)
+
+            # Z = S @ A_c^T (native fp32; hi/lo deleted)
+            T.gemm_v0(s_l1, A_l1, z_frag, transpose_B=True, init=True)
+            T.copy(z_frag, z_ub)
+            T.copy(z_ub, Z[bb, s0 : s0 + BS, bh, :])
+
+    return main
+
+
+# ============================================================================
 # bwd kernel 4: dA = -strict_tril(A_c^T @ Z) (single gemm + mask)
 # ============================================================================
 @tilelang.jit(out_idx=[3], pass_configs=PASS_CONFIGS)
@@ -1082,7 +1128,7 @@ def fla_wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64):
         dbeta_flat,
         dbeta_flat.view(grid, chunk_size, 1),
     )
-    z_kernel = fla_wy_bwd_z_kernel(B, S, H, chunk_size)
+    z_kernel = fla_wy_bwd_z_fp32_kernel(B, S, H, chunk_size)
     z = z_kernel(s_out, A)
     da_kernel = fla_wy_bwd_da_kernel(B, S, H, chunk_size)
     dA = da_kernel(A, z, msk)
@@ -1101,6 +1147,7 @@ __all__ = [
     "fla_wy_bwd_v2_kernel",
     "fla_wy_bwd_v2_fp32_kernel",
     "fla_wy_bwd_z_kernel",
+    "fla_wy_bwd_z_fp32_kernel",
     "fla_wy_bwd_da_kernel",
     "PASS_CONFIGS",
 ]
