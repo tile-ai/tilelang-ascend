@@ -1480,7 +1480,8 @@ def _post_nchw_row_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dty
             oh0 = band * RPC
             rows = T.min(RPC, h_out - oh0)
             row_in = T.alloc_ub((w_k,), out_dtype)
-            row_out = T.alloc_ub((w_pad,), out_dtype)
+            row_out = T.alloc_ub((w_out,), out_dtype)
+            row_store = T.alloc_ub((1, w_pad), out_dtype)
             off = T.alloc_ub((w_out,), "uint32")
             with T.Scope("V"):
                 if cst > 1:
@@ -1494,9 +1495,10 @@ def _post_nchw_row_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dty
                             T.copy(Y[n * Cout + co, src : src + w_k], row_in[0:w_k])
                             if cst > 1:
                                 T.tile.gather(row_out, row_in, off, 0)
+                                T.copy(row_out[0:w_out], Out[obase + rr, 0:w_out])
                             else:
-                                T.copy(row_in[0:w_pad], row_out[0:w_pad])
-                            T.copy(row_out[0:w_out], Out[obase + rr, 0:w_out])
+                                T.copy(row_in[0:w_pad], row_store[0, 0:w_pad])
+                                T.copy(row_store[0, 0:w_out], Out[obase + rr, 0:w_out])
 
     return main
 
@@ -1583,7 +1585,8 @@ def _post_nchw_row_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, ou
             oh0 = band * RPC
             rows = T.min(RPC, h_out - oh0)
             row_in = T.alloc_ub((w_k,), out_dtype)
-            row_out = T.alloc_ub((w_pad,), out_dtype)
+            row_out = T.alloc_ub((w_out,), out_dtype)
+            row_store = T.alloc_ub((1, w_pad), out_dtype)
             off = T.alloc_ub((w_out,), "uint32")
             fg = T.alloc_ub((1,), "float32")
             b32 = T.alloc_ub((1,), "float32")
@@ -1605,9 +1608,10 @@ def _post_nchw_row_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, ou
                                 T.tile.add(row_in, row_in, b32[0])
                             if cst > 1:
                                 T.tile.gather(row_out, row_in, off, 0)
+                                T.copy(row_out[0:w_out], Out[obase + rr, 0:w_out])
                             else:
-                                T.copy(row_in[0:w_pad], row_out[0:w_pad])
-                            T.copy(row_out[0:w_out], Out[obase + rr, 0:w_out])
+                                T.copy(row_in[0:w_pad], row_store[0, 0:w_pad])
+                                T.copy(row_store[0, 0:w_out], Out[obase + rr, 0:w_out])
 
     return main
 
