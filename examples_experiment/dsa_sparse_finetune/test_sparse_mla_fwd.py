@@ -9,11 +9,7 @@ from sparse_mla_fwd import prepare_token_indices, sparse_mla_fwd_interface
 
 
 def calculate_tensor_similarity(x, y, name="tensor"):
-    """Global similarity score: sim = 2 * <x, y> / (||x||^2 + ||y||^2).
-
-    Scale-invariant, 1 for identical tensors, ~0 for dissimilar ones;
-    robust to outliers where element-wise tolerance checks are not.
-    """
+    """Global similarity score sim = 2<x,y>/(||x||^2+||y||^2): 1 for identical tensors."""
     x, y = x.data.double(), y.data.double()
     denominator = (x * x + y * y).sum()
     if denominator == 0:

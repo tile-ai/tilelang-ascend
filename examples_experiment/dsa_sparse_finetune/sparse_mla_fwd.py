@@ -49,12 +49,9 @@ _pass_configs = {
 
 
 def _derived_head_layout(heads, kv_group):
-    """Head layout shared by builder and host (single source of truth).
-
-    Support domain: head_kv = heads // kv_group with (16 <= head_kv <= 64 and
-    power of 2) or head_kv % 64 == 0, bounded by head_kv <= 128 (portable
-    kernel UB capacity); padded_H != head_kv only allowed for kv_group == 1.
-    """
+    """Head layout shared by builder and host: head_kv = heads // kv_group
+    must be (16..64 and a power of 2) or a multiple of 64, bounded by 128
+    (portable-path UB capacity)."""
     head_kv = heads // kv_group
     assert kv_group >= 1 and heads % kv_group == 0, f"heads={heads} must be divisible by kv_group={kv_group}"
     assert (16 <= head_kv <= 64 and head_kv == tilelang.math.next_power_of_2(head_kv)) or head_kv % 64 == 0, (
@@ -424,24 +421,9 @@ def tl_sparse_mla_fwd(
     grid_size=20,
     target="ascendc",
 ):
-    """Build the sparse_mla_fwd kernel for the requested backend.
-
-    Args:
-        heads: total head count H (head_kv = heads // kv_group, see domain asserts).
-        dim: QK main / V dimension D (must be 512).
-        tail_dim: QK tail dimension (must be 64).
-        topk: selected positions per row (topk % block_I == 0).
-        kv_group: KV group count G.
-        sm_scale: defaults to (dim + tail_dim) ** -0.5.
-        block_I: topk-direction tile BI in {64, 128}.
-        grid_size: persistent grid (host queries cube_core_num; 910B3 = 20).
-        target: "ascendc" (default) or "pto".
-
-    Returns:
-        Callable kernel: func(Q, KV, Indices, Offsets, TokenIndices, Output, Lse,
-        workspace_kv, workspace_s, workspace_p, workspace_o) — all buffers
-        explicit (host torch.zeros), no framework-allocated outputs.
-    """
+    """Build the portable sparse_mla_fwd kernel (Developer mode, target
+    "ascendc"|"pto"); returns a callable that takes all buffers (inputs,
+    outputs, workspaces) explicitly."""
     if target not in _JIT_BUILDERS:
         _JIT_BUILDERS[target] = _make_jit_builder(target)
     return _JIT_BUILDERS[target](heads, dim, tail_dim, topk, kv_group, sm_scale, block_I, grid_size)
@@ -454,13 +436,8 @@ def tl_sparse_mla_fwd(
 
 
 def _tensor_cache(fn):
-    """Single-entry cache keyed on input tensor identity + mutation version.
-
-    Keeps prepare_token_indices' CPU->H2D copy out of steady-state benchmark
-    loops; (identity, _version) catches in-place cu_seqlens updates without
-    device sync. Blind spot: writes through ``tensor.data`` bypass the
-    version counter.
-    """
+    """Single-entry cache keyed on (identity, _version) — catches in-place
+    cu_seqlens updates without device sync."""
     last_args = None
     last_versions = None
     last_result = None
@@ -498,10 +475,7 @@ def get_cube_core_num(default=20):
 
 @_tensor_cache
 def prepare_token_indices(offsets):
-    """Build TokenIndices [Sigma S, 2] int32 ((batch_id, in-segment position)).
-
-    CPU construction -> single H2D copy.
-    """
+    """Build TokenIndices [Sigma S, 2] int32 ((batch_id, position)) from cu_seqlens."""
     import torch
 
     off = offsets.detach().cpu().tolist()
@@ -534,28 +508,8 @@ def sparse_mla_fwd_interface(
     threads=128,
     target="ascendc",
 ):
-    """Host entry (main-repo signature compatible).
-
-    Args:
-        q: [Sigma S, heads, dim+tail_dim] bfloat16 (NPU); head_kv =
-            heads // kv_group must satisfy the kernel domain, in particular
-            head_kv <= 128 (portable-path UB budget; see _derived_head_layout)
-        kv: [Sigma S_kv, kv_group, dim+tail_dim] bfloat16 (NPU)
-        indices: [Sigma S, kv_group, topk] int32 (NPU), values in {-1} U int32
-            (out-of-range clamped for addressing, contribution masked to 0)
-        offsets: [batch+1] int32 cu_seqlens
-        sm_scale: defaults to (dim + tail_dim) ** -0.5
-        return_p_sum: must be False (fwd-only file)
-        d_v: V dimension (dim_plus_tail_dim - d_v = tail_dim)
-        block_I: topk tile for the portable path; explicit 64/128 respected,
-            other values fall back to 128 (the fast path ignores it — its
-            internal BI=256 is structural)
-        num_stages / threads: kept for signature compatibility, unused on Ascend
-        target: "ascendc" (default) or "pto"
-
-    Returns:
-        (Output [Sigma S, heads, d_v] bfloat16, Lse [Sigma S, heads] float32)
-    """
+    """Host entry (main-repo signature compatible): dispatch fast/portable,
+    allocate outputs and workspaces, return (Output, Lse)."""
     import torch
 
     assert return_p_sum == False, "This kernel file is for fwd only"  # noqa: E712  (main-repo verbatim)
@@ -670,18 +624,9 @@ def tl_sparse_mla_fwd_fast(
     block_I=256,
     grid_size=20,
 ):
-    """Build the two-pass BI=256 fast kernel (Expert mode, ascendc only; see
-    the section header above).
-
-    Domain (asserts mirror _fast_gate_ok): (dim, tail_dim) == (512, 64),
-    block_I == 256, (heads, kv_group) == (128, 1), topk % 256 == 0 and
-    NI = topk // 256 in [1, 6] (cross-flag budget 2*NI + 4 <= 16).
-
-    Returns:
-        Callable kernel: func(Q, KV, Indices, Offsets, TokenIndices, Output,
-        Lse, ws_kv [grid, (NI+1)*256, 576] bf16, ws_s [grid, NI*128, 256] fp32,
-        ws_p [grid, NI*128, 256] bf16, ws_o [grid, 128, 512] fp32).
-    """
+    """Build the two-pass BI=256 fast kernel (Expert mode, ascendc only);
+    domain: (dim, tail)=(512, 64), (heads, kv_group)=(128, 1), topk % 256
+    == 0, NI = topk // 256 in [1, 6]."""
     # ---- compile-time asserts (fast domain; host mirror: _fast_gate_ok) ----
     assert dim == 512 and tail_dim == 64, f"(dim, tail_dim) must be (512, 64), got ({dim}, {tail_dim})"
     assert block_I == 256, f"fast path requires block_I=256, got {block_I}"
