@@ -1877,6 +1877,12 @@ void CodeGenTileLangAscendPto::CallExternCodegen(const CallNode *op) {
     GMCopyCall(op, "copy_ub_to_gm");
   } else if (op_name.find("tl::ascend::copy_gm_to_l1") != std::string::npos) {
     GMCopyCall(op, "copy_gm_to_l1");
+  } else if (op_name.find("tl::ascend::copy_l0c_to_gm_quant") !=
+             std::string::npos) {
+    // The quantized epilogue has no pto implementation; the prefix match
+    // below would silently drop the scale and emit a plain store.
+    LOG(FATAL) << "copy_l0c_to_gm_quant (T.copy scale=) is not supported by "
+                  "the pto target; use the ascendc target";
   } else if (op_name.find("tl::ascend::copy_l0c_to_gm") != std::string::npos) {
     GMCopyCall(op, "copy_l0c_to_gm");
   } else if (op_name.find("tl::ascend::copy_ub_to_ub_Nz") !=

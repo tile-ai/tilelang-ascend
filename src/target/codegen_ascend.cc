@@ -16,6 +16,7 @@
 #include <tvm/tir/stmt_functor.h>
 
 #include <cmath>
+#include <cstdio>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -2837,6 +2838,21 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
     if (op_name.find("copy_l0c_to_gm") != std::string::npos &&
         static_cast<int>(op->args.size()) >= kL0cToGmArgc) {
       this->stream << ", " << PrintExpr(op->args[kL0cToGmArgc - 1]);
+    }
+    // copy_l0c_to_gm_quant carries the scale behind unitFlag.
+    constexpr int kL0cToGmQuantArgc = 11;
+    if (op_name.find("copy_l0c_to_gm_quant") != std::string::npos &&
+        static_cast<int>(op->args.size()) >= kL0cToGmQuantArgc) {
+      // PrintExpr's default precision cannot round-trip an fp32 literal, and
+      // a lost mantissa bit moves the value across fixpipe rounding
+      // boundaries. Emit with 9 significant digits, which always round-trips.
+      const auto *scale_imm =
+          op->args[kL0cToGmQuantArgc - 1].as<FloatImmNode>();
+      ICHECK(scale_imm != nullptr)
+          << "copy_l0c_to_gm_quant expects a constant scale";
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%.9g", scale_imm->value);
+      this->stream << ", " << buf << "f";
     }
 
     this->stream << ");\n";
