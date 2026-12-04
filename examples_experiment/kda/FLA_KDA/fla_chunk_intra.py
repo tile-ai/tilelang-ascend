@@ -1,9 +1,5 @@
 """fla_chunk_intra: KDA intra-chunk fwd (fused inter + solve_tril) + bwd on
-Ascend 910B3 (Developer mode, threads=1) -- full fp32-direct GEMM chain
-(upstream Catlass v2.2.0 fixed the fp32 gemm_v0 operand corruption).
-
-Semantics follow the upstream tilelang KDA intra-chunk kernels
-(examples/kda/FLA_KDA/fla_chunk_intra.py, Triton/FLA reference).
+Ascend 910B3 (Developer mode, threads=1) -- full fp32-direct GEMM chain.
 
 fwd (fla_chunk_intra_fwd_inter_solve_fused), per (chunk, bh):
   * anchor-free super-GEMM: the per-s2 anchors cancel inside every product,
@@ -21,7 +17,7 @@ fwd (fla_chunk_intra_fwd_inter_solve_fused), per (chunk, bh):
 bwd (fla_chunk_intra_bwd_intra), mid-anchor super-GEMM (anchor a =
 g[2*BC, :]): the per-s anchors cancel inside the post-scaled sums, so one
 shared operand per matrix role serves all 4 sub-chunk blocks; the
-sequential per-column loops of the upstream (B)/(E) steps become masked
+sequential per-column loops of the (B)/(E) steps become masked
 GEMMs (mask depends only on (i, j)):
     dq2_pre = MdA @ KT ;  dk2_pre = MdK @ KT      (T1)
     dkt_pre = MdA^T @ Q~ + MdK^T @ KB~            (T2)
@@ -29,17 +25,15 @@ GEMMs (mask depends only on (i, j)):
     dg2 = q*(ea*dq2_pre) + (dk2b - eam*dkt)*k + dg
         (ea = 2^(g-a) row-wise, eam = 2^(a-g); dk2b = ea*dk2_pre*beta)
 Host post-processing (db2.sum(0)+db, reverse chunk-local cumsum of dg2)
-stays with the caller (upstream kernel/test boundary).
+stays with the caller.
 
 Implementation notes (Ascend toolchain):
   * fp32 gemm_v0 is used only in the two verified forms -- T1
     (transpose_B=True, A[M,K] @ B[N,K]^T) and T2 (transpose_A=True,
-    A[K,M]^T @ B[K,N]); fp32 with transpose_B=False is still corrupted
-    upstream, so every former A@B-form gemm is re-expressed via
+    A[K,M]^T @ B[K,N]); fp32 with transpose_B=False is still corrupted, so every A@B-form gemm is re-expressed via
     T.tile.transpose staging (Akkbp^T, G^T, KTT; 16-multiple shapes).
   * Numerical range (fwd anchor-free factorization): the intermediate
-    K~ = k * 2^(-g) carries the FULL chunk decay (upstream anchors
-    per sub-chunk span only 16 tokens). fp32 overflow of K~ requires a
+    K~ = k * 2^(-g) carries the FULL chunk decay. fp32 overflow of K~ requires a
     cumulative chunk decay beyond ~125 log2 (per-token < -2.0); the
     contractual random test distribution (chunk-local cumsum of
     logsigmoid(randn)) measures a worst-case depth of -72 log2 --
@@ -1104,7 +1098,7 @@ def fla_chunk_intra_bwd_k_gemm(B, S, H, DK, chunk_size=64, sub_chunk_size=16):
 
 
 # ============================================================================
-# Host wrappers (upstream naming; zero-copy metadata views only)
+# Host wrappers (zero-copy metadata views only)
 # ============================================================================
 def _check_shape(B, S, H, DK, chunk_size, sub_chunk_size):
     if S % chunk_size != 0:
@@ -1119,8 +1113,7 @@ def _check_shape(B, S, H, DK, chunk_size, sub_chunk_size):
 
 def _check_input_shapes(expected, ref_device):
     """Cross-tensor shape + device guard. The tilelang jit adapter validates
-    dtype / device / contiguity, but its static-shape check is disabled
-    upstream (cython_wrapper.pyx), so this wrapper is the only shape guard.
+    dtype / device / contiguity, but its static-shape check is disabled, so this wrapper is the only shape guard.
     Metadata-only checks, no data copies."""
     for name, t, shape in expected:
         if tuple(t.shape) != shape:
@@ -1173,7 +1166,7 @@ def _get_meye(device, n):
 
 
 def fla_chunk_intra_fwd_inter_solve_fused(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_size=16, scale=1.0):
-    """fwd host API (upstream chunk_kda_fwd_inter_solve_fused).
+    """fwd host API.
 
     q/k [B,S,H,DK] bf16, gk [B,S,H,DK] fp32, beta [B,S,H] bf16,
     Akk_diag [B,S,H,16] fp32 -> (Aqk, Akk) [B,S,H,64] bf16.
@@ -1235,11 +1228,11 @@ def fla_chunk_intra_fwd_inter_solve_fused(q, k, gk, beta, Akk_diag, chunk_size=6
 
 
 def fla_chunk_intra_bwd_intra(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, chunk_size=64, sub_chunk_size=16):
-    """bwd host API (upstream chunk_kda_bwd_intra).
+    """bwd host API.
 
     All fp32 -> (dq2, dk2, db2 [1,B,S,H] partial, dg2 pre-reverse-cumsum).
     Host post-processing (db2.sum(0)+db, reverse chunk cumsum of dg2) belongs
-    to the caller, matching the upstream kernel/test boundary.
+    to the caller.
 
     Two JIT kernels: k_stage (pure-V fp32 operand staging to GM scratch)
     then k_gemm (4 fp32 gemm_v0 + Vector tail, FIX-flag handoff).
