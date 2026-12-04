@@ -1,4 +1,5 @@
 import importlib.util
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -12,7 +13,13 @@ def _load_rope_half_interleaved_example() -> ModuleType:
         raise ImportError(f"Cannot load example module: {source}")
 
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    original_argv = sys.argv
+    try:
+        sys.argv = [str(source)]
+        spec.loader.exec_module(module)
+    finally:
+        sys.argv = original_argv
+
     return module
 
 

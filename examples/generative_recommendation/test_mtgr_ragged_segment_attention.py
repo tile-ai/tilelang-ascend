@@ -1,4 +1,5 @@
 import importlib.util
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -26,12 +27,18 @@ def isolated_kernel_cache(tmp_path):
 
 def _load_mtgr_ragged_segment_attention_example() -> ModuleType:
     source = Path(__file__).with_name("mtgr_ragged_segment_attention.py")
-    spec = importlib.util.spec_from_file_location("_mtgr_ragged_segment_attention_for_test", source)
+    spec = importlib.util.spec_from_file_location("_mtgr_ragged_segment_attention_example_for_test", source)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load example module: {source}")
 
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    original_argv = sys.argv
+    try:
+        sys.argv = [str(source)]
+        spec.loader.exec_module(module)
+    finally:
+        sys.argv = original_argv
+
     return module
 
 

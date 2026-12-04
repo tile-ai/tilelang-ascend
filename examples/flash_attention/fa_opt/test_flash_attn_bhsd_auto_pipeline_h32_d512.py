@@ -2,10 +2,10 @@ import runpy
 import sys
 from pathlib import Path
 
-import torch
 
+def _run_flash_attn_bhsd_auto_pipeline_h32_d512_example(*argv) -> None:
+    import torch
 
-def _run_flash_attn_bhsd_auto_pipeline_h32_d512_example(*argv):
     source = Path(__file__).parent / "auto_pipeline" / "h32_d512.py"
 
     # The example compiles the kernel and compares against the reference under

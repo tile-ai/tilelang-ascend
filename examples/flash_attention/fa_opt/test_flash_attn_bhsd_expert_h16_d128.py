@@ -3,10 +3,11 @@ import sys
 from pathlib import Path
 
 import pytest
-import torch
 
 
-def _run_flash_attn_bhsd_expert_h16_d128_example(*argv):
+def _run_flash_attn_bhsd_expert_h16_d128_example(*argv) -> None:
+    import torch
+
     source = Path(__file__).parent / "expert_v1" / "kernel.py"
 
     # The example compiles the kernel and compares against the reference under

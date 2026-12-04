@@ -4,9 +4,9 @@ from pathlib import Path
 from types import ModuleType
 
 
-def _run_sparse_flash_attn_gqa_example() -> ModuleType:
+def _load_sparse_flash_attn_gqa_example() -> ModuleType:
     source = Path(__file__).with_name("example_sparse_flash_attn_gqa.py")
-    spec = importlib.util.spec_from_file_location("_example_sparse_flash_attn_gqa_for_test", source)
+    spec = importlib.util.spec_from_file_location("_sparse_flash_attn_gqa_example_for_test", source)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load example module: {source}")
 
@@ -31,6 +31,6 @@ def test_sparse_flash_attn_gqa_accuracy() -> None:
     # while doing so, which is restored here because a test shares its process.
     previous = torch.get_default_device()
     try:
-        _run_sparse_flash_attn_gqa_example()
+        _load_sparse_flash_attn_gqa_example()
     finally:
         torch.set_default_device(previous)

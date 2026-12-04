@@ -2,10 +2,10 @@ import runpy
 import sys
 from pathlib import Path
 
-import torch
-
 
 def test_xattention_paged_accuracy() -> None:
+    import torch
+
     source = Path(__file__).parent / "expert_v1" / "paged.py"
 
     # Same arrangement as the unpaged variant next to it: shapes and the decode

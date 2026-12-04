@@ -1,19 +1,25 @@
 import importlib.util
+import sys
 from pathlib import Path
 from types import ModuleType
 
 import pytest
-import torch
 
 
 def _load_topk_selector_example() -> ModuleType:
     source = Path(__file__).with_name("example_topk_selector.py")
-    spec = importlib.util.spec_from_file_location("_example_topk_selector_for_test", source)
+    spec = importlib.util.spec_from_file_location("_topk_selector_example_for_test", source)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load example module: {source}")
 
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    original_argv = sys.argv
+    try:
+        sys.argv = [str(source)]
+        spec.loader.exec_module(module)
+    finally:
+        sys.argv = original_argv
+
     return module
 
 
@@ -26,6 +32,8 @@ def _load_topk_selector_example() -> ModuleType:
     ids=["wide_rows_topk2048", "many_rows_topk128"],
 )
 def test_topk_selector_accuracy(batch: int, n: int, top_k: int) -> None:
+    import torch
+
     example = _load_topk_selector_example()
 
     # Both cases are the ones the example runs itself. check_case compares the

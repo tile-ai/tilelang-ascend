@@ -2,10 +2,10 @@ import runpy
 import sys
 from pathlib import Path
 
-import torch
-
 
 def _run_flash_attn_bhsd_expert_v3_example(*argv) -> None:
+    import torch
+
     source = Path(__file__).parent / "expert_v3" / "kernel.py"
 
     # The example builds its tensors and compares against the reference under a

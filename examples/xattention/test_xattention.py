@@ -2,10 +2,10 @@ import runpy
 import sys
 from pathlib import Path
 
-import torch
-
 
 def test_xattention_accuracy() -> None:
+    import torch
+
     source = Path(__file__).parent / "expert_v1" / "kernel.py"
 
     # Shapes, head counts and the decode step are module-level constants here,

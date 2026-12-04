@@ -4,9 +4,9 @@ from pathlib import Path
 from types import ModuleType
 
 
-def _run_flash_attn_bhsd_cc_sync_example() -> ModuleType:
+def _load_flash_attn_bhsd_cc_sync_example() -> ModuleType:
     source = Path(__file__).with_name("flash_attn_bhsd_cc_sync.py")
-    spec = importlib.util.spec_from_file_location("_flash_attn_bhsd_cc_sync_for_test", source)
+    spec = importlib.util.spec_from_file_location("_flash_attn_bhsd_cc_sync_example_for_test", source)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load example module: {source}")
 
@@ -31,6 +31,6 @@ def test_flash_attn_bhsd_cc_sync_accuracy() -> None:
     # which is restored here because a test shares its process.
     previous = torch.get_default_device()
     try:
-        _run_flash_attn_bhsd_cc_sync_example()
+        _load_flash_attn_bhsd_cc_sync_example()
     finally:
         torch.set_default_device(previous)

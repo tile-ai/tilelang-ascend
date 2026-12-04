@@ -25,9 +25,9 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _run_opt_gdn_full_example() -> ModuleType:
+def _load_opt_gdn_full_example() -> ModuleType:
     source = Path(__file__).with_name("opt_gdn_full.py")
-    spec = importlib.util.spec_from_file_location("_opt_gdn_full_for_test", source)
+    spec = importlib.util.spec_from_file_location("_opt_gdn_full_example_for_test", source)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load example module: {source}")
 
@@ -47,4 +47,4 @@ def test_opt_gdn_full_accuracy(isolated_kernel_cache) -> None:
     # compares against ref_seq_gdn at module level, so executing the
     # module is running the check and a mismatch surfaces as the AssertionError
     # torch.testing raises.
-    _run_opt_gdn_full_example()
+    _load_opt_gdn_full_example()

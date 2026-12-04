@@ -3,10 +3,11 @@ import sys
 from pathlib import Path
 
 import pytest
-import torch
 
 
-def _run_flash_attn_bhsd_auto_pipeline_h16_d128_example(*argv):
+def _run_flash_attn_bhsd_auto_pipeline_h16_d128_example(*argv) -> None:
+    import torch
+
     source = Path(__file__).parent / "auto_pipeline" / "h16_d128.py"
 
     # The example compiles the kernel and compares against the reference under

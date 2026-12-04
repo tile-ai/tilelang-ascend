@@ -2,10 +2,10 @@ import runpy
 import sys
 from pathlib import Path
 
-import torch
 
+def _run_flash_attn_bhsd_ascendc_example(*argv) -> None:
+    import torch
 
-def _run_flash_attn_bhsd_ascendc_example(*argv):
     source = Path(__file__).parent / "reference" / "ascendc.py"
 
     # The example builds its tensors and compares against the reference under a

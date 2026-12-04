@@ -2,10 +2,10 @@ import runpy
 import sys
 from pathlib import Path
 
-import torch
 
+def _run_perf_gqa_fwd_varlen_example(*argv) -> None:
+    import torch
 
-def _run_perf_gqa_fwd_varlen_example(*argv):
     source = Path(__file__).with_name("perf_gqa_fwd_varlen.py")
 
     # The script is a benchmark, but every shape it benchmarks is compared

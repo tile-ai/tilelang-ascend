@@ -3,10 +3,11 @@ import sys
 from pathlib import Path
 
 import pytest
-import torch
 
 
 def _run_lightning_indexer_example(*argv) -> None:
+    import torch
+
     source = Path(__file__).with_name("lightning_indexer.py")
 
     # The example's layouts and their checks live under a __main__ guard, so it

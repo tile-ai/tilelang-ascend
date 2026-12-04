@@ -25,9 +25,9 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _run_rms_norm_example() -> ModuleType:
+def _load_rms_norm_example() -> ModuleType:
     source = Path(__file__).with_name("rms_norm.py")
-    spec = importlib.util.spec_from_file_location("_rms_norm_for_test", source)
+    spec = importlib.util.spec_from_file_location("_rms_norm_example_for_test", source)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load example module: {source}")
 
@@ -48,4 +48,4 @@ def test_rms_norm_accuracy(isolated_kernel_cache) -> None:
     # them against torch.rms_norm and its autograd result, so executing the
     # module is running both checks and a mismatch surfaces as the AssertionError
     # torch.testing raises.
-    _run_rms_norm_example()
+    _load_rms_norm_example()

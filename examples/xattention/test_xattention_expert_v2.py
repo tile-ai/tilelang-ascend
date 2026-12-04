@@ -3,7 +3,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import torch
 
 
 @pytest.fixture
@@ -26,6 +25,8 @@ def restore_cache_switch():
 
 
 def _run_xattention_expert_v2_example(*argv) -> None:
+    import torch
+
     source = Path(__file__).parent / "expert_v2" / "kernel.py"
 
     # The example builds its tensors and compares against reference_attention

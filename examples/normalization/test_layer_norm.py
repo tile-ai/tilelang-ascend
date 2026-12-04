@@ -25,9 +25,9 @@ def isolated_kernel_cache(tmp_path):
         tilelang.cache.set_cache_dir(str(previous))
 
 
-def _run_layer_norm_example() -> ModuleType:
+def _load_layer_norm_example() -> ModuleType:
     source = Path(__file__).with_name("layer_norm.py")
-    spec = importlib.util.spec_from_file_location("_layer_norm_for_test", source)
+    spec = importlib.util.spec_from_file_location("_layer_norm_example_for_test", source)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load example module: {source}")
 
@@ -47,4 +47,4 @@ def test_layer_norm_accuracy(isolated_kernel_cache) -> None:
     # configurations (float, float16 and bfloat16, aligned and unaligned shapes)
     # and compares against torch.layer_norm, so executing the module is running
     # the check and a mismatch surfaces as the AssertionError torch.testing raises.
-    _run_layer_norm_example()
+    _load_layer_norm_example()

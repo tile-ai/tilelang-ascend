@@ -1,19 +1,25 @@
 import importlib.util
+import sys
 from pathlib import Path
 from types import ModuleType
 
 import pytest
-import torch
 
 
 def _load_moe_token_utils_example() -> ModuleType:
     source = Path(__file__).with_name("moe_token_utils.py")
-    spec = importlib.util.spec_from_file_location("_moe_token_utils_for_test", source)
+    spec = importlib.util.spec_from_file_location("_moe_token_utils_example_for_test", source)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load example module: {source}")
 
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    original_argv = sys.argv
+    try:
+        sys.argv = [str(source)]
+        spec.loader.exec_module(module)
+    finally:
+        sys.argv = original_argv
+
     return module
 
 
@@ -55,6 +61,8 @@ def test_auto_tile_t(tokens: int, cores: int, kwargs: dict, expected: int) -> No
     ids=["already_long_enough", "padded"],
 )
 def test_pad_first_dim(target: int, expected: tuple) -> None:
+    import torch
+
     module = _load_moe_token_utils_example()
     assert tuple(module.pad_first_dim(torch.zeros(3, 5), target).shape) == expected
 
@@ -65,5 +73,7 @@ def test_pad_first_dim(target: int, expected: tuple) -> None:
     ids=["already_wide_enough", "padded"],
 )
 def test_pad_last_dim(target: int, expected: tuple) -> None:
+    import torch
+
     module = _load_moe_token_utils_example()
     assert tuple(module.pad_last_dim(torch.zeros(3, 5), target).shape) == expected

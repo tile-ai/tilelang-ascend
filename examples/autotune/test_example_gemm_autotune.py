@@ -34,7 +34,7 @@ def fresh_tuning(tmp_path):
             tilelang.enable_cache()
 
 
-def _run_gemm_autotune_example() -> ModuleType:
+def _load_gemm_autotune_example() -> ModuleType:
     source = Path(__file__).with_name("example_gemm_autotune.py")
     spec = importlib.util.spec_from_file_location("_gemm_autotune_example_for_test", source)
     if spec is None or spec.loader is None:
@@ -59,5 +59,5 @@ def test_gemm_autotune_accuracy(fresh_tuning) -> None:
     # against ref_prog (A @ B), allowing at most 1% of elements outside
     # atol/rtol 1e-2, and one that fails is dropped. If none passes, the
     # autotuner raises a RuntimeError, which is what fails this test.
-    example = _run_gemm_autotune_example()
+    example = _load_gemm_autotune_example()
     assert example.func.get_tuner_result()["config"], "the autotuner selected no configuration"
