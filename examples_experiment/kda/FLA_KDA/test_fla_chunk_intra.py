@@ -1,13 +1,15 @@
 """fla_chunk_intra rev2 分层测试：golden（PyTorch fp64 重写）+ L0 + main。
 
-golden 语义权威：ref_gpu/fla_chunk_intra.py（Triton，只读）；
-输入构造对齐 ref_gpu/fla_chunk_intra_tilelang_gpu_{fwd,bwd}.py（上游测试样例）：
+golden 语义权威：上游 Triton kernel chunk_kda_fwd_inter_solve_fused /
+chunk_kda_bwd_intra（tile-ai/tilelang examples/kda/FLA_KDA/）；
+输入构造对齐上游测试样例 examples/kda/chunk_inter_solve_fused.py +
+chunk_bwd_intra.py：
   fwd: q/k/beta randn bf16; gk = logsigmoid(randn fp32) 后 chunk 内 cumsum;
        Akk_diag = torch.ones fp32
   bwd: 全 randn fp32（g 未 cumsum）
-精度标准：precision-standard.md §4.1 混合容差双门限（按 dtype）。
+精度标准：mixed-tolerance 双门限（按 dtype）。
 计时口径：do_bench（warmup=20, rep=10, mean, 仅设备侧 kernel 时间），对齐
-ref_gpu/test_utils_kda.py；分 kernel 明细 + fwd/bwd 合计。
+上游 test_utils_kda.py；分 kernel 明细 + fwd/bwd 合计。
 """
 
 import argparse
@@ -27,7 +29,7 @@ DEVICE = "npu:0"
 
 
 # ============================================================================
-# 输入构造语义参考（ref_gpu/fla_chunk_intra_cumsum.py）
+# 输入构造语义参考（上游 cumsum 语义：chunk 内 cumsum、reverse）
 # ============================================================================
 def chunk_local_cumsum(g, chunk=64, reverse=False):
     B, S, H, D = g.shape
@@ -731,7 +733,7 @@ def test_fla_chunk_intra_boundary():
 
 
 # ============================================================================
-# benchmark（DESIGN §9.4 性能可行性哨兵；do_bench 对齐 ref_gpu/test_utils_kda.py）
+# benchmark（do_bench 对齐上游 test_utils_kda.py 口径）
 # ============================================================================
 def do_bench(fn, warmup=20, rep=10):
     """NPU 事件计时：warmup=20 后 rep=10 取均值，仅设备侧 kernel 时间。"""
