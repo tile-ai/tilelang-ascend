@@ -554,7 +554,7 @@ def sparse_mla_fwd_interface(
         token_indices = prepare_token_indices(offsets)  # CPU build -> one H2D
         out = torch.zeros((seq_len, heads, dim), dtype=q.dtype, device=q.device)
         lse = torch.zeros((seq_len, heads), dtype=torch.float32, device=q.device)
-        # fast-path workspaces (two-pass; shapes mirror the kernel contract)
+        # fast-path workspaces (two-pass; shapes per the kernel contract)
         workspace_kv = torch.zeros((grid_size, (ni + 1) * 256, dim + tail_dim), dtype=torch.bfloat16, device=q.device)
         workspace_s = torch.zeros((grid_size, ni * 128, 256), dtype=torch.float32, device=q.device)
         workspace_p = torch.zeros((grid_size, ni * 128, 256), dtype=torch.bfloat16, device=q.device)
@@ -600,7 +600,7 @@ def sparse_mla_fwd_interface(
 
 
 def _fast_gate_ok(heads, dim, tail_dim, topk, kv_group, block_I):
-    """Host mirror of the fast-path compile-time domain."""
+    """Host-side check of the fast-path compile-time domain."""
     ni = topk // block_I if topk % block_I == 0 else 99
     return (
         dim == 512
@@ -627,7 +627,7 @@ def tl_sparse_mla_fwd_fast(
     """Build the two-pass BI=256 fast kernel (Expert mode, ascendc only);
     domain: (dim, tail)=(512, 64), (heads, kv_group)=(128, 1), topk % 256
     == 0, NI = topk // 256 in [1, 6]."""
-    # ---- compile-time asserts (fast domain; host mirror: _fast_gate_ok) ----
+    # ---- compile-time asserts (fast domain; host check: _fast_gate_ok) ----
     assert dim == 512 and tail_dim == 64, f"(dim, tail_dim) must be (512, 64), got ({dim}, {tail_dim})"
     assert block_I == 256, f"fast path requires block_I=256, got {block_I}"
     assert kv_group == 1 and heads == 128, f"fast path requires (heads=128, kv_group=1), got ({heads}, {kv_group})"
