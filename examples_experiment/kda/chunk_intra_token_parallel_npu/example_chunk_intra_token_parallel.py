@@ -1,9 +1,10 @@
 """Chunk intra-subchunk token parallel for Ascend NPU (KDA chunk forward).
 
-Migrated from FLA-KDA ``chunk_kda_fwd_intra_token_parallel`` (TileLang/CUDA,
-see ``算子迁移/chunk_intra_token_parallel.py``). For every token ``s`` inside a
-64-token chunk (4 sub-chunks of 16 tokens) and every head, this kernel
-produces the intra-subchunk diagonal blocks of the gated KDA factors:
+KDA (Kimi Delta Attention) chunk-forward intra-subchunk operator, migrated
+from the FLA-KDA ``chunk_kda_fwd_intra_token_parallel`` TileLang/CUDA
+reference. For every token ``s`` inside a 64-token chunk (4 sub-chunks of
+16 tokens) and every head, this kernel produces the intra-subchunk diagonal
+blocks of the gated KDA factors:
 
 1. ``Aqk`` (B, S, H, 64): gated QK^T restricted to the same 16-token
    sub-chunk lower triangle INCLUDING the diagonal, written at column
@@ -13,348 +14,101 @@ produces the intra-subchunk diagonal blocks of the gated KDA factors:
    sub-chunk STRICT lower triangle, gathered to the sub-chunk-relative
    column ``d = j - i_ts``; zero elsewhere (explicitly written).
 
-Per-pair semantics (what the migration source computes literally):
+Per-pair semantics (computed literally by the migration source):
     Aqk[b,s,h,j%64] = scale * sum_k Q[b,s,h,k]*K[b,j,h,k]*2^(GK[s,k]-GK[j,k])
                       for j in [i_ts, s] (diagonal included), else 0
     Akk[b,s,h,d]    = beta[b,s,h] * sum_k K[s,k]*K[j,k]*2^(GK[s,k]-GK[j,k])
                       for j = i_ts + d < s (strict lower), else 0
 
-This kernel computes the same values through the chunk-level GEMM
-factorization (equivalence proven in design.md 1.4; nog0 round: the g0
-shift cancels exactly in the product, CPU-proven in
-perf_tuning/nextgen/logs/nog0_break_log.md E0): per-channel gates factor
-directly as ``2^G`` (A side) * ``2^-G`` (B side -- the two K variants
-differ, mixing them yields ``2^(-G[c] - G[r])``), two gated GEMMs run over
-the whole (64, DK) chunk, and host-precomputed VALUE masks select the
-same-block lower triangles (``Mlo`` incl. diagonal for Aqk, ``Msmall``
-after the Akk panel gather for the strict part). The (64,16) Akk panel is produced by four
-(16,16) sub-region gather copies (probe-verified N12: sub-region copies
-respect the parent buffer row stride) followed by the (64,16) strict mask
-``Msmall[r, m] = [m < r % 16]`` -- Stage-3 iter1 replaced the original
-collapse GEMM (``Akk_raw @ SelT^T``) with this path, eliminating the
-Akk_raw V->C relay, the SelT GM->L1 hop, the Akk C->V relay and one GEMM
-(values are fp32-exact: the gather selects one element per row and the
-0/1 mask mul is exact; zero positions may differ from the old path only in
-the sign of zero, inside tolerance). Domain narrowing vs the per-pair form: the
-B-side factor ``2^-G`` overflows fp32 when a single channel accumulates
-``|G| > 127``; the supported value-domain contract is ``max|G| <= 110.5``
-per chunk (A side ``2^G <= 1`` always since G <= 0; with the natural g0
-shift of ~4 the B side stays <= 2^114, fp32/bf16 exponent-safe; the
-g0-era band ``max|g0 - GK| <= 110`` translates to this exactly, and
-deep-decay inputs with g0 == 0 are bit-identical between both forms).
+GEMM factorization (exact algebra): ``2^(G_r - G_c) = 2^G_r * 2^-G_c``, so
+the per-channel gate factors split elementwise into the GEMM operands --
+``Qg = Q * 2^G`` and ``Ka = K * 2^G`` (A side) vs ``Kb = K * 2^-G`` (B side;
+the two K variants differ, mixing them yields ``2^(-G[c]-G[r])``). Two gated
+GEMMs (``Qg @ Kb^T`` and ``Ka @ Kb^T``) cover the whole (64, DK) chunk and
+host-precomputed VALUE masks (0/1 elementwise multipliers, not compare
+bitmasks) select the same-block lower triangles: ``Mlo`` (incl. diagonal)
+for Aqk, ``Msmall`` after the Akk panel gather for the strict part. Value
+domain: G is a chunk-local cumsum of logsigmoid values (<= 0), so the A-side
+factor ``2^G <= 1`` is always safe; the B-side factor ``2^-G`` stays
+fp32/bf16 exponent-safe while ``max|G| <= 110.5`` (the supported value-domain
+contract; logsigmoid inputs accumulate ~50 typical / ~90 at 6 sigma).
 
-Developer mode: 4 pass_configs ON (AUTO_CV_COMBINE, AUTO_CV_SYNC,
-AUTO_SYNC, MEMORY_PLANNING). No T.Scope / set_flag / wait_flag /
-barrier_all. CV relay (wy_fast_bwd_split pattern): Vector computes gates in
-UB -> T.copy(ub, l1) -> Cube gemm_v0 -> T.copy(frag, ub) -> Vector
-masking/output. Phase 1 (gating chain + double GEMM) is line-aligned with
-the sibling ``chunk_inter_solve_fused`` example whose UB liveness layout is
-validated (~160KB peak); keep the instruction order stable when editing.
+Kernel architecture (converged over 16 measured optimization rounds on
+Ascend 910B3):
 
-Ascend-specific patterns (inherited from the sibling, design.md 3.5):
-- No 1D <- 2D[const_row, k] T.Parallel extraction (pass crashes); the
-  chunk-first-token gate g0 is obtained by a 1-row GM load + tile broadcast.
-- No runtime-column scalar gather (AICore exception); beta is instead staged
-  host-side into a (B, H, S) transposed tensor (one torch NPU op per call,
-  iter2) so each block reads a single contiguous 64-element row -- the
-  pre-iter2 (64, H) compare/select/reduce extraction chain is gone.
-- All arithmetic in fp32 (bf16 tile.mul unsupported); casts are per-operand
-  right before each relay (early UB release).
-- Relay discipline: every UB->L1 relay has a unique L1 dst; a relay
-  destination buffer is never relayed again (route through a fresh buffer);
-  every L0C->UB relay's first consumer is a tile op (anchors here:
-  ``mul(scale)`` on Gqk, ``mul(beta_b2d)`` on Gkk, ``mul(1.0)`` on Akk).
-- Block masks are host-precomputed VALUE matrices (elementwise mul), not
-  compare bitmasks. Stage-3 iter1 removed the fp32 collapse GEMM and its
-  SelT selector; the (16,16) sub-region gather copies that replaced them
-  are probe-verified (N12, perf_tuning/probe_n.py).
+- One task = a (4-chunk quad x head PAIR) = 8 chunk units in one
+  straight-line task. The task count halves, amortizing the per-task AIC
+  startup wait (a true data dependency on the first gate relay) and the
+  FFTS dispatch boundary over two heads.
+- gates-first program order: all 8 units' gating chains (GK/Q/K loads ->
+  ``t_a = exp(G*ln2)`` / ``t_b = exp(-G*ln2)`` -> gated bf16 operands) run
+  before the first GEMM, so the AIC fires the early gemm pairs with no
+  relay wait. Successor-unit loads use issue-at-death preloads: each load
+  fires right after the buffer it reuses dies (the successor transfer then
+  shadows the remaining vector work of the current gate).
+- Dual frag-group rotation: even units use frag group a, odd units group b
+  (4 x 16KB = 64KB L0C). The L0C frag footprint caps per-core in-flight
+  tasks; this rotation keeps the limit at 2 tasks per core.
+- V2C relays go through per-unit USER Scratch tensors (one tensor NAME per
+  unit, ``(total_blocks, 192, DK)`` bf16 row-window layout): the combinecv
+  user-tensor pairing (last V write -> first AIC read, per name) merges
+  each unit's 3 operand legs into ONE flag pair. The AIC consumes them via
+  explicit GM->L1 page reads into 3 independent L1 dsts per unit (a relay
+  destination is never re-relayed).
+- C2V (GEMM results): the fixpipe writes fp32 L0C -> bf16 Scratch directly
+  (``copy_l0c_to_gm`` cross-dtype path), halving the FIX write and the V
+  read-back; one 16KB row-window read per unit returns both (64,64)
+  matrices. Epilogues stay full-matrix: Aqk = cast -> Mlo mask -> cast ->
+  store; Akk = (16,16) panel gather into the stacked (64,16) layout ->
+  ``Msmall * beta`` value-matrix -> cast -> store.
+- Developer mode: 4 AUTO passes (AUTO_CV_COMBINE / AUTO_CV_SYNC /
+  AUTO_SYNC / MEMORY_PLANNING); no T.Scope / set_flag / wait_flag.
+- Beta staging: an internal TileLang transpose kernel produces the (B, H, S)
+  layout; each unit then reads one contiguous 64-element row (a runtime
+  column gather from (B, S, H) faults the AICore).
+- Relay discipline kept throughout: every L0C->UB relay's first consumer is
+  a tile op; UB->L1 and L1-side buffers never alias across relay legs.
 
-deepopt (Stage-3 performance pass, 2026-11-23, perf_tuning/deepopt/):
-- E8 quad grid + dual-frag-group rotation + gates-first chains (batch 3, the
-  terminal form): each block now runs FOUR consecutive chunks as
-  ``gate0 -> gate1 -> gate2 -> gate3 -> beta0/beta1 prep -> gemm0 -> gemm1 ->
-  epi0 -> beta2 prep -> gemm2 -> epi1 -> beta3 prep -> gemm3 -> epi2 -> epi3``
-  with two dependency chains (A: chunks 0/2 -> frag group a, B: chunks 1/3 ->
-  frag group b). All 12 UB->L1 relay flags are set before the first GEMM, so
-  the AIC fires gemm0/gemm1 back-to-back with no relay wait; the dual-group
-  L0C rotation (4 x 16KB = 64KB) keeps the N17 in-flight limit at 2 per core.
-  Measured effect (b3_e8_sess, back-to-back): AIC mid-stream flag waits
-  (id4/id6) and the AIV fixpipe round-trip wait (id7) drop to ~0; the AIC
-  startup wait (id0, a true dependency on gate0's first relay) amortizes over
-  4 chunks. Kernel 2136.4 -> 1774.3us same-session (-16.9%).
-- E9p4 mte2 preload: chunk i+1's four GM->UB loads issue right after gate_i's
-  Ka relay (the MEMORY_PLANNING-proven insertion point), so the MTE2 DMA
-  chains behind gate_i's remaining compute (PipeUtilization proved vec/mte2
-  fully serial: overlap coefficient -1.0%).
-- E6 consumer-side reorder: each epilogue's beta row load/cast/broadcast is
-  hoisted into the preceding GEMM window (beta depends only on BetaT), and
-  the Aqk mask/cast/store is interleaved BETWEEN the two L0C->UB relays
-  (Gqk relay -> Aqk work -> Gkk relay), so Aqk work fills the fixpipe wait
-  instead of idling at the second relay.
-- E4 beta transpose: the host-side ``Beta.transpose(1,2).contiguous()`` torch
-  op (169.6us on the representative shape) is replaced by an internal
-  TileLang transpose kernel (~14us; bf16->fp32 -> T.tile.transpose -> bf16,
-  bit-exact) writing the exact (B, H, S) layout the main kernel already
-  consumes.
-- Mechanism constraints honored (perf_tuning/deepopt/deepopt_log.md): N17
-  (block L0C frag footprint caps per-core in-flight blocks: the E8 form keeps
-  4 frag = 64KB -> 2 in-flight; 8 independent frag = 128KB drops to 1, which
-  is why the E2 8-frag quad form stays dead), N16 (frag reuse across chains
-  is precision-safe but costs conservative sync in the pre-E8 program
-  orders), N18 (T.copy with an L0C fragment SUB-REGION as source corrupts --
-  the epi keeps full (64,64) frag relays; both (16,16) and (32,64) probe
-  forms broken).
-  Net effect (msprof, n=20 medians): kernel 2813.6 -> 1774.3us (-36.9%),
-  beta transpose 168.6 -> 14.0us; end-to-end total 2982.2 -> 1788us
-  (-40.1%) on (1, 8192, 64, 128).
+Mainline compatibility (this file is self-contained):
 
-intra1000 (Stage-3 perf round 2, 2026-11-25/26, perf_tuning/nextgen/logs/
-  intra1000_log.md + intra1000_r2_log.md): candidate s2_sched, msprof
-  back-to-back 1789.6 -> 1695.3us (-5.3%, n>=21/22 two sessions consistent)
-  vs the pre-round main. Value-exact scheduling changes (all threads=1, all
-  passed the 4-shape bitexact gate):
-  - S1 fine_sync: all 8 gemm_v0 calls use fine_sync=(None, None)
-    (pass-owned sync edges; N2 id-space fix); removes 8 flag
-    instructions/gemm, AIC scalar 6.53 -> 5.31us.
-  - masks post-loading: the constant Mlo/Msmall UB staging moved AFTER
-    gate3, off the AIC's id0 startup critical path (first consumed at
-    epi0).
-  - g0 staging: (block_DK,) 1D row load -> (1, block_DK) 2D slice load
-    (s0 : s0 + 1 row window), removing the 1D<-2D extraction pattern.
-  - Akk diagonal gather looped: the 4 explicit (16,16) sub-region copies
-    per chunk become a T.serial(BS//BC) loop over a (4,16,16) staging
-    buffer (2 copies/vid-iteration, region shapes preserved).
-  threads=2 double-sub-core production was investigated and is NOT
-  integrated: the 910B3 FFTS cross-core flag (dav_c220 GetffstMsg packs
-  only (mode&0x3, flagId&0xf)) exposes no per-sub-core latch addressing,
-  so a threads=2 V2C relay's second Set is unobservable to the AIC and
-  the read races on the in-flight half (I1000R2: 2 hang + 1 ineffective
-  protocol variants; archived as env-gated dead code, see the R2 log).
+- ``T.gemm_v0``'s ``fine_sync`` kwarg comes from an unmerged framework
+  patch. The module detects support once at import time and passes the
+  kwarg through a conditional ``**_GEMM_V0_KWARGS`` expansion at the 16
+  call sites; an unpatched build compiles and runs the default drain
+  protocol instead. Both paths
+  are sync-only: outputs are bit-identical, the fine path is ~3% faster.
+- The opt-in env vars (TL_ASCEND_GEMM_FINE_NO_MBAR /
+  TL_ASCEND_SYNC_NO_SAMEPIPE_BARRIER) are inert on an unpatched build;
+  they only trim redundant barrier code when the patch set is present.
 
-intra_final (Stage-3 perf round 3, 2026-11-26/27, perf_tuning/nextgen/logs/
-  intra_final_log.md): candidate lcD, final integration pair old-main
-  1705.5 (n=21) vs integrated 1612.5 (n=23) = -5.45% same-session
-  (bracketed evening sessions: main 1690.3/1655.4 vs lcD 1567.3,
-  n=25/23/25, -5.3%..-7.3% across the drift band).
-  Value-exact scheduling change (threads=1, 4-shape bitwise gate PASS):
-  - L-C "issue-at-death" successor preloads: the E9p4 block (chunk c+1's
-    four loads issued together after gate_c's Ka relay) is split per load
-    -- Q[c+1] issues right after cast(Qf_c) (the raw Q_ub_c's death read),
-    K[c+1] right after cast(Kf_c), and GK[c+1]+g0[c+1] stay at the Ka-relay
-    point. The successor Q/K transfers then run behind the remainder of
-    gate_c's vector chain and land with a full gate of slack, and the GK
-    descriptor rides alone in the MTE2 queue (no longer serialized behind
-    the two 16KB Q/K transfers), arriving earlier at gate_{c+1}'s sub.
-    Mechanism: the AIV vec/mte2 pipes were measured fully serial
-    (overlap -1.0%); issue-at-depth lets mte2 shadow vec.
-  - Rejected same-round (see the log): 1-chunk 4-in-flight blocks (L-B,
-    +80% -- per-task mask/beta/startup amortization loss, AIC consumption
-    is program-ordered), gate-head GK preload (MEMORY_PLANNING rejects at
-    -1.5KB headroom; Qg_ub/Qg_ub_c1 allocation failures recorded), Qf/Kf
-    head-cast reorder (planner reject / runtime regression +7%), beta-prep
-    batching (neutral -0.33%, below the 3% bar). quad->oct is out of
-    reach: 40 CrossCore relays exceed the 20-id proven FFTS budget.
-n21_break (Stage-3 perf round 4, 2026-11-27, perf_tuning/nextgen/logs/
-  n21_break_log.md): candidate intra_n21_e5 (E5 2-head merged tasks),
-  msprof 3-pair interleaved vs the pre-round main: main medians in the
-  1551-1607 band vs E5 1410.5 (kernel, steady-state p25-p75 within 3us
-  per session) = -12.1%; with the E4 beta transpose (+14.0us) the
-  end-to-end total is ~1424.5 vs 1626.5 (-12.4%).
-  Value-exact scheduling change only (threads=1, 4-shape bitwise gate
-  PASS 8/8, --level all Test Passed, 500x stability zero hangs / zero
-  NaN with bitwise checkpoints every 100):
-  - E5 task merge: each block now processes a (chunk quad, batch, head
-    PAIR) = 8 chunk units (head bh units 0-3, head bh1 units 4-7) in one
-    straight-line task. total_blocks = num_quads * B * (H // 2) -- the
-    task count halves, so the per-task boundary costs (the AIC id0
-    startup wait + the FFTS dispatch point) amortize over two heads. The
-    relay count per task grows to 40 (24 V2C + 16 C2V); the V2C side
-    exceeds the 16-latch Set-side bank and relies on sequential latch
-    reuse -- the wrap-safety derivation (chunk-increasing latch user
-    sequences, margins >= 2 chunk intervals, cross-task in-flight
-    margins >= 11us) is in the n21_break log; the 40-id same-order
-    precedent is intra_pipe P-1b0. L1 relay staging 24 x 16KB = 384KB;
-    L0C keeps the a/b frag rotation at 4 x 16KB = 64KB (N17 2-in-flight
-    preserved; even units chain A, odd units chain B).
-  - X2 gk-first load split on unit0: GK (32KB burst) + g0 lead the MTE2
-    queue so the t-chain starts at the burst landing; Q/K issue behind
-    the exp and shadow the t-chain vector work (the lcD issue-at-death
-    pattern applied to the task head). Measured id0 5.32 -> 4.74.
-  - Rejected the same round (see the log): the N21 merged-workspace-WAW
-    hypothesis (REFUTED by codegen: relay flags are per-site, workspace
-    is per-block-slot, no cross-core Wait before V2C writes); F-2
-    same-pipe barrier removal (no reproducible wall effect once the
-    +/-5% session-level bimodal noise was controlled with 3-pair
-    interleaved measurement); 4-head merge (MEMORY_PLANNING rejects the
-    16-unit epi staging).
+Measured on 910B3 @1800MHz, shape (1, 8192, 64, 128) bf16 io / fp32 gate:
+kernel 1221-1223us (msprof Task Duration, n>=20 median) + beta transpose
+14.2us -- 3.19x over the initial migration. Precision: the layered suite
+runs 26 PASS / 0 FAIL (L0/L1/L2/Boundary); outputs are NaN-poisoned per
+call by default (``poison_outputs=False`` skips the poison fill for
+real pipelines that pre-allocate outputs).
 
 
-nog0 (Stage-3 perf round 5, 2026-11-30, perf_tuning/nextgen/logs/
-  nog0_break_log.md): the g0 factorization is mathematically redundant --
-  2^(G_r-G_c) = 2^G_r * 2^-G_c, the g0 shift cancels exactly in the product
-  (CPU equivalence proof + bf16-emulation in the log's E0). The gating chain
-  drops the per-unit g0 row load (512B DMA), the (64,DK) fp32 broadcast and
-  the sub; t_a = exp(G*ln2) / t_b = exp(-G*ln2) come straight from G. Value
-  domain: the safety band translates from max|g0-GK| <= 110 to |G| <= 110.5
-  (A-side 2^G <= 1 always; B-side 2^-G <= 2^114 with the natural g0 shift,
-  fp32/bf16 exponent-safe; deep-decay inputs have g0 == 0 so their path is
-  bit-identical). Numerics: two bf16 factors per side in both forms -- the
-  kernel-vs-golden error keeps the same distribution (E0 emul max_abs
-  8.3e-04..1.18e-03 vs the g0 form's 7.4e-04..1.13e-03); cross-form
-  kernel-vs-old-main difference is predicted at bf16-rounding level
-  (max ~1.8e-03, reported separately at the precision gate).
+"""
 
-
-bf16-C2V (Stage-3 perf round 6 e2, 2026-11-30, perf_tuning/nextgen/logs/
-  panel_break_log.md): the e1 panel-read form regressed (+56us) -- its 64
-  512-byte panel DMAs each pay a per-iteration V<->MTE2 flag-handshake fixed
-  cost (aiv mte2 23.3 -> 31.0us despite 8x fewer bytes), while its AIC side
-  DELIVERED (fixpipe 4.69 -> 3.33us for the halved bf16 writes). e2 keeps the
-  winning half: every (64,64) C2V relay goes through a per-site user-level
-  bf16 Scratch tensor -- the AIC fixpipe writes fp32 L0C -> bf16 GM directly
-  (probe probe_l0c_gm_bf16), halving the FIX write and the V read-back
-  (16KB -> 8KB per matrix) -- but the V side reads each matrix back in ONE
-  full 8KB DMA (16 handshakes per task, same as the pass-relay form) and
-  keeps the full-matrix epilogue shapes:
-  - Aqk epi: bf16 read-back -> cast fp32 -> mul Mlo (64,64) -> cast -> store.
-    Values are value-bit-identical to the old form on all gates
-    (bf16(bf16(G)*1.0) == bf16(G) at scale=1; the NaN/Inf propagation
-    through the masked zero regions (NaN*0 == NaN) is PRESERVED -- all
-    boundary cases keep their PASS status).
-  - Akk epi: bf16 read-back -> UB-side (16,16) panel gather into the stacked
-    (64,16) bf16 layout (the N12 sub-region form) -> cast fp32 -> msmall ->
-    beta value-matrix (the (64,64) beta broadcast and the fp32 gather
-    staging are gone). One extra bf16 pre-rounding on Gkk (fixpipe
-    CAST_RINT): Akk-vs-old-main max_abs 9.766e-04 (1 bf16 ulp class, the
-    e1-measured profile), deep-decay p50 4.77e-07.
-  Wall model (measured, s1): task = max(aic_time, aiv_time/2) + boundary;
-  e2 targets aic 25.3 -> ~22.2 (fixpipe/mte2/scalar relief) with aiv back
-  under 2*22.2.
-
-
-
-relay_merge (Stage-3 perf round 7, 2026-11-30/12-01, perf_tuning/nextgen/
-  logs/relay_merge_log.md): the 24 per-site V2C workspace relays (3 x
-  Qg/Ka/Kb x 8 units) are routed through 8 per-unit USER Scratch tensors
-  (total_blocks, 192, DK) bf16 -- one tensor NAME per unit, so the combinecv
-  user-tensor pairing (per (name, direction): last V write -> first AIC
-  read) merges the unit's 3 relay legs into ONE flag pair: 24 -> 8 V2C
-  pairs, 16 fewer CrossCoreWaitFlag issues on the AIC and 16 fewer Set
-  issues on the AIV (probe_relay_p1: bitexact vs the 3-independent-tensor
-  control, 100x stable). The AIC reads are explicit T.copy page reads
-  placed consumer-side exactly where the pass scheduled the workspace reads
-  (Qg+Kb -> gemm0 -> Ka -> gemm1), into the SAME 24 independent L1 dsts
-  (N3 discipline preserved); the L1 dsts are written by GM->L1 copies of
-  user tensors -- the SelT single-hop GM->L1 precedent class. d2 stacks the
-  cat3d form: the 3 b16 temps per unit collapse into ONE (3,64,DK) bf16
-  buffer, the 3 casts retarget its 3D pages (PROBE_L-green page-cast form)
-  and ONE 48KB UB->GM write ships the unit (mte3 24 -> 8;
-  probe_relay_p2 cat3d GREEN on the real [cid]-pinned slot geometry --
-  (total_blocks,192,DK) row-window, NOT a 4D slot whose pinned leading dim
-  breaks the fold and ships only page 0). D3 (column-concat single-read +
-  gemm column slices) is CLOSED by probe_relay_p4 RED: gm_to_l1 lowers via
-  Nd2Nz to a zN FRACTAL L1 layout, but the gemm operand lowering computes
-  flat row-major element offsets (l1_wide[256] vs the true band offset
-  8192) -- the C4 design-gap signature; P3 (GM column-band writes) itself
-  is GREEN (realdstN=384 byte-granular dst stride). Value-exact scheduling
-  change only: identical operand bytes, identical gemm inputs -- the 4-shape
-  gate is value-bitexact vs the pre-round main.
-
-
-micro_bundle (Stage-3 perf round 8, 2026-12-01, perf_tuning/nextgen/
-  logs/micro_bundle_log.md): bundles every verified bitwise-equal
-  sub-threshold building block (user-authorized exception: the 3% adoption
-  line's anti-noise rationale does not apply to items whose bitwise gate
-  removes correctness risk; direction confirmed by per-item quick sessions
-  and the terminal >=3-interleaved-session median). Terminal kernel 1258.5
-  -> 1234.0us (-1.65% same-session median pair; 3/3 sessions won with
-  fully disjoint bands; combined 1272.7 -> 1248.2 incl. the 14.2us beta
-  transpose). Items:
-  - D1 INTEGRATED: the round-7 candidate intra_merge_d1.py merged verbatim
-    (24 V2C workspace relays -> 8 per-unit user Scratch tensors, V2C flag
-    pairs 24 -> 8; AIC-side explicit page reads keep the 24 independent L1
-    dsts). Re-verified: 4-shape bitexact vs the pre-round main, --level all
-    26/0 + boundary 27/0, 500x/200x/200x bitwise-stable, quick-session
-    pair -7.7us (history: -12.8us 3-session median).
-  - N5 opt-in enabled (TL_ASCEND_GEMM_FINE_NO_MBAR=1, scoped to THIS
-    kernel's compilation by _fetch_main_kernel): gemm_v0_fine's internal
-    per-mma PipeBarrier<PIPE_M> compiled out (16 gemm_v0_fine call sites);
-    the -D flag lands in the bisheng command AND the kernel cache key, so
-    the two builds never alias; default global path stays byte-identical
-    (verified: flags ['-O2'] unchanged with the env unset). Bitexact 4/4;
-    quick-session pair +0.3us (noise-flat -- kept: bitwise-safe,
-    mechanism-validated class).
-  - N4 F-2 opt-in enabled (TL_ASCEND_SYNC_NO_SAMEPIPE_BARRIER=1, same
-    scoping): the sync-insert pass drops every same-pipe PipeBarrier
-    (codegen forensics: 187 -> 0), relying on the pipes' architectural FIFO
-    (M/FIX/MTE2/V). The env is read per pass invocation and does NOT enter
-    the cache key -- same-source default/opt-in builds differ only through
-    a fresh compile, which the test/bench SOP guarantees
-    (tilelang.disable_cache / TILELANG_CLEAR_CACHE=1). Bitexact 4/4;
-    quick-session pair -12.3us (the largest single item in this bundle).
-  - BetaT row-load hoist (intra_final_ld class) RETESTED AND DROPPED: the
-    8-unit-form variant (all eight beta preps batched in the post-gates
-    window, candidates/intra_mb_ld8.py) is bitexact and planner-accepted,
-    but 2/3 quick sessions won with a -2.5us median inside session noise
-    (vs the -0.33% quad-form history) -- fails the bitwise + 3/3-session
-    standard; absorbed by the 8-unit structure, not integrated.
-  Terminal regression: --level all 26 PASS / 0 FAIL, boundary 27 PASS /
-  0 WARN, 4-shape bitexact vs the pre-round main, 500x sentinel + 200x
-  rep512 + 200x decay105 bitwise-stable zero-NaN zero-hang, outputs
-  NaN-poisoned per call as always.
-
-
-c2v_merge (Stage-3 perf round 9, 2026-12-01, perf_tuning/nextgen/
-  logs/c2v_merge_log.md): final in-mechanism micro-sweep. Kernel 1234.0
-  -> 1223.3us (median pair of 3 interleaved sessions, 3/3 won, bands
-  disjoint in s1/s3; cand p50 band 1221.7-1229.8 vs ctrl 1237.8-1251.1);
-  combined 1248.2 -> 1237.5us incl. the 14.2us beta transpose. Items:
-  - C2V READ-BACK MERGE (bitexact scheduling change, the item-1 hard gate):
-    each unit's two per-site e2 Scratch tensors collapse into ONE
-    (total_blocks, 128, 64) bf16 row-window tensor -- the AIC fixpipe
-    writes the Gqk/Gkk pages into [cid, 0:64, :] / [cid, 64:128, :] of the
-    SAME name (combinecv user-tensor pairing merges the unit's two C2V
-    pairs into one: 16 -> 8 pairs, 24 -> 16 total CrossCore pairs), and
-    the V side reads the whole 16KB slab back in ONE contiguous DMA then
-    N12 row-splits it into the unchanged downstream buffers (V-side C2V
-    mte2 transactions 16 -> 8). Values are value-bit-identical: same
-    fixpipe CAST_RINT bytes, only the transport changed -- 4-shape gate
-    BITEXACT vs the pre-round main, boundary 27/0 kept. Probe discipline
-    (probe_c2vm_p1/p1b): the briefing's 4D (total_blocks, 2, 64, 64)
-    slot form is RED -- the [cid, :, :, :] 3-free-dim read breaks the
-    fold to maskShapeM=64 = page 0 only (the relay-round P2-RED
-    signature); the row-window form lowers to the full maskShapeM=128
-    region and is 100x + 500x stable. Measured pipe deltas/block:
-    aiv_mte2 21.9 -> 20.5, aic_scalar 12.6 -> 12.2, aiv_vec +0.4 (the
-    16 added N12 row-split copies); the wall is AIC-bound so the
-    AIV-side savings are partly absorbed -- realized -14.8us median pair
-    (briefing estimate -50..75 assumed the wall followed the read side).
-  - HOST ORCHESTRATION (poison_outputs option): run_* gains
-    ``poison_outputs=True`` (default; the NaN-poison test contract is
-    unchanged, fills stay on the launch stream in program order).
-    ``poison_outputs=False`` allocates via torch.empty and skips the two
-    ~80MiB NaN fills entirely -- the real-pipeline
-    preallocated/reused-output scenario, -91..-104us E2E wall
-    (interleaved p50; the fills cost ~104us of device+submit time, not
-    the 44us briefed); the kernel's write-every-element contract makes
-    the outputs bitwise-identical to the poisoned path (probe_c2vm_p2).
-    The briefed parallel-stream fill overlap was probed and DROPPED as a
-    net loss: the torch.npu.stream() context switch alone costs ~68.5us
-    host vs the 14.2us transpose it could overlap; a dual-event sync adds
-    +34us (bisect_c2vm_e2*.py).
-  Terminal gates: --level all 26 PASS / 0 FAIL + boundary 27 PASS /
-  0 WARN; 4-shape bitexact vs the pre-round main; 500x x 3 shapes
-  bitwise-stable zero-NaN zero-hang; outputs NaN-poisoned per call in
-  the default mode.
-  """
-
-
+import inspect
 import os
 
 import tilelang
 import torch
 import torch.nn.functional as F
 from tilelang import language as T
+
+# fine_sync support comes from an unmerged framework patch; mainline builds
+# reject the unknown kwarg. Detect once, pass it only when available. Both
+# paths are sync-only: outputs are bit-identical (mainline just runs the
+# conservative drain protocol, ~3% slower).
+try:
+    _GEMM_V0_HAS_FINE_SYNC = "fine_sync" in inspect.signature(T.gemm_v0).parameters
+except (TypeError, ValueError):  # non-introspectable build -> safe default
+    _GEMM_V0_HAS_FINE_SYNC = False
+_GEMM_V0_KWARGS = {"fine_sync": (None, None)} if _GEMM_V0_HAS_FINE_SYNC else {}
+
 
 pass_configs = {
     tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: True,
@@ -460,7 +214,6 @@ def chunk_intra_token_parallel_fwd(
             s2 = bc2 * BS
             bc3 = T.min(bp * 4 + 3, num_chunks - 1)
             s3 = bc3 * BS
-
 
             # ------------------------------------------------------------------
             # unit0 gating buffer set (head bh, chunk bc0).
@@ -613,7 +366,7 @@ def chunk_intra_token_parallel_fwd(
             T.copy(Q[bb, s1 : s1 + BS, bh, :], Q_ub_c1)
             T.tile.mul(Qg_ub, Qf_ub, t_ub)
             T.tile.cast(Qg_b16, Qg_ub, CAST_HIGH2LOW, BS * block_DK)
-            T.copy(Qg_b16, Scratch_v2c_e0[cid, 0 : BS, :])
+            T.copy(Qg_b16, Scratch_v2c_e0[cid, 0:BS, :])
             T.tile.cast(Kf_ub, K_ub, CAST_LOW2HIGH, BS * block_DK)
             T.copy(K[bb, s1 : s1 + BS, bh, :], K_ub_c1)
             T.tile.mul(Ka_ub, Kf_ub, t_ub)
@@ -632,7 +385,7 @@ def chunk_intra_token_parallel_fwd(
             T.copy(Q[bb, s2 : s2 + BS, bh, :], Q_ub_c2)
             T.tile.mul(Qg_ub_c1, Qf_ub_c1, t_ub_c1)
             T.tile.cast(Qg_b16_c1, Qg_ub_c1, CAST_HIGH2LOW, BS * block_DK)
-            T.copy(Qg_b16_c1, Scratch_v2c_e1[cid, 0 : BS, :])
+            T.copy(Qg_b16_c1, Scratch_v2c_e1[cid, 0:BS, :])
             T.tile.cast(Kf_ub_c1, K_ub_c1, CAST_LOW2HIGH, BS * block_DK)
             T.copy(K[bb, s2 : s2 + BS, bh, :], K_ub_c2)
             T.tile.mul(Ka_ub_c1, Kf_ub_c1, t_ub_c1)
@@ -651,7 +404,7 @@ def chunk_intra_token_parallel_fwd(
             T.copy(Q[bb, s3 : s3 + BS, bh, :], Q_ub_c3)
             T.tile.mul(Qg_ub_c2, Qf_ub_c2, t_ub_c2)
             T.tile.cast(Qg_b16_c2, Qg_ub_c2, CAST_HIGH2LOW, BS * block_DK)
-            T.copy(Qg_b16_c2, Scratch_v2c_e2[cid, 0 : BS, :])
+            T.copy(Qg_b16_c2, Scratch_v2c_e2[cid, 0:BS, :])
             T.tile.cast(Kf_ub_c2, K_ub_c2, CAST_LOW2HIGH, BS * block_DK)
             T.copy(K[bb, s3 : s3 + BS, bh, :], K_ub_c3)
             T.tile.mul(Ka_ub_c2, Kf_ub_c2, t_ub_c2)
@@ -670,7 +423,7 @@ def chunk_intra_token_parallel_fwd(
             T.copy(Q[bb, s0 : s0 + BS, bh1, :], Q_ub_c4)
             T.tile.mul(Qg_ub_c3, Qf_ub_c3, t_ub_c3)
             T.tile.cast(Qg_b16_c3, Qg_ub_c3, CAST_HIGH2LOW, BS * block_DK)
-            T.copy(Qg_b16_c3, Scratch_v2c_e3[cid, 0 : BS, :])
+            T.copy(Qg_b16_c3, Scratch_v2c_e3[cid, 0:BS, :])
             T.tile.cast(Kf_ub_c3, K_ub_c3, CAST_LOW2HIGH, BS * block_DK)
             T.copy(K[bb, s0 : s0 + BS, bh1, :], K_ub_c4)
             T.tile.mul(Ka_ub_c3, Kf_ub_c3, t_ub_c3)
@@ -689,7 +442,7 @@ def chunk_intra_token_parallel_fwd(
             T.copy(Q[bb, s1 : s1 + BS, bh1, :], Q_ub_c5)
             T.tile.mul(Qg_ub_c4, Qf_ub_c4, t_ub_c4)
             T.tile.cast(Qg_b16_c4, Qg_ub_c4, CAST_HIGH2LOW, BS * block_DK)
-            T.copy(Qg_b16_c4, Scratch_v2c_e4[cid, 0 : BS, :])
+            T.copy(Qg_b16_c4, Scratch_v2c_e4[cid, 0:BS, :])
             T.tile.cast(Kf_ub_c4, K_ub_c4, CAST_LOW2HIGH, BS * block_DK)
             T.copy(K[bb, s1 : s1 + BS, bh1, :], K_ub_c5)
             T.tile.mul(Ka_ub_c4, Kf_ub_c4, t_ub_c4)
@@ -708,7 +461,7 @@ def chunk_intra_token_parallel_fwd(
             T.copy(Q[bb, s2 : s2 + BS, bh1, :], Q_ub_c6)
             T.tile.mul(Qg_ub_c5, Qf_ub_c5, t_ub_c5)
             T.tile.cast(Qg_b16_c5, Qg_ub_c5, CAST_HIGH2LOW, BS * block_DK)
-            T.copy(Qg_b16_c5, Scratch_v2c_e5[cid, 0 : BS, :])
+            T.copy(Qg_b16_c5, Scratch_v2c_e5[cid, 0:BS, :])
             T.tile.cast(Kf_ub_c5, K_ub_c5, CAST_LOW2HIGH, BS * block_DK)
             T.copy(K[bb, s2 : s2 + BS, bh1, :], K_ub_c6)
             T.tile.mul(Ka_ub_c5, Kf_ub_c5, t_ub_c5)
@@ -727,7 +480,7 @@ def chunk_intra_token_parallel_fwd(
             T.copy(Q[bb, s3 : s3 + BS, bh1, :], Q_ub_c7)
             T.tile.mul(Qg_ub_c6, Qf_ub_c6, t_ub_c6)
             T.tile.cast(Qg_b16_c6, Qg_ub_c6, CAST_HIGH2LOW, BS * block_DK)
-            T.copy(Qg_b16_c6, Scratch_v2c_e6[cid, 0 : BS, :])
+            T.copy(Qg_b16_c6, Scratch_v2c_e6[cid, 0:BS, :])
             T.tile.cast(Kf_ub_c6, K_ub_c6, CAST_LOW2HIGH, BS * block_DK)
             T.copy(K[bb, s3 : s3 + BS, bh1, :], K_ub_c7)
             T.tile.mul(Ka_ub_c6, Kf_ub_c6, t_ub_c6)
@@ -746,7 +499,7 @@ def chunk_intra_token_parallel_fwd(
             T.tile.cast(Qf_ub_c7, Q_ub_c7, CAST_LOW2HIGH, BS * block_DK)
             T.tile.mul(Qg_ub_c7, Qf_ub_c7, t_ub_c7)
             T.tile.cast(Qg_b16_c7, Qg_ub_c7, CAST_HIGH2LOW, BS * block_DK)
-            T.copy(Qg_b16_c7, Scratch_v2c_e7[cid, 0 : BS, :])
+            T.copy(Qg_b16_c7, Scratch_v2c_e7[cid, 0:BS, :])
             T.tile.cast(Kf_ub_c7, K_ub_c7, CAST_LOW2HIGH, BS * block_DK)
             T.tile.mul(Ka_ub_c7, Kf_ub_c7, t_ub_c7)
             T.tile.cast(Ka_b16_c7, Ka_ub_c7, CAST_HIGH2LOW, BS * block_DK)
@@ -782,7 +535,7 @@ def chunk_intra_token_parallel_fwd(
             # [relay-merge] explicit V2C page reads (user-tensor GM->L1);
             # ONE flag pair per unit tensor name covers all 3 reads
             # (Wait anchors the first, the rest follow mte2 in-order).
-            T.copy(Scratch_v2c_e0[cid, 0 : BS, :], Qg_l1)
+            T.copy(Scratch_v2c_e0[cid, 0:BS, :], Qg_l1)
             T.copy(Scratch_v2c_e0[cid, 2 * BS : 3 * BS, :], Kb_l1)
             T.gemm_v0(
                 Qg_l1,
@@ -791,7 +544,7 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             T.copy(Scratch_v2c_e0[cid, BS : 2 * BS, :], Ka_l1)
             T.gemm_v0(
@@ -801,13 +554,13 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             # ---- gemm pair u1 (unit1 Phase 2, chain B).
             # [relay-merge] explicit V2C page reads (user-tensor GM->L1);
             # ONE flag pair per unit tensor name covers all 3 reads
             # (Wait anchors the first, the rest follow mte2 in-order).
-            T.copy(Scratch_v2c_e1[cid, 0 : BS, :], Qg_l1_c1)
+            T.copy(Scratch_v2c_e1[cid, 0:BS, :], Qg_l1_c1)
             T.copy(Scratch_v2c_e1[cid, 2 * BS : 3 * BS, :], Kb_l1_c1)
             T.gemm_v0(
                 Qg_l1_c1,
@@ -816,7 +569,7 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             T.copy(Scratch_v2c_e1[cid, BS : 2 * BS, :], Ka_l1_c1)
             T.gemm_v0(
@@ -826,14 +579,14 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             # ---- epi0 (unit0 Phase 2/3, chain A). [bf16-C2V e2]
             # AIC-side: fixpipe fp32->bf16 DIRECT writes to the SAME user
             # tensor's two row-window pages (Gqk rows 0-63, Gkk rows 64-127)
             # -- one NAME per unit merges the C2V flag pair 2 -> 1 (Set after
             # the last write / Wait before the single merged V-side read).
-            T.copy(Gqk_frag_a, Scratch_c2v_e0[cid, 0 : BS, :])
+            T.copy(Gqk_frag_a, Scratch_c2v_e0[cid, 0:BS, :])
             T.copy(Gkk_frag_a, Scratch_c2v_e0[cid, BS : 2 * BS, :])
             # Aqk epi: merged 16KB bf16 read-back -> N12 row-split -> the
             # full-matrix mask path (bit-identical values incl. the NaN/Inf
@@ -842,7 +595,7 @@ def chunk_intra_token_parallel_fwd(
             C2V_b16_e0 = T.alloc_shared((2 * BS, BS), dtype=input_dtype)
             T.copy(Scratch_c2v_e0[cid, 0 : 2 * BS, :], C2V_b16_e0)
             Gqk_b16_e0 = T.alloc_shared((BS, BS), dtype=input_dtype)
-            T.copy(C2V_b16_e0[0 : BS, :], Gqk_b16_e0)
+            T.copy(C2V_b16_e0[0:BS, :], Gqk_b16_e0)
             Gqk_ub_e0 = T.alloc_shared((BS, BS), dtype=gate_dtype)
             T.tile.cast(Gqk_ub_e0, Gqk_b16_e0, CAST_LOW2HIGH, BS * BS)
             T.tile.mul(Gqk_ub_e0, Gqk_ub_e0, mlo_ub)
@@ -857,7 +610,10 @@ def chunk_intra_token_parallel_fwd(
             T.copy(C2V_b16_e0[BS : 2 * BS, :], Gkk_b16_e0)
             Akk_stk_b_e0 = T.alloc_shared((BS, BC), dtype=input_dtype)
             for t_gather_e0 in T.serial(BS // BC):
-                T.copy(Gkk_b16_e0[t_gather_e0 * BC : (t_gather_e0 + 1) * BC, t_gather_e0 * BC : (t_gather_e0 + 1) * BC], Akk_stk_b_e0[t_gather_e0 * BC : (t_gather_e0 + 1) * BC, :])
+                T.copy(
+                    Gkk_b16_e0[t_gather_e0 * BC : (t_gather_e0 + 1) * BC, t_gather_e0 * BC : (t_gather_e0 + 1) * BC],
+                    Akk_stk_b_e0[t_gather_e0 * BC : (t_gather_e0 + 1) * BC, :],
+                )
             Akk_ub_e0 = T.alloc_shared((BS, BC), dtype=gate_dtype)
             T.tile.cast(Akk_ub_e0, Akk_stk_b_e0, CAST_LOW2HIGH, BS * BC)
             T.tile.mul(Akk_ub_e0, Akk_ub_e0, msmall_ub)
@@ -870,7 +626,7 @@ def chunk_intra_token_parallel_fwd(
             # tensor's two row-window pages (Gqk rows 0-63, Gkk rows 64-127)
             # -- one NAME per unit merges the C2V flag pair 2 -> 1 (Set after
             # the last write / Wait before the single merged V-side read).
-            T.copy(Gqk_frag_b, Scratch_c2v_e1[cid, 0 : BS, :])
+            T.copy(Gqk_frag_b, Scratch_c2v_e1[cid, 0:BS, :])
             T.copy(Gkk_frag_b, Scratch_c2v_e1[cid, BS : 2 * BS, :])
             # Aqk epi: merged 16KB bf16 read-back -> N12 row-split -> the
             # full-matrix mask path (bit-identical values incl. the NaN/Inf
@@ -879,7 +635,7 @@ def chunk_intra_token_parallel_fwd(
             C2V_b16_e1 = T.alloc_shared((2 * BS, BS), dtype=input_dtype)
             T.copy(Scratch_c2v_e1[cid, 0 : 2 * BS, :], C2V_b16_e1)
             Gqk_b16_e1 = T.alloc_shared((BS, BS), dtype=input_dtype)
-            T.copy(C2V_b16_e1[0 : BS, :], Gqk_b16_e1)
+            T.copy(C2V_b16_e1[0:BS, :], Gqk_b16_e1)
             Gqk_ub_e1 = T.alloc_shared((BS, BS), dtype=gate_dtype)
             T.tile.cast(Gqk_ub_e1, Gqk_b16_e1, CAST_LOW2HIGH, BS * BS)
             T.tile.mul(Gqk_ub_e1, Gqk_ub_e1, mlo_ub)
@@ -894,7 +650,10 @@ def chunk_intra_token_parallel_fwd(
             T.copy(C2V_b16_e1[BS : 2 * BS, :], Gkk_b16_e1)
             Akk_stk_b_e1 = T.alloc_shared((BS, BC), dtype=input_dtype)
             for t_gather_e1 in T.serial(BS // BC):
-                T.copy(Gkk_b16_e1[t_gather_e1 * BC : (t_gather_e1 + 1) * BC, t_gather_e1 * BC : (t_gather_e1 + 1) * BC], Akk_stk_b_e1[t_gather_e1 * BC : (t_gather_e1 + 1) * BC, :])
+                T.copy(
+                    Gkk_b16_e1[t_gather_e1 * BC : (t_gather_e1 + 1) * BC, t_gather_e1 * BC : (t_gather_e1 + 1) * BC],
+                    Akk_stk_b_e1[t_gather_e1 * BC : (t_gather_e1 + 1) * BC, :],
+                )
             Akk_ub_e1 = T.alloc_shared((BS, BC), dtype=gate_dtype)
             T.tile.cast(Akk_ub_e1, Akk_stk_b_e1, CAST_LOW2HIGH, BS * BC)
             T.tile.mul(Akk_ub_e1, Akk_ub_e1, msmall_ub)
@@ -913,7 +672,7 @@ def chunk_intra_token_parallel_fwd(
             # [relay-merge] explicit V2C page reads (user-tensor GM->L1);
             # ONE flag pair per unit tensor name covers all 3 reads
             # (Wait anchors the first, the rest follow mte2 in-order).
-            T.copy(Scratch_v2c_e2[cid, 0 : BS, :], Qg_l1_c2)
+            T.copy(Scratch_v2c_e2[cid, 0:BS, :], Qg_l1_c2)
             T.copy(Scratch_v2c_e2[cid, 2 * BS : 3 * BS, :], Kb_l1_c2)
             T.gemm_v0(
                 Qg_l1_c2,
@@ -922,7 +681,7 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             T.copy(Scratch_v2c_e2[cid, BS : 2 * BS, :], Ka_l1_c2)
             T.gemm_v0(
@@ -932,14 +691,14 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             # ---- epi2 (unit2 Phase 2/3, chain A). [bf16-C2V e2]
             # AIC-side: fixpipe fp32->bf16 DIRECT writes to the SAME user
             # tensor's two row-window pages (Gqk rows 0-63, Gkk rows 64-127)
             # -- one NAME per unit merges the C2V flag pair 2 -> 1 (Set after
             # the last write / Wait before the single merged V-side read).
-            T.copy(Gqk_frag_a, Scratch_c2v_e2[cid, 0 : BS, :])
+            T.copy(Gqk_frag_a, Scratch_c2v_e2[cid, 0:BS, :])
             T.copy(Gkk_frag_a, Scratch_c2v_e2[cid, BS : 2 * BS, :])
             # Aqk epi: merged 16KB bf16 read-back -> N12 row-split -> the
             # full-matrix mask path (bit-identical values incl. the NaN/Inf
@@ -948,7 +707,7 @@ def chunk_intra_token_parallel_fwd(
             C2V_b16_e2 = T.alloc_shared((2 * BS, BS), dtype=input_dtype)
             T.copy(Scratch_c2v_e2[cid, 0 : 2 * BS, :], C2V_b16_e2)
             Gqk_b16_e2 = T.alloc_shared((BS, BS), dtype=input_dtype)
-            T.copy(C2V_b16_e2[0 : BS, :], Gqk_b16_e2)
+            T.copy(C2V_b16_e2[0:BS, :], Gqk_b16_e2)
             Gqk_ub_e2 = T.alloc_shared((BS, BS), dtype=gate_dtype)
             T.tile.cast(Gqk_ub_e2, Gqk_b16_e2, CAST_LOW2HIGH, BS * BS)
             T.tile.mul(Gqk_ub_e2, Gqk_ub_e2, mlo_ub)
@@ -963,7 +722,10 @@ def chunk_intra_token_parallel_fwd(
             T.copy(C2V_b16_e2[BS : 2 * BS, :], Gkk_b16_e2)
             Akk_stk_b_e2 = T.alloc_shared((BS, BC), dtype=input_dtype)
             for t_gather_e2 in T.serial(BS // BC):
-                T.copy(Gkk_b16_e2[t_gather_e2 * BC : (t_gather_e2 + 1) * BC, t_gather_e2 * BC : (t_gather_e2 + 1) * BC], Akk_stk_b_e2[t_gather_e2 * BC : (t_gather_e2 + 1) * BC, :])
+                T.copy(
+                    Gkk_b16_e2[t_gather_e2 * BC : (t_gather_e2 + 1) * BC, t_gather_e2 * BC : (t_gather_e2 + 1) * BC],
+                    Akk_stk_b_e2[t_gather_e2 * BC : (t_gather_e2 + 1) * BC, :],
+                )
             Akk_ub_e2 = T.alloc_shared((BS, BC), dtype=gate_dtype)
             T.tile.cast(Akk_ub_e2, Akk_stk_b_e2, CAST_LOW2HIGH, BS * BC)
             T.tile.mul(Akk_ub_e2, Akk_ub_e2, msmall_ub)
@@ -982,7 +744,7 @@ def chunk_intra_token_parallel_fwd(
             # [relay-merge] explicit V2C page reads (user-tensor GM->L1);
             # ONE flag pair per unit tensor name covers all 3 reads
             # (Wait anchors the first, the rest follow mte2 in-order).
-            T.copy(Scratch_v2c_e3[cid, 0 : BS, :], Qg_l1_c3)
+            T.copy(Scratch_v2c_e3[cid, 0:BS, :], Qg_l1_c3)
             T.copy(Scratch_v2c_e3[cid, 2 * BS : 3 * BS, :], Kb_l1_c3)
             T.gemm_v0(
                 Qg_l1_c3,
@@ -991,7 +753,7 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             T.copy(Scratch_v2c_e3[cid, BS : 2 * BS, :], Ka_l1_c3)
             T.gemm_v0(
@@ -1001,14 +763,14 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             # ---- epi3 (unit3 Phase 2/3, chain B). [bf16-C2V e2]
             # AIC-side: fixpipe fp32->bf16 DIRECT writes to the SAME user
             # tensor's two row-window pages (Gqk rows 0-63, Gkk rows 64-127)
             # -- one NAME per unit merges the C2V flag pair 2 -> 1 (Set after
             # the last write / Wait before the single merged V-side read).
-            T.copy(Gqk_frag_b, Scratch_c2v_e3[cid, 0 : BS, :])
+            T.copy(Gqk_frag_b, Scratch_c2v_e3[cid, 0:BS, :])
             T.copy(Gkk_frag_b, Scratch_c2v_e3[cid, BS : 2 * BS, :])
             # Aqk epi: merged 16KB bf16 read-back -> N12 row-split -> the
             # full-matrix mask path (bit-identical values incl. the NaN/Inf
@@ -1017,7 +779,7 @@ def chunk_intra_token_parallel_fwd(
             C2V_b16_e3 = T.alloc_shared((2 * BS, BS), dtype=input_dtype)
             T.copy(Scratch_c2v_e3[cid, 0 : 2 * BS, :], C2V_b16_e3)
             Gqk_b16_e3 = T.alloc_shared((BS, BS), dtype=input_dtype)
-            T.copy(C2V_b16_e3[0 : BS, :], Gqk_b16_e3)
+            T.copy(C2V_b16_e3[0:BS, :], Gqk_b16_e3)
             Gqk_ub_e3 = T.alloc_shared((BS, BS), dtype=gate_dtype)
             T.tile.cast(Gqk_ub_e3, Gqk_b16_e3, CAST_LOW2HIGH, BS * BS)
             T.tile.mul(Gqk_ub_e3, Gqk_ub_e3, mlo_ub)
@@ -1032,7 +794,10 @@ def chunk_intra_token_parallel_fwd(
             T.copy(C2V_b16_e3[BS : 2 * BS, :], Gkk_b16_e3)
             Akk_stk_b_e3 = T.alloc_shared((BS, BC), dtype=input_dtype)
             for t_gather_e3 in T.serial(BS // BC):
-                T.copy(Gkk_b16_e3[t_gather_e3 * BC : (t_gather_e3 + 1) * BC, t_gather_e3 * BC : (t_gather_e3 + 1) * BC], Akk_stk_b_e3[t_gather_e3 * BC : (t_gather_e3 + 1) * BC, :])
+                T.copy(
+                    Gkk_b16_e3[t_gather_e3 * BC : (t_gather_e3 + 1) * BC, t_gather_e3 * BC : (t_gather_e3 + 1) * BC],
+                    Akk_stk_b_e3[t_gather_e3 * BC : (t_gather_e3 + 1) * BC, :],
+                )
             Akk_ub_e3 = T.alloc_shared((BS, BC), dtype=gate_dtype)
             T.tile.cast(Akk_ub_e3, Akk_stk_b_e3, CAST_LOW2HIGH, BS * BC)
             T.tile.mul(Akk_ub_e3, Akk_ub_e3, msmall_ub)
@@ -1051,7 +816,7 @@ def chunk_intra_token_parallel_fwd(
             # [relay-merge] explicit V2C page reads (user-tensor GM->L1);
             # ONE flag pair per unit tensor name covers all 3 reads
             # (Wait anchors the first, the rest follow mte2 in-order).
-            T.copy(Scratch_v2c_e4[cid, 0 : BS, :], Qg_l1_c4)
+            T.copy(Scratch_v2c_e4[cid, 0:BS, :], Qg_l1_c4)
             T.copy(Scratch_v2c_e4[cid, 2 * BS : 3 * BS, :], Kb_l1_c4)
             T.gemm_v0(
                 Qg_l1_c4,
@@ -1060,7 +825,7 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             T.copy(Scratch_v2c_e4[cid, BS : 2 * BS, :], Ka_l1_c4)
             T.gemm_v0(
@@ -1070,14 +835,14 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             # ---- epi4 (unit4 Phase 2/3, chain A). [bf16-C2V e2]
             # AIC-side: fixpipe fp32->bf16 DIRECT writes to the SAME user
             # tensor's two row-window pages (Gqk rows 0-63, Gkk rows 64-127)
             # -- one NAME per unit merges the C2V flag pair 2 -> 1 (Set after
             # the last write / Wait before the single merged V-side read).
-            T.copy(Gqk_frag_a, Scratch_c2v_e4[cid, 0 : BS, :])
+            T.copy(Gqk_frag_a, Scratch_c2v_e4[cid, 0:BS, :])
             T.copy(Gkk_frag_a, Scratch_c2v_e4[cid, BS : 2 * BS, :])
             # Aqk epi: merged 16KB bf16 read-back -> N12 row-split -> the
             # full-matrix mask path (bit-identical values incl. the NaN/Inf
@@ -1086,7 +851,7 @@ def chunk_intra_token_parallel_fwd(
             C2V_b16_e4 = T.alloc_shared((2 * BS, BS), dtype=input_dtype)
             T.copy(Scratch_c2v_e4[cid, 0 : 2 * BS, :], C2V_b16_e4)
             Gqk_b16_e4 = T.alloc_shared((BS, BS), dtype=input_dtype)
-            T.copy(C2V_b16_e4[0 : BS, :], Gqk_b16_e4)
+            T.copy(C2V_b16_e4[0:BS, :], Gqk_b16_e4)
             Gqk_ub_e4 = T.alloc_shared((BS, BS), dtype=gate_dtype)
             T.tile.cast(Gqk_ub_e4, Gqk_b16_e4, CAST_LOW2HIGH, BS * BS)
             T.tile.mul(Gqk_ub_e4, Gqk_ub_e4, mlo_ub)
@@ -1101,7 +866,10 @@ def chunk_intra_token_parallel_fwd(
             T.copy(C2V_b16_e4[BS : 2 * BS, :], Gkk_b16_e4)
             Akk_stk_b_e4 = T.alloc_shared((BS, BC), dtype=input_dtype)
             for t_gather_e4 in T.serial(BS // BC):
-                T.copy(Gkk_b16_e4[t_gather_e4 * BC : (t_gather_e4 + 1) * BC, t_gather_e4 * BC : (t_gather_e4 + 1) * BC], Akk_stk_b_e4[t_gather_e4 * BC : (t_gather_e4 + 1) * BC, :])
+                T.copy(
+                    Gkk_b16_e4[t_gather_e4 * BC : (t_gather_e4 + 1) * BC, t_gather_e4 * BC : (t_gather_e4 + 1) * BC],
+                    Akk_stk_b_e4[t_gather_e4 * BC : (t_gather_e4 + 1) * BC, :],
+                )
             Akk_ub_e4 = T.alloc_shared((BS, BC), dtype=gate_dtype)
             T.tile.cast(Akk_ub_e4, Akk_stk_b_e4, CAST_LOW2HIGH, BS * BC)
             T.tile.mul(Akk_ub_e4, Akk_ub_e4, msmall_ub)
@@ -1120,7 +888,7 @@ def chunk_intra_token_parallel_fwd(
             # [relay-merge] explicit V2C page reads (user-tensor GM->L1);
             # ONE flag pair per unit tensor name covers all 3 reads
             # (Wait anchors the first, the rest follow mte2 in-order).
-            T.copy(Scratch_v2c_e5[cid, 0 : BS, :], Qg_l1_c5)
+            T.copy(Scratch_v2c_e5[cid, 0:BS, :], Qg_l1_c5)
             T.copy(Scratch_v2c_e5[cid, 2 * BS : 3 * BS, :], Kb_l1_c5)
             T.gemm_v0(
                 Qg_l1_c5,
@@ -1129,7 +897,7 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             T.copy(Scratch_v2c_e5[cid, BS : 2 * BS, :], Ka_l1_c5)
             T.gemm_v0(
@@ -1139,14 +907,14 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             # ---- epi5 (unit5 Phase 2/3, chain B). [bf16-C2V e2]
             # AIC-side: fixpipe fp32->bf16 DIRECT writes to the SAME user
             # tensor's two row-window pages (Gqk rows 0-63, Gkk rows 64-127)
             # -- one NAME per unit merges the C2V flag pair 2 -> 1 (Set after
             # the last write / Wait before the single merged V-side read).
-            T.copy(Gqk_frag_b, Scratch_c2v_e5[cid, 0 : BS, :])
+            T.copy(Gqk_frag_b, Scratch_c2v_e5[cid, 0:BS, :])
             T.copy(Gkk_frag_b, Scratch_c2v_e5[cid, BS : 2 * BS, :])
             # Aqk epi: merged 16KB bf16 read-back -> N12 row-split -> the
             # full-matrix mask path (bit-identical values incl. the NaN/Inf
@@ -1155,7 +923,7 @@ def chunk_intra_token_parallel_fwd(
             C2V_b16_e5 = T.alloc_shared((2 * BS, BS), dtype=input_dtype)
             T.copy(Scratch_c2v_e5[cid, 0 : 2 * BS, :], C2V_b16_e5)
             Gqk_b16_e5 = T.alloc_shared((BS, BS), dtype=input_dtype)
-            T.copy(C2V_b16_e5[0 : BS, :], Gqk_b16_e5)
+            T.copy(C2V_b16_e5[0:BS, :], Gqk_b16_e5)
             Gqk_ub_e5 = T.alloc_shared((BS, BS), dtype=gate_dtype)
             T.tile.cast(Gqk_ub_e5, Gqk_b16_e5, CAST_LOW2HIGH, BS * BS)
             T.tile.mul(Gqk_ub_e5, Gqk_ub_e5, mlo_ub)
@@ -1170,7 +938,10 @@ def chunk_intra_token_parallel_fwd(
             T.copy(C2V_b16_e5[BS : 2 * BS, :], Gkk_b16_e5)
             Akk_stk_b_e5 = T.alloc_shared((BS, BC), dtype=input_dtype)
             for t_gather_e5 in T.serial(BS // BC):
-                T.copy(Gkk_b16_e5[t_gather_e5 * BC : (t_gather_e5 + 1) * BC, t_gather_e5 * BC : (t_gather_e5 + 1) * BC], Akk_stk_b_e5[t_gather_e5 * BC : (t_gather_e5 + 1) * BC, :])
+                T.copy(
+                    Gkk_b16_e5[t_gather_e5 * BC : (t_gather_e5 + 1) * BC, t_gather_e5 * BC : (t_gather_e5 + 1) * BC],
+                    Akk_stk_b_e5[t_gather_e5 * BC : (t_gather_e5 + 1) * BC, :],
+                )
             Akk_ub_e5 = T.alloc_shared((BS, BC), dtype=gate_dtype)
             T.tile.cast(Akk_ub_e5, Akk_stk_b_e5, CAST_LOW2HIGH, BS * BC)
             T.tile.mul(Akk_ub_e5, Akk_ub_e5, msmall_ub)
@@ -1189,7 +960,7 @@ def chunk_intra_token_parallel_fwd(
             # [relay-merge] explicit V2C page reads (user-tensor GM->L1);
             # ONE flag pair per unit tensor name covers all 3 reads
             # (Wait anchors the first, the rest follow mte2 in-order).
-            T.copy(Scratch_v2c_e6[cid, 0 : BS, :], Qg_l1_c6)
+            T.copy(Scratch_v2c_e6[cid, 0:BS, :], Qg_l1_c6)
             T.copy(Scratch_v2c_e6[cid, 2 * BS : 3 * BS, :], Kb_l1_c6)
             T.gemm_v0(
                 Qg_l1_c6,
@@ -1198,7 +969,7 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             T.copy(Scratch_v2c_e6[cid, BS : 2 * BS, :], Ka_l1_c6)
             T.gemm_v0(
@@ -1208,14 +979,14 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             # ---- epi6 (unit6 Phase 2/3, chain A). [bf16-C2V e2]
             # AIC-side: fixpipe fp32->bf16 DIRECT writes to the SAME user
             # tensor's two row-window pages (Gqk rows 0-63, Gkk rows 64-127)
             # -- one NAME per unit merges the C2V flag pair 2 -> 1 (Set after
             # the last write / Wait before the single merged V-side read).
-            T.copy(Gqk_frag_a, Scratch_c2v_e6[cid, 0 : BS, :])
+            T.copy(Gqk_frag_a, Scratch_c2v_e6[cid, 0:BS, :])
             T.copy(Gkk_frag_a, Scratch_c2v_e6[cid, BS : 2 * BS, :])
             # Aqk epi: merged 16KB bf16 read-back -> N12 row-split -> the
             # full-matrix mask path (bit-identical values incl. the NaN/Inf
@@ -1224,7 +995,7 @@ def chunk_intra_token_parallel_fwd(
             C2V_b16_e6 = T.alloc_shared((2 * BS, BS), dtype=input_dtype)
             T.copy(Scratch_c2v_e6[cid, 0 : 2 * BS, :], C2V_b16_e6)
             Gqk_b16_e6 = T.alloc_shared((BS, BS), dtype=input_dtype)
-            T.copy(C2V_b16_e6[0 : BS, :], Gqk_b16_e6)
+            T.copy(C2V_b16_e6[0:BS, :], Gqk_b16_e6)
             Gqk_ub_e6 = T.alloc_shared((BS, BS), dtype=gate_dtype)
             T.tile.cast(Gqk_ub_e6, Gqk_b16_e6, CAST_LOW2HIGH, BS * BS)
             T.tile.mul(Gqk_ub_e6, Gqk_ub_e6, mlo_ub)
@@ -1239,7 +1010,10 @@ def chunk_intra_token_parallel_fwd(
             T.copy(C2V_b16_e6[BS : 2 * BS, :], Gkk_b16_e6)
             Akk_stk_b_e6 = T.alloc_shared((BS, BC), dtype=input_dtype)
             for t_gather_e6 in T.serial(BS // BC):
-                T.copy(Gkk_b16_e6[t_gather_e6 * BC : (t_gather_e6 + 1) * BC, t_gather_e6 * BC : (t_gather_e6 + 1) * BC], Akk_stk_b_e6[t_gather_e6 * BC : (t_gather_e6 + 1) * BC, :])
+                T.copy(
+                    Gkk_b16_e6[t_gather_e6 * BC : (t_gather_e6 + 1) * BC, t_gather_e6 * BC : (t_gather_e6 + 1) * BC],
+                    Akk_stk_b_e6[t_gather_e6 * BC : (t_gather_e6 + 1) * BC, :],
+                )
             Akk_ub_e6 = T.alloc_shared((BS, BC), dtype=gate_dtype)
             T.tile.cast(Akk_ub_e6, Akk_stk_b_e6, CAST_LOW2HIGH, BS * BC)
             T.tile.mul(Akk_ub_e6, Akk_ub_e6, msmall_ub)
@@ -1258,7 +1032,7 @@ def chunk_intra_token_parallel_fwd(
             # [relay-merge] explicit V2C page reads (user-tensor GM->L1);
             # ONE flag pair per unit tensor name covers all 3 reads
             # (Wait anchors the first, the rest follow mte2 in-order).
-            T.copy(Scratch_v2c_e7[cid, 0 : BS, :], Qg_l1_c7)
+            T.copy(Scratch_v2c_e7[cid, 0:BS, :], Qg_l1_c7)
             T.copy(Scratch_v2c_e7[cid, 2 * BS : 3 * BS, :], Kb_l1_c7)
             T.gemm_v0(
                 Qg_l1_c7,
@@ -1267,7 +1041,7 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             T.copy(Scratch_v2c_e7[cid, BS : 2 * BS, :], Ka_l1_c7)
             T.gemm_v0(
@@ -1277,14 +1051,14 @@ def chunk_intra_token_parallel_fwd(
                 transpose_B=True,
                 init=True,
                 kL0Size=block_DK,
-                fine_sync=(None, None),
+                **_GEMM_V0_KWARGS,
             )
             # ---- epi7 (unit7 Phase 2/3, chain B). [bf16-C2V e2]
             # AIC-side: fixpipe fp32->bf16 DIRECT writes to the SAME user
             # tensor's two row-window pages (Gqk rows 0-63, Gkk rows 64-127)
             # -- one NAME per unit merges the C2V flag pair 2 -> 1 (Set after
             # the last write / Wait before the single merged V-side read).
-            T.copy(Gqk_frag_b, Scratch_c2v_e7[cid, 0 : BS, :])
+            T.copy(Gqk_frag_b, Scratch_c2v_e7[cid, 0:BS, :])
             T.copy(Gkk_frag_b, Scratch_c2v_e7[cid, BS : 2 * BS, :])
             # Aqk epi: merged 16KB bf16 read-back -> N12 row-split -> the
             # full-matrix mask path (bit-identical values incl. the NaN/Inf
@@ -1293,7 +1067,7 @@ def chunk_intra_token_parallel_fwd(
             C2V_b16_e7 = T.alloc_shared((2 * BS, BS), dtype=input_dtype)
             T.copy(Scratch_c2v_e7[cid, 0 : 2 * BS, :], C2V_b16_e7)
             Gqk_b16_e7 = T.alloc_shared((BS, BS), dtype=input_dtype)
-            T.copy(C2V_b16_e7[0 : BS, :], Gqk_b16_e7)
+            T.copy(C2V_b16_e7[0:BS, :], Gqk_b16_e7)
             Gqk_ub_e7 = T.alloc_shared((BS, BS), dtype=gate_dtype)
             T.tile.cast(Gqk_ub_e7, Gqk_b16_e7, CAST_LOW2HIGH, BS * BS)
             T.tile.mul(Gqk_ub_e7, Gqk_ub_e7, mlo_ub)
@@ -1308,7 +1082,10 @@ def chunk_intra_token_parallel_fwd(
             T.copy(C2V_b16_e7[BS : 2 * BS, :], Gkk_b16_e7)
             Akk_stk_b_e7 = T.alloc_shared((BS, BC), dtype=input_dtype)
             for t_gather_e7 in T.serial(BS // BC):
-                T.copy(Gkk_b16_e7[t_gather_e7 * BC : (t_gather_e7 + 1) * BC, t_gather_e7 * BC : (t_gather_e7 + 1) * BC], Akk_stk_b_e7[t_gather_e7 * BC : (t_gather_e7 + 1) * BC, :])
+                T.copy(
+                    Gkk_b16_e7[t_gather_e7 * BC : (t_gather_e7 + 1) * BC, t_gather_e7 * BC : (t_gather_e7 + 1) * BC],
+                    Akk_stk_b_e7[t_gather_e7 * BC : (t_gather_e7 + 1) * BC, :],
+                )
             Akk_ub_e7 = T.alloc_shared((BS, BC), dtype=gate_dtype)
             T.tile.cast(Akk_ub_e7, Akk_stk_b_e7, CAST_LOW2HIGH, BS * BC)
             T.tile.mul(Akk_ub_e7, Akk_ub_e7, msmall_ub)
@@ -1386,10 +1163,7 @@ def _v2c_scratch(device, total_blocks, block_dk):
     """
     key = (str(device), total_blocks, block_dk)
     if key not in _v2c_scratch_cache:
-        _v2c_scratch_cache[key] = [
-            torch.empty((total_blocks, 192, block_dk), dtype=torch.bfloat16, device=device)
-            for _ in range(8)
-        ]
+        _v2c_scratch_cache[key] = [torch.empty((total_blocks, 192, block_dk), dtype=torch.bfloat16, device=device) for _ in range(8)]
     return _v2c_scratch_cache[key]
 
 
@@ -1414,10 +1188,7 @@ def _c2v_scratch(device, total_blocks):
     """
     key = (str(device), total_blocks)
     if key not in _c2v_scratch_cache:
-        _c2v_scratch_cache[key] = [
-            torch.empty((total_blocks, 128, 64), dtype=torch.bfloat16, device=device)
-            for _ in range(8)
-        ]
+        _c2v_scratch_cache[key] = [torch.empty((total_blocks, 128, 64), dtype=torch.bfloat16, device=device) for _ in range(8)]
     return _c2v_scratch_cache[key]
 
 
@@ -1503,14 +1274,14 @@ def _beta_transpose_stage(Beta):
 # and restored immediately, so no other kernel compiled in the same process
 # (the beta-transpose kernel here, or other operators) is affected.
 _MAIN_KERNEL_OPTIN_ENVS = (
-    # N5 (perf_tuning/nextgen/logs/N5_log.md): drop gemm_v0_fine's internal
+    # N5: drop gemm_v0_fine's internal
     # per-mma PipeBarrier<PIPE_M> -- a scalar-side conservative wait whose
     # every data dependency is covered by the slot protocol + caller/pass
     # event pairs (64x64 mma gets no barrier in the official act-matmul /
     # catlass references either). Bitexact 8/8 + 500x stable upstream;
     # re-verified bitwise for THIS kernel by the micro-bundle round.
     "TL_ASCEND_GEMM_FINE_NO_MBAR",
-    # N4 F-2 (perf_tuning/nextgen/logs/N4_log.md): same-pipe dependencies
+    # N4 F-2: same-pipe dependencies
     # (RAW/WAR/WAW within ONE pipe) rely on the pipe's architectural
     # in-order execution instead of a PipeBarrier drain. All PipeBarriers
     # the sync-insert pass emits for this kernel are same-pipe (M/FIX/MTE2/
@@ -1548,7 +1319,7 @@ def run_chunk_intra_token_parallel(Q, K, GK, Beta, scale, chunk_size=64, sub_chu
     same (B, H, S) layout the main kernel has consumed since iter2 -- the
     kernel reads a contiguous 64-element row per block instead of running the
     (64, H) compare/select/reduce extraction chain. Both kernels' device
-    costs are reported alongside each other in perf_tuning logs.
+    costs are reported alongside each other.
 
     ``poison_outputs=True`` (the default, unchanged test contract) NaN-fills
     every output element before the launch so each test validates the
@@ -1620,7 +1391,8 @@ def golden_chunk_intra_token_parallel(Q, K, GK, Beta, scale, chunk_size=64, sub_
 
     Implements the LITERAL per-pair gate ``2^(G_i - G_j)`` -- no g0
     factorization, so it stays an independent implementation that validates
-    the kernel's GEMM factorization (design.md 9.1). The Akk gather follows
+    the kernel's GEMM factorization (see the kernel module docstring).
+    The Akk gather follows
     the per-token semantics ``Akk[s, d = j - i_ts]`` directly (equivalent to
     the kernel's SelT collapse). Blocks are processed in batches to keep the
     (n, 64, 64, DK) per-pair gate tensor within a bounded memory footprint.

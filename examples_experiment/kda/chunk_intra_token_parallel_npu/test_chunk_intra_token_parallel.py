@@ -6,9 +6,9 @@ test_ 前缀（pytest 忽略布尔返回值，退出码契约由 main() 持有�
 
 Kernel/golden/precision utilities are imported from example_chunk_intra_token_parallel.
 
-Coverage notes (domain-restricted operator, see design.md 5.4):
+Coverage notes (domain-restricted operator, see the kernel module docstring):
 - The FLA pipeline contract fixes chunk_size=64 / sub_chunk_size=16 and only
-  accepts S % 64 == 0, DK % 16 == 0 (<= 128), H % 16 == 0 (<= 256); padding
+  accepts S % 64 == 0, DK % 16 == 0 (<= 128), H % 16 == 0 (<= 176); padding
   happens upstream. Tail / prime / non-aligned shapes are therefore OUTSIDE
   the supported domain and are covered as L2 domain rejections -- their
   D-SHAPE-TAIL-*/PRIME tags mark exactly that boundary coverage (the S and
@@ -44,7 +44,7 @@ from example_chunk_intra_token_parallel import (  # noqa: E402
 
 COVERAGE_CATEGORY = "Fusion"
 
-# L0 gate plan from design.md 9.2: (name, B, S, H, DK, scale, seed, decay).
+# L0 gate plan: (name, B, S, H, DK, scale, seed, decay).
 # Order: sentinel -> regular B/H/DK variant -> deep-decay value domain ->
 # representative user shape (doubles as the perf sentinel for Stage 3).
 L0_CASES = [
@@ -66,7 +66,7 @@ def _shift_q(Q, K, GK, Beta):
 
 
 # L1 functional cases: (name, B, S, H, DK, scale, seed, decay, mutate, tags).
-# In-domain shapes only (S%64==0, DK%16==0<=128, H%16==0<=256); value-range
+# In-domain shapes only (S%64==0, DK%16==0<=128, H%16==0<=176); value-range
 # variants mutate the CPU-side tensors before the single H2D copy.
 L1_CASES = [
     (
@@ -97,7 +97,7 @@ def _base_inputs(B=1, S=128, H=16, DK=128, seed=100):
 
 
 # L2 domain-rejection builders: each feeds an out-of-domain input that must
-# be rejected fail-fast by the host validation (design.md 5.4) with the
+# be rejected fail-fast by the host validation (see the kernel module docstring) with the
 # root-cause message; L2_CASES (name, expected substring, tags, builder) is
 # stitched together after the closures.
 
