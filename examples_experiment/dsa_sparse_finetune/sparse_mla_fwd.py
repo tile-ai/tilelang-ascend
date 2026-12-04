@@ -1,33 +1,25 @@
 # Copyright (c) Tile-AI Corporation.
 # Licensed under the MIT License.
-"""Varlen sparse MLA (multi-head latent attention) forward for Ascend 910B3.
+"""Varlen sparse MLA forward for Ascend 910B3.
 
 Given packed queries Q [S, H, 576], shared KV [S_kv, G, 576] and per-row
-top-k indices Indices [S, G, topk] over a varlen layout described by cu_seqlens
-Offsets, computes Output [S, H, d_v] bfloat16 and log-sum-exp Lse [S, H] fp32.
-The kernel runs a persistent grid over (packed row, kv group) tasks: gather
-the top-k KV rows, causal + invalid arithmetic mask, QK, streaming online
-softmax, PV.
+top-k indices Indices [S, G, topk] over a varlen layout (cu_seqlens Offsets),
+computes Output [S, H, d_v] bfloat16 and log-sum-exp Lse [S, H] fp32: gather
+the top-k KV rows, causal + invalid mask, QK, online softmax, PV.
 
 Semantics (kernel-side contract):
-  * repeated indices are NOT deduplicated (their contribution is kept);
+  * repeated indices are NOT deduplicated (contribution kept);
   * causal masking uses the in-segment position s_i = TokenIndices[s_row, 1];
-  * out-of-range / -1 indices: rows are clamped for addressing safety only,
-    their contribution is zeroed by the mask chain (score - BIGC, exp
-    underflows to 0);
-  * first-row self-attention falls out of the mask math naturally;
+  * out-of-range / -1 indices: clamped for addressing only, contribution
+    zeroed by the mask chain;
+  * first-row self-attention falls out of the mask math;
   * no assumption on index distribution.
 
-Two kernel paths behind one host interface:
-  * portable (tl_sparse_mla_fwd): Developer mode with full AUTO pass_configs,
-    dual backend (target="ascendc" | "pto"); covers the whole support domain
-    (head_kv = heads // kv_group <= 128, bounded by the portable kernel's UB
-    budget — see _derived_head_layout).
-  * fast (tl_sparse_mla_fwd_fast): Expert mode (manual T.Scope("C")/("V"),
-    manual intra-core flags + cross-flag ring protocol), ascendc only; a
-    two-pass BI=256 ring-pipelined kernel restricted to (dim, tail_dim) =
-    (512, 64), heads=128, kv_group=1, topk % 256 == 0 and NI = topk // 256
-    in [1, 6].
+Two kernel paths behind one host interface: portable (Developer mode, dual
+backend "ascendc"|"pto", whole support domain, head_kv <= 128) and fast
+(Expert mode, ascendc only; two-pass ring-pipelined, restricted to
+heads=128, kv_group=1, (dim, tail_dim)=(512, 64), topk % 256 == 0, NI in
+[1, 6]).
 
 Host interface:
     sparse_mla_fwd_interface(q, kv, indices, offsets, sm_scale=None,
@@ -61,8 +53,7 @@ def _derived_head_layout(heads, kv_group):
 
     Support domain: head_kv = heads // kv_group with (16 <= head_kv <= 64 and
     power of 2) or head_kv % 64 == 0, bounded by head_kv <= 128 (portable
-    kernel UB capacity, see the assert below); padded_H != head_kv only
-    allowed for kv_group == 1.
+    kernel UB capacity); padded_H != head_kv only allowed for kv_group == 1.
     """
     head_kv = heads // kv_group
     assert kv_group >= 1 and heads % kv_group == 0, f"heads={heads} must be divisible by kv_group={kv_group}"
@@ -178,9 +169,8 @@ def _make_jit_builder(target):
                 acc_o_l0c = T.alloc_L0C([Hseg, DS], accum_dtype)
 
                 # ================= Vector side: UB =================
-                # AIV-vid owns head rows [vid*v_block, (vid+1)*v_block) of Hseg.
-                # acc_o_all[d] = output chunk [v_block, DS]; softmax scratch in
-                # acc_s_ub [v_block, BI] (also the ws_o chunk read slot, DS==BI).
+                # AIV-vid owns head rows [vid*v_block, (vid+1)*v_block);
+                # acc_o_all[d] = output chunk [v_block, DS].
                 acc_o_all = T.alloc_ub([N_SEG, v_block, DS], accum_dtype)
                 acc_s_ub = T.alloc_ub([v_block, BI], accum_dtype)
                 cast_bf16 = T.alloc_ub([v_block, BI], dtype)  # p out / o out cast
@@ -219,10 +209,8 @@ def _make_jit_builder(target):
                     T.copy(Q[s_row, H0 : H0 + Hseg, dim:DDT], qt_l1)
 
                     # ---- [V] softmax state init (per task) ----
-                    # m floor = -BIGC/2: below every finite practical bf16
-                    # score (a -2**30 floor would NaN the epilogue on legal
-                    # extremes) yet above -BIGC, so all-invalid rows still
-                    # underflow to 0; finite floor keeps alpha NaN-free.
+                    # m floor = -BIGC/2: below every finite practical score,
+                    # above -BIGC; a finite floor keeps alpha NaN-free.
                     for d in range(N_SEG):
                         T.tile.fill(acc_o_all[d, :, :], 0.0)
                     T.tile.fill(sumexp, 0.0)
@@ -231,8 +219,7 @@ def _make_jit_builder(target):
                     for i in T.serial(NI):
                         # ---- [V] indices block + mask arithmetic chain ----
                         # mask = clamp01(min(idx + 1, s_i + 1 - idx)) — exact
-                        # 0/1 causal mask; bias = BIGC * (1 - mask). All-fp32
-                        # scalar chains (bf16 scalar arithmetic unsupported).
+                        # 0/1 causal mask; bias = BIGC * (1 - mask).
                         T.copy(Indices[s_row, g_i, i * BI : (i + 1) * BI], indices_ub)
                         T.copy(indices_ub, idx_f)  # int32 -> fp32 auto-cast
                         T.tile.add(t_ub, idx_f, T.float32(1.0))
@@ -251,12 +238,10 @@ def _make_jit_builder(target):
                         T.copy(idx_f, rows_int)  # fp32 -> int32 (values exact)
 
                         # ---- [V] gather: AIV-vid fetches its HALF rows into
-                        #      kv_stage and writes each batch out as ONE
-                        #      whole-2D MTE3 burst (2D column-slice sources
-                        #      are unsupported on ascendc). The trailing
-                        #      idempotent 1-row rewrite keeps the C-side tail
-                        #      read paired with a valid V statement
-                        #      (AUTO_CV_SYNC pairs statements in order).
+                        #      kv_stage, one whole-2D MTE3 burst per batch
+                        #      (2D column-slice sources unsupported); the
+                        #      trailing 1-row rewrite keeps the tail read
+                        #      statement-paired.
                         for j in range(GKB):
                             kv_row = rows_int[vid * HALF + j]
                             T.copy(KV[kv_row, g_i, :], kv_stage[j, :])
@@ -277,9 +262,8 @@ def _make_jit_builder(target):
                         )
 
                         # ---- [C] ws_kv -> L1 segments + tail (3D regions) ----
-                        # tiny dummy read first: without it the s-loop read
-                        # would pair with V's batch-0 write only and race
-                        # batch 1's write.
+                        # dummy read first: otherwise the s-loop read pairs
+                        # with batch-0's write only and races batch 1.
                         T.copy(workspace_kv[cid, 0:16, 0:16], l1_dummy)
                         for s in range(N_SEG):
                             T.copy(
@@ -323,9 +307,8 @@ def _make_jit_builder(target):
                             acc_s_ub,
                         )
                         T.tile.mul(acc_s_ub, acc_s_ub, sm_scale)  # scaled domain
-                        # mask apply: x_p = x * mask - bias (-BIGC for invalid
-                        # slots; exp underflows to 0, no -inf/NaN hazard),
-                        # vectorized through the group broadcast scratch.
+                        # mask apply: x_p = x * mask - bias (-BIGC, exp
+                        # underflows to 0), via the group broadcast scratch.
                         T.tile.broadcast(bcast_h, mask_ub, axis=0)  # [BI] -> [EG, BI]
                         for g in range(NGRP):
                             T.tile.mul(
@@ -397,10 +380,9 @@ def _make_jit_builder(target):
                             T.tile.add(acc_o_all[d, :, :], acc_o_all[d, :, :], acc_s_ub)
 
                     # ---- [V tail] normalize + Lse + writeback ----
-                    # Empty-row guard: all-invalid rows have sumexp == 0;
-                    # divide by max(sumexp, 1) to emit zeros instead of 0/0
-                    # NaN (exact no-op for non-empty rows, sumexp >= 1).
-                    # Lse still uses the raw sumexp (ln(0) = -inf).
+                    # Empty-row guard: divide by max(sumexp, 1) — zeros
+                    # instead of 0/0 NaN (no-op for non-empty rows);
+                    # Lse still uses raw sumexp (ln(0) = -inf).
                     T.tile.max(m_prev, sumexp, T.float32(1.0))
                     for d in range(N_SEG):
                         for h in range(v_block):
@@ -466,8 +448,8 @@ def tl_sparse_mla_fwd(
 
 
 # ============================================================================
-# Host side: data preparation + call entry (TokenIndices precompute on CPU
-# with a single H2D copy, torch.zeros allocations, and the kernel call).
+# Host side: data preparation (TokenIndices precompute, one H2D copy) and
+# the kernel call entry.
 # ============================================================================
 
 
@@ -475,10 +457,9 @@ def _tensor_cache(fn):
     """Single-entry cache keyed on input tensor identity + mutation version.
 
     Keeps prepare_token_indices' CPU->H2D copy out of steady-state benchmark
-    loops. Identity alone is not a valid key: in-place cu_seqlens updates
-    keep the same Python object while the content changes; (identity,
-    _version) catches them with pure metadata checks (no device sync).
-    Blind spot: writes through ``tensor.data`` bypass the version counter.
+    loops; (identity, _version) catches in-place cu_seqlens updates without
+    device sync. Blind spot: writes through ``tensor.data`` bypass the
+    version counter.
     """
     last_args = None
     last_versions = None
@@ -567,9 +548,8 @@ def sparse_mla_fwd_interface(
         return_p_sum: must be False (fwd-only file)
         d_v: V dimension (dim_plus_tail_dim - d_v = tail_dim)
         block_I: topk tile for the portable path; explicit 64/128 respected,
-            other values fall back to the default 128. The fast path ignores
-            it: that kernel's internal BI=256 is structural — the dispatch
-            gate judges (topk, H, G, dim, tail).
+            other values fall back to 128 (the fast path ignores it — its
+            internal BI=256 is structural)
         num_stages / threads: kept for signature compatibility, unused on Ascend
         target: "ascendc" (default) or "pto"
 
@@ -598,9 +578,8 @@ def sparse_mla_fwd_interface(
     grid_size = get_cube_core_num()
 
     # ---- fast/generic dispatch: out-of-domain shapes (topk % 256 != 0,
-    # NI > 6, heads != 128, kv_group != 1, pto backend, ...) go to the
-    # portable path. The gate is structural; user block_I is a portable-path
-    # tiling hint only (the fast kernel's internal BI=256 is fixed).
+    # NI > 6, heads != 128, kv_group != 1, pto) go to the portable path;
+    # user block_I is a portable-path tiling hint only.
     use_fast = target == "ascendc" and _fast_gate_ok(heads, dim, tail_dim, topk, kv_group, 256)
     if use_fast:
         ni = topk // 256
@@ -659,25 +638,10 @@ def sparse_mla_fwd_interface(
 
 
 # ============================================================================
-# Fast path: Expert mode, ascendc only — two-pass ring-pipelined kernel.
-#
-# KV route: the vector side gathers top-k KV rows into a GM ring buffer
-# ws_kv (one [BI, DDT] slot per block); the cube side bulk-reads each slot
-# into L1 segments (3D L1 regions as gemm_v0 operands).
-#
-# Two-pass softmax per task (NI = topk // BI blocks, BI = 256):
-#   * pass 1 (cube): all NI QK blocks -> ws_s (NI slots, no intra-task
-#     reuse); vector reduces the task-global row max m_fin (NO online
-#     rescale) and saves each block's mask in UB mask_mem;
-#   * pass 2 (vector): re-reads ws_s, recomputes P = exp(s_masked - m_fin)
-#     -> ws_p; (cube): accumulates PV across blocks in L0C and flushes ONE
-#     ws_o band per (task, N-seg);
-#   * M-slice = vid (HSEG 128 heads = 2 x 64 per AIV).
-#
-# ws_kv ring depth DEPTH = NI + 1 (NI live blocks + 1 lookahead gather of
-# the next task's block 0). Cross-flag budget 2*NI + 4 <= 16 hardware flag
-# slots -> NI <= 6 (asserted); F0 uses block-parity ids (n % 2) so 2 flags
-# cover any ring depth.
+# Fast path: Expert mode, ascendc only — two-pass ring-pipelined kernel:
+# pass 1 (cube) all NI QK blocks -> ws_s, vector reduces the task-global row
+# max m_fin and saves the masks; pass 2 (vector) P = exp(s_masked - m_fin)
+# -> ws_p, (cube) PV -> ws_o. KV: V gather -> GM ring ws_kv -> C L1.
 # ============================================================================
 
 
@@ -740,9 +704,8 @@ def tl_sparse_mla_fwd_fast(
     DEPTH = NI + 1  # ws_kv ring slots (NI live blocks + 1 lookahead)
     IDXSLOTS = 2  # indices ring (pass2 reuses the masks saved in mask_mem)
     KL0 = 64  # gemm_v0 kL0Size
-    # flag families: F0 ws_kv gather (V->C, parity ids n % 2), F1A ws_s slot
-    # (C->V), F2 ws_p slot (V->C), F3 ws_o flush (C->V, both ids — V's
-    # next-task gathers fire only past C's complete pass 2)
+    # flag families: F0 ws_kv gather (V->C), F1A ws_s slot (C->V), F2 ws_p
+    # slot (V->C), F3 ws_o flush (C->V)
     F0_BASE, F1A_BASE, F2_BASE, F3_BASE = 0, 2, 2 + NI, 2 + 2 * NI
 
     dtype = "bfloat16"
@@ -775,8 +738,7 @@ def tl_sparse_mla_fwd_fast(
             q_b = T.alloc_L1([N_SEG, V_BLOCK, DS], dtype)  # ms=1 Q
             qt_all = T.alloc_L1([2, V_BLOCK, TAIL], dtype)
             p_l1 = T.alloc_L1([V_BLOCK, BI], dtype)  # reused per block
-            # pass1 QK -> slot 0; pass2 PV accumulates slot0/slot1 across
-            # blocks (3D-slot + init=False form)
+            # pass1 QK -> slot 0; pass2 PV accumulates both slots
             acc3d = T.alloc_L0C([2, V_BLOCK, BI], accum_dtype)
             # ---- Vector side: UB ----
             s_ub = T.alloc_ub([V_BLOCK, BI], accum_dtype)  # ws_s slot
@@ -791,8 +753,7 @@ def tl_sparse_mla_fwd_fast(
             mask_mem = T.alloc_ub([NI, BI], accum_dtype)  # pass-1 masks
             m_fin = T.alloc_ub([V_BLOCK], accum_dtype)  # task-global max
             sumexp = T.alloc_ub([V_BLOCK], accum_dtype)  # task denom
-            sumexp_i = T.alloc_ub([V_BLOCK], accum_dtype)  # rowmax (pass1) /
-            # rowsum (pass2) scratch — overwrite order, no hazard
+            sumexp_i = T.alloc_ub([V_BLOCK], accum_dtype)  # rowmax (pass1) / rowsum (pass2)
 
             total = seq_len * kv_group
             ntask = T.max(0, T.ceildiv(total - cid, grid_size))
@@ -823,8 +784,7 @@ def tl_sparse_mla_fwd_fast(
                     for t in T.serial(NI):
                         n = k * NI + t
                         slot = n % DEPTH
-                        # F0 parity id (n % 2), not the slot id (ring depth
-                        # NI+1 > 2 flags; the F1A lag keeps alternation exact)
+                        # F0 parity id (n % 2), not the slot id
                         T.wait_cross_flag(F0_BASE + n % 2)
                         for s in range(N_SEG):
                             T.copy(
@@ -893,12 +853,9 @@ def tl_sparse_mla_fwd_fast(
                         )
                         T.set_cross_flag("FIX", F1A_BASE + t)
                     # ---- pass 2: PV accumulation, N-seg outer ----
-                    # acc3d[ms] = ms-th M-slice's seg-s partial, accumulated
-                    # across t (init on t==0). s outer: L0C holds both
-                    # M-slices of ONE N-seg; each s pass re-reads its ws_kv
-                    # band (cheaper than the M-outer variant's full-width KV
-                    # re-reads). F2 waits live in the s=0 pass only (1:1 with
-                    # V's sets). t=0 hoisted: gemm init= must be a literal.
+                    # s outer: L0C holds both M-slices of one N-seg, each s
+                    # pass re-reads its ws_kv band; F2 waits only in s=0;
+                    # t=0 hoisted (gemm init= must be a literal).
                     n0 = k * NI
                     slot0 = n0 % DEPTH
                     for s in range(N_SEG):
@@ -991,14 +948,11 @@ def tl_sparse_mla_fwd_fast(
                         s_row_n = T.min(pid_n % seq_len, seq_len - 1)
                         b_n = TokenIndices[s_row_n, 0]
                         bos_n = Offsets[b_n]
-                        # state init: m_fin floor = -BIGC/2 (below every
-                        # finite practical score, above -BIGC; finite floor
+                        # state init: m_fin floor = -BIGC/2 (finite floor
                         # avoids -inf - -inf NaN)
                         T.tile.fill(m_fin, -(BIGC * 0.5))
                         T.tile.fill(sumexp, 0.0)
                         # ---- pass 1: NI-block m_final reduction ----
-                        # (each block is preceded by the gather(n+1)
-                        # lookahead)
                         for t in T.serial(NI):
                             n = k * NI + t
                             # ---- gather(n+1): lookahead, 8x[16-row] batches ----
@@ -1009,8 +963,7 @@ def tl_sparse_mla_fwd_fast(
                                 islot = gn % IDXSLOTS
                                 tg = (t + 1) % NI  # gn's block index in its task
                                 s_row_g = T.if_then_else(nxt, s_row_n, s_row)
-                                # indices_ub rewrite protection (prior V
-                                # readers of the same slot)
+                                # indices_ub rewrite protection (prior readers)
                                 T.set_flag("v", "mte2", 0)
                                 T.wait_flag("v", "mte2", 0)
                                 T.copy(
@@ -1023,9 +976,8 @@ def tl_sparse_mla_fwd_fast(
                                 T.set_flag("s", "v", 0)
                                 T.wait_flag("s", "v", 0)
                                 if nxt:
-                                    # GM scalars must stay in direct-read form
-                                    # (select-wrapped scalars break the Adds
-                                    # codegen)
+                                    # GM scalars must stay direct-read
+                                    # (select-wrapped scalars break codegen)
                                     T.tile.add(rows_ub, indices_ub[islot, :], bos_n)
                                 else:
                                     T.tile.add(rows_ub, indices_ub[islot, :], bos)
@@ -1065,9 +1017,8 @@ def tl_sparse_mla_fwd_fast(
                             )
                             T.set_flag("mte2", "v", 0)
                             T.wait_flag("mte2", "v", 0)
-                            # mask chain (group broadcast):
-                            # mask = clamp01(min(idx + 1, s_i + 1 - idx));
-                            # bias = BIGC * (1 - mask)
+                            # mask chain: mask = clamp01(min(idx + 1,
+                            # s_i + 1 - idx)); bias = BIGC * (1 - mask)
                             T.copy(indices_ub[n % IDXSLOTS, :], idx_f)  # int32 -> fp32
                             T.tile.add(t_ub, idx_f, T.float32(1.0))
                             T.tile.mul(m1_ub, idx_f, T.float32(-1.0))
@@ -1075,8 +1026,7 @@ def tl_sparse_mla_fwd_fast(
                             T.tile.min(t_ub, t_ub, m1_ub)
                             T.tile.max(t_ub, t_ub, T.float32(0.0))
                             T.tile.min(t_ub, t_ub, T.float32(1.0))
-                            # save this block's mask for pass 2 (both index
-                            # ring slots are clobbered by lookahead by then)
+                            # save this block's mask for pass 2
                             T.copy(t_ub, mask_mem[t, :])
                             T.tile.mul(m1_ub, t_ub, T.float32(-BIGC))
                             T.tile.add(m1_ub, m1_ub, T.float32(BIGC))
@@ -1106,8 +1056,7 @@ def tl_sparse_mla_fwd_fast(
                                 )
                             T.tile.max(m_fin, m_fin, sumexp_i)
                         # ---- pass 2: P = exp(s_masked - m_fin) ----
-                        # ws_s re-read per block; no cross-flag wait needed
-                        # (chain-fenced via the F2 waits in the cube pass 2).
+                        # ws_s re-read per block; no cross-flag wait needed.
                         for t in T.serial(NI):
                             # s_ub MTE2 write vs prior V readers
                             T.set_flag("v", "mte2", 0)
@@ -1122,9 +1071,7 @@ def tl_sparse_mla_fwd_fast(
                             )
                             T.set_flag("mte2", "v", 0)
                             T.wait_flag("mte2", "v", 0)
-                            # restore this block's mask (saved in pass 1);
-                            # recompute the bias (cheaper than a second
-                            # [NI, BI] save array)
+                            # restore the saved mask; recompute the bias
                             T.copy(mask_mem[t, :], t_ub)
                             T.tile.mul(m1_ub, t_ub, T.float32(-BIGC))
                             T.tile.add(m1_ub, m1_ub, T.float32(BIGC))
@@ -1180,15 +1127,13 @@ def tl_sparse_mla_fwd_fast(
                             T.set_cross_flag("MTE3", F2_BASE + t)
                         # ---- epilogue (task tail): ws_o read, normalize,
                         #      Output + Lse ----
-                        # both F3 ids: this vid's ws_o rows span both N-seg
-                        # bands, and the next task's gathers may only fire
-                        # past C's complete pass 2 (ws_kv ring safety).
+                        # both F3 ids: ws_o spans both N-seg bands, and the
+                        # next task's gathers wait for C's complete pass 2.
                         T.wait_cross_flag(F3_BASE + 0)
                         T.wait_cross_flag(F3_BASE + 1)
-                        # Empty-row guard: divide by max(sumexp, 1) to emit
-                        # zeros instead of 0/0 NaN (exact no-op for
-                        # non-empty rows, sumexp >= 1). Lse below still uses
-                        # raw sumexp (ln(0) = -inf).
+                        # Empty-row guard: divide by max(sumexp, 1) — zeros
+                        # instead of 0/0 NaN (no-op for non-empty rows);
+                        # Lse still uses raw sumexp (ln(0) = -inf).
                         T.tile.max(sumexp_i, sumexp, T.float32(1.0))
                         for s in range(N_SEG):
                             # s_ub MTE2 write vs prior V readers
@@ -1237,9 +1182,8 @@ def tl_sparse_mla_fwd_fast(
 
 
 if __name__ == "__main__":
-    # Smoke test (CI gate): two dispatch variants on small varlen configs —
-    # topk=256 (block_I=64) hits the fast path, topk=64 falls back to the
-    # portable path; checks Output/Lse shapes and finiteness.
+    # Smoke test (CI gate): topk=256 (block_I=64) hits the fast path,
+    # topk=64 falls back to the portable path; checks shapes and finiteness.
     import torch
     import torch_npu  # noqa: F401  (registers the NPU device)
 
