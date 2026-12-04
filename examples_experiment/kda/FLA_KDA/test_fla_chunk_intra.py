@@ -423,6 +423,7 @@ L1_CASES = [
     ("bwd", "l1_valrange_m", 1, 128, 2, 64, 1.0, ["D-VALRANGE-M"]),
     ("bwd", "l1_valrange_l", 1, 128, 2, 64, 1.0, ["D-VALRANGE-L"]),
     ("bwd", "l1_valrange_asym", 1, 128, 2, 64, 1.0, ["D-VALRANGE-ASYM"]),
+    ("fwd", "l1_fwd_rand_diag", 2, 256, 4, 128, 1.0, ["D-SHAPE-ALIGNED", "D-PARAM-Akk_diag"]),
 ]
 
 
@@ -455,9 +456,23 @@ _L1_TRANSFORMS = {
 }
 
 
-def run_fwd_case_ex(B, S, H, DK, tag, level, scale=1.0):
+# L1 fwd transforms: replace the all-ones Akk_diag with a random non-unit
+# one. Scale 0.25: the unit-lower-triangular inverse (I + strict_tril(A))^-1
+# has entries growing with the powers of A; std 0.25 keeps the inverse
+# bounded so the bf16 gate (max_abs_error_limit = 1e0) is meaningful for
+# the OUTPUT magnitudes (randn*0.5 was verified to overshoot: the inverse
+# itself reaches ~8, bf16 rounding of which exceeds the absolute limit).
+# Any fp32 values are mathematically admissible -- M[s,s] = I + strict_tril.
+_L1_FWD_TRANSFORMS = {
+    "l1_fwd_rand_diag": lambda ts: (ts[0], ts[1], ts[2], ts[3], (torch.randn_like(ts[4]) * 0.25)),
+}
+
+
+def run_fwd_case_ex(B, S, H, DK, tag, level, scale=1.0, transform=None):
     torch.manual_seed(42)
     q, k, gk, beta, ad = prepare_input_fwd(B, S, H, DK)
+    if transform is not None:
+        q, k, gk, beta, ad = transform((q, k, gk, beta, ad))
     aqk_ref, akk_ref = fla_chunk_intra_fwd_ref(q, k, gk, beta, ad, scale=scale)
     q_n, k_n, gk_n, beta_n, ad_n = (t.to(DEVICE) for t in (q, k, gk, beta, ad))
     aqk, akk = fla_chunk_intra_fwd_inter_solve_fused(q_n, k_n, gk_n, beta_n, ad_n, scale=scale)
@@ -503,7 +518,7 @@ def test_fla_chunk_intra_l1():
     for direction, name, B, S, H, DK, scale, _tags in L1_CASES:
         try:
             if direction == "fwd":
-                ok &= run_fwd_case_ex(B, S, H, DK, name, "l1", scale=scale)
+                ok &= run_fwd_case_ex(B, S, H, DK, name, "l1", scale=scale, transform=_L1_FWD_TRANSFORMS.get(name))
             else:
                 ok &= run_bwd_case_ex(B, S, H, DK, name, "l1", transform=_L1_TRANSFORMS.get(name))
         except Exception as e:  # noqa: BLE001 - report and keep going
@@ -527,6 +542,9 @@ L2_CASES = [
     ("l2_fwd_dtype_fp16", "fwd_dtype", None, ["D-EXC-DTYPE"]),
     ("l2_bwd_dtype_bf16", "bwd_dtype", None, ["D-EXC-DTYPE"]),
     ("l2_noncontig", "noncontig", None, ["D-EXC-SHAPE"]),
+    ("l2_fwd_kshape", "fwd_kshape", None, ["D-EXC-SHAPE"]),
+    ("l2_fwd_adshape", "fwd_adshape", None, ["D-EXC-SHAPE"]),
+    ("l2_fwd_scale_nan", "fwd_scale_nan", None, ["D-PARAM-scale", "D-EXC-DTYPE"]),
 ]
 
 
@@ -564,6 +582,24 @@ def _make_l2_input(kind, payload):
         ins = [t.npu() for t in prepare_input_bwd(1, 64, 2, 64)]
         ins[0] = ins[0].transpose(1, 2).contiguous().transpose(1, 2)  # non-contig view
         return fla_chunk_intra_bwd_intra(*ins)
+    if kind == "fwd_kshape":
+        # k with a mismatched DK dim: must be rejected by the wrapper's
+        # cross-tensor shape guard (the jit adapter's shape check is
+        # disabled upstream, so a silent accept would misread the layout)
+        B, S, H, DK = 1, 64, 2, 64
+        q, k, gk, beta, ad = prepare_input_fwd(B, S, H, DK)
+        k_bad = torch.randn(B, S, H, DK // 2, dtype=torch.bfloat16)
+        return fla_chunk_intra_fwd_inter_solve_fused(q.npu(), k_bad.npu(), gk.npu(), beta.npu(), ad.npu())
+    if kind == "fwd_adshape":
+        # Akk_diag with a wrong last dim (8 != sub_chunk_size 16)
+        B, S, H, DK = 1, 64, 2, 64
+        q, k, gk, beta, ad = prepare_input_fwd(B, S, H, DK)
+        ad_bad = torch.randn(B, S, H, 8, dtype=torch.float32)
+        return fla_chunk_intra_fwd_inter_solve_fused(q.npu(), k.npu(), gk.npu(), beta.npu(), ad_bad.npu())
+    if kind == "fwd_scale_nan":
+        B, S, H, DK = 1, 64, 2, 64
+        q, k, gk, beta, ad = prepare_input_fwd(B, S, H, DK)
+        return fla_chunk_intra_fwd_inter_solve_fused(q.npu(), k.npu(), gk.npu(), beta.npu(), ad.npu(), scale=float("nan"))
     raise ValueError(f"unknown l2 kind {kind}")
 
 
@@ -792,7 +828,7 @@ def bench_bwd_kernels(B=1, S=8192, H=8, DK=128):
     beta_flat = beta_n.view(B, S * H)
     mlo = impl._get_mlo(dev, 64)
     grid = (S // 64) * B * H
-    BK = DK // 2
+    BK = impl._pick_bk(DK)
     opscrm = torch.empty(grid, 2, 64, 64, dtype=torch.float32, device=dev)
     opscrk = torch.empty(grid, 2, BK, 64, dtype=torch.float32, device=dev)
     opscrq = torch.empty(grid, 2, 64, BK, dtype=torch.float32, device=dev)

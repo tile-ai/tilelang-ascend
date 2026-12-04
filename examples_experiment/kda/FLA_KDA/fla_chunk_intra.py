@@ -37,6 +37,16 @@ Implementation notes (Ascend toolchain):
     A[K,M]^T @ B[K,N]); fp32 with transpose_B=False is still corrupted
     upstream, so every former A@B-form gemm is re-expressed via
     T.tile.transpose staging (Akkbp^T, G^T, KTT; 16-multiple shapes).
+  * Numerical range (fwd anchor-free factorization): the intermediate
+    K~ = k * 2^(-g) carries the FULL chunk decay (upstream anchors
+    per sub-chunk span only 16 tokens). fp32 overflow of K~ requires a
+    cumulative chunk decay beyond ~125 log2 (per-token < -2.0); the
+    contractual random test distribution (chunk-local cumsum of
+    logsigmoid(randn)) measures a worst-case depth of -72 log2 --
+    ~54 doublings of headroom, an EMPIRICAL bound of the test
+    distribution, not a guarantee for arbitrary inputs. Written
+    outputs are bounded regardless (i > j => 2^(g_i - g_j) <= 1);
+    only the discarded upper-block products grow with the decay.
   * The C/V combine allows one straight-line C segment (or one Pipelined
     body) per kernel: fwd is split k_inter -> k_subst -> k_g -> k_g2 ->
     k_y -> k_ai with fp32 GM workspaces; bwd is k_stage (pure-V staging) +
@@ -58,6 +68,9 @@ Implementation notes (Ascend toolchain):
     layout is consumer-templated); 0 x NaN = NaN crosses gemm operands,
     so every workspace is written deterministically.
 """
+
+import math
+import numbers
 
 import tilelang
 import torch
@@ -1104,6 +1117,28 @@ def _check_shape(B, S, H, DK, chunk_size, sub_chunk_size):
         raise ValueError("B/H must be >= 1")
 
 
+def _check_input_shapes(expected, ref_device):
+    """Cross-tensor shape + device guard. The tilelang jit adapter validates
+    dtype / device / contiguity, but its static-shape check is disabled
+    upstream (cython_wrapper.pyx), so this wrapper is the only shape guard.
+    Metadata-only checks, no data copies."""
+    for name, t, shape in expected:
+        if tuple(t.shape) != shape:
+            raise ValueError(f"input '{name}' shape {tuple(t.shape)} != expected {shape}")
+        if t.device != ref_device:
+            raise ValueError(f"input '{name}' on device {t.device}, expected {ref_device}")
+
+
+def _check_scale(scale):
+    """scale must be a finite real scalar: rejects bool / NaN / Inf while
+    accepting finite Python or NumPy real scalars (numbers.Real covers both)."""
+    if isinstance(scale, bool) or not isinstance(scale, numbers.Real):
+        raise ValueError(f"scale must be a real number, got {type(scale).__name__}: {scale!r}")
+    s = float(scale)
+    if not math.isfinite(s):
+        raise ValueError(f"scale must be finite, got {scale!r}")
+
+
 _MNEG_CACHE = {}
 
 
@@ -1154,6 +1189,17 @@ def fla_chunk_intra_fwd_inter_solve_fused(q, k, gk, beta, Akk_diag, chunk_size=6
     for name, t in (("q", q), ("k", k), ("gk", gk), ("beta", beta), ("Akk_diag", Akk_diag)):
         if not t.is_contiguous():
             raise ValueError(f"input '{name}' must be contiguous")
+    _check_scale(scale)
+    _check_input_shapes(
+        (
+            ("q", q, (B, S, H, DK)),
+            ("k", k, (B, S, H, DK)),
+            ("gk", gk, (B, S, H, DK)),
+            ("beta", beta, (B, S, H)),
+            ("Akk_diag", Akk_diag, (B, S, H, sub_chunk_size)),
+        ),
+        q.device,
+    )
 
     device = q.device
     beta_flat = beta.view(B, S * H)  # zero-copy metadata view
@@ -1216,6 +1262,21 @@ def fla_chunk_intra_bwd_intra(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, chunk_s
             raise ValueError(f"bwd input '{name}' must be float32")
         if not t.is_contiguous():
             raise ValueError(f"input '{name}' must be contiguous")
+    _check_input_shapes(
+        (
+            ("q", q, (B, S, H, DK)),
+            ("k", k, (B, S, H, DK)),
+            ("g", g, (B, S, H, DK)),
+            ("beta", beta, (B, S, H)),
+            ("dAqk", dAqk, (B, S, H, chunk_size)),
+            ("dAkk", dAkk, (B, S, H, chunk_size)),
+            ("dq", dq, (B, S, H, DK)),
+            ("dk", dk, (B, S, H, DK)),
+            ("db", db, (B, S, H)),
+            ("dg", dg, (B, S, H, DK)),
+        ),
+        k.device,
+    )
 
     device = k.device
     beta_flat = beta.view(B, S * H)  # zero-copy metadata view
