@@ -49,11 +49,11 @@ check before applying any tolerance.
 
 | File | Lines | What it is |
 |---|---:|---|
-| `example_gated_mla_prefill.py` | 1598 | The operator, two independent references, and a `__main__` that runs five configurations against both backends |
-| `test_example_gated_mla_prefill.py` | 337 | 28 cases in four kinds — budgeted, analytic, bit-exact and negative — plus six CPU-only reference-agreement cases |
-| `design.md` | 354 | How it works: programming mode, the cross-wave pipeline, the on-chip budget, `pass_configs`, and the mapping onto the K3 released config |
-| `benchmark_gated_mla_prefill.md` | 422 | Measurements and their protocol |
-| `benchmark_gated_mla_prefill_zh.md` | 345 | The same in Chinese |
+| `example_gated_mla_prefill.py` | 1601 | The operator, two independent references, and a `__main__` that runs five configurations against both backends |
+| `test_example_gated_mla_prefill.py` | 359 | 28 cases in four kinds — budgeted, analytic, bit-exact and negative — plus six CPU-only reference-agreement cases |
+| `design.md` | 355 | How it works: programming mode, the cross-wave pipeline, the on-chip budget, `pass_configs`, and the mapping onto the K3 released config |
+| `benchmark_gated_mla_prefill.md` | 423 | Measurements and their protocol |
+| `benchmark_gated_mla_prefill_zh.md` | 346 | The same in Chinese |
 
 ## Usage
 

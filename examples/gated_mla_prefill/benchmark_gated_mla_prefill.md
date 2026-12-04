@@ -362,18 +362,19 @@ KV block. If that ever starts passing, the documented domain has changed.
 
 ### What the gates cost CI
 
-| Entry | Content | Wall clock |
-|---|---|---:|
-| `test_example_gated_mla_prefill.py` | 28 cases, 6 of them CPU-only | 200 s |
-| `example_gated_mla_prefill.py` `__main__` | 5 configurations x 2 backends | 233 s |
+| Entry | Content | Cold JIT cache | On the CI runner |
+|---|---|---:|---:|
+| `test_example_gated_mla_prefill.py` | 28 cases, 6 of them CPU-only | 200 s | 87 s, 91 s |
+| `example_gated_mla_prefill.py` `__main__` | 5 configurations x 2 backends | 233 s | 103 s, 103 s |
 
-The two are independent, so the wall clock is about four minutes. The test
-figure is from a cold JIT cache, which is what CI starts from; a warm cache
-brings it to 173 s. A new shape
-costs roughly 6 s of JIT compilation and a repeated one about 0.2 s, so the
-figure tracks the number of **distinct** shapes rather than the number of cases;
-the configurations above reuse shapes wherever a case only needs a different
-dtype or backend.
+The runner starts the two in parallel, so the wall clock is the slower of them:
+103 s on both of the runs measured. The cold-cache column is what an empty JIT
+cache costs on the development node; a warm cache there brings the test file to
+173 s, and the CI runner comes in below even that, which is consistent with its
+workspace persisting between runs. A new shape costs roughly 6 s of JIT
+compilation and a repeated one about 0.2 s, so the figure tracks the number of
+**distinct** shapes rather than the number of cases; the configurations above
+reuse shapes wherever a case only needs a different dtype or backend.
 
 ### What is covered, and what was cut
 
