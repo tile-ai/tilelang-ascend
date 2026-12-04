@@ -75,8 +75,9 @@ pytest test_example_gated_mla_prefill.py
 pytest test_example_gated_mla_prefill.py -k the_two_references_agree
 ```
 
-The test file is registered in `ci/operator_test_manifest.yaml`, so CI runs it
-under Pytest rather than as a script.
+The test file also runs as a script, which is how the example runner invokes it:
+`python test_example_gated_mla_prefill.py` delegates to `pytest.main` on itself,
+so the fixtures and the parametrisation still apply.
 
 ## Supported configurations
 

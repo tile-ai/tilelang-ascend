@@ -335,3 +335,20 @@ def test_invalid_operands_are_rejected(npu_device, mutate, message):
     mutate(kwargs)
     with pytest.raises((ValueError, TypeError), match=message):
         gated_mla_prefill(**kwargs, target="pto")
+
+
+def main():
+    """Run every case in this file as a script.
+
+    The example runner launches this file with `python`, not under Pytest, so
+    without an entry point the gates below would be collected by nobody and the
+    file would pass by doing nothing. Delegating to `pytest.main` keeps one
+    definition of the cases: the fixtures and the parametrisation still apply,
+    and the six CPU-only reference-agreement cases still run on a host with no
+    device, because `npu_device` is requested per test rather than at import.
+    """
+    return pytest.main([__file__, "-q", "-p", "no:warnings"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
