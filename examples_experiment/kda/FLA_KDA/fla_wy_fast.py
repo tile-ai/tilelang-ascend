@@ -770,6 +770,106 @@ def fla_wy_bwd_v2_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
 
 
 # ============================================================================
+# bwd K3 (redesign): Y = A^T @ du -> dv, dbeta (native fp32)
+# Same task mapping / Pipelined structure / epilogue semantics as the
+# historical fla_wy_bwd_v2_kernel above (kept for rollback); the fp16 hi/lo
+# GEMM decomposition (3 gemms + two 4-buffer cast chains) is replaced by a
+# single native fp32 gemm_v0 (use_hf32 defaults to false; TA form covered by
+# the fwd 64/64 matrix). Only the A chain, the du chain, and the GEMM are
+# touched; dv / dbeta accumulation / scatter stay line-for-line.
+# ============================================================================
+@tilelang.jit(out_idx=[6, 7], pass_configs=PASS_CONFIGS)
+def fla_wy_bwd_v2_fp32_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
+    """v-part gemm 2, fp32 native: Y = A_c^T @ du -> dv, dbeta."""
+    BS = chunk_size
+    nt, GRID = _grid_dims(B, S, H, BS)
+    bDV = block_DV
+
+    @T.prim_func
+    def main(
+        V: T.Tensor((B, S, H, DV), "float32"),  # type: ignore
+        BetaFlat: T.Tensor((B, S * H), "float32"),  # type: ignore
+        A: T.Tensor((B, S, H, BS), "float32"),  # type: ignore
+        du: T.Tensor((B, S, H, DV), "float32"),  # type: ignore
+        dbeta_flat: T.Tensor((GRID, BS), "float32"),  # type: ignore
+        dbeta_flat_v: T.Tensor((GRID, BS, 1), "float32"),  # type: ignore
+        dv: T.Tensor((B, S, H, DV), "float32"),  # type: ignore
+        dbeta: T.Tensor((B, S, H), "float32"),  # type: ignore
+    ):
+        with T.Kernel(GRID, threads=1, is_npu=True) as (cid):
+            bs = cid % nt
+            bbh = cid // nt
+            bb = bbh // H
+            bh = bbh % H
+            s0 = bs * BS
+
+            beta_tile = T.alloc_shared([BS * H], "float32")
+            off_i32 = T.alloc_shared([BS], "int32")
+            off_u32 = T.alloc_shared([BS], "uint32")
+            bt = T.alloc_shared([BS], "float32")
+            bt2d = T.alloc_shared([BS, bDV], "float32")
+            v_ub = T.alloc_shared([BS, bDV], "float32")
+            A_l1 = T.alloc_shared([BS, BS], "float32")
+            du_l1 = T.alloc_shared([BS, bDV], "float32")
+            y_ub = T.alloc_shared([BS, bDV], "float32")
+            dv_ub = T.alloc_shared([BS, bDV], "float32")
+            r_tmpv = T.alloc_shared([BS, bDV], "float32")
+            r_part = T.alloc_shared([BS], "float32")
+            acc = T.alloc_shared([BS], "float32")
+            y_frag = T.alloc_fragment([BS, bDV], "float32")
+            dbeta2 = T.alloc_shared([BS, 1], "float32")
+
+            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
+            T.tile.arith_progression(off_i32, bh * 4, H * 4)
+            T.reinterpretcast(off_u32, off_i32, "uint32_t")
+            T.tile.gather(bt, beta_tile, off_u32, 0)
+            # resume the dbeta accumulator from the k2-kernel
+            T.copy(dbeta_flat[cid, 0:BS], acc)
+
+            for i_v in T.Pipelined(DV // bDV, num_stages=2):
+                T.copy(
+                    V[bb, s0 : s0 + BS, bh, i_v * bDV : (i_v + 1) * bDV],
+                    v_ub,
+                )
+                # A and du go GM -> L1 directly inside the loop (fp32 inputs,
+                # no cast chain; the K2-Phase-1-audited pattern)
+                T.copy(A[bb, s0 : s0 + BS, bh, :], A_l1)
+                T.copy(
+                    du[bb, s0 : s0 + BS, bh, i_v * bDV : (i_v + 1) * bDV],
+                    du_l1,
+                )
+
+                # Y = A_c^T @ du (native fp32; hi/lo deleted)
+                T.gemm_v0(A_l1, du_l1, y_frag, transpose_A=True, init=True)
+                T.copy(y_frag, y_ub)
+
+                # dv = Y * beta (row-scalar broadcast, full-tile mul)
+                T.tile.broadcast(bt2d, bt, axis=1)
+                T.tile.mul(dv_ub, y_ub, bt2d)
+                T.copy(
+                    dv_ub,
+                    dv[bb, s0 : s0 + BS, bh, i_v * bDV : (i_v + 1) * bDV],
+                )
+
+                # dbeta partial: rowsum(Y * v)
+                T.tile.mul(r_tmpv, y_ub, v_ub)
+                T.reduce_sum(r_tmpv, r_part, dim=1, clear=True)
+                T.tile.add(acc, acc, r_part)
+
+            # ---- dbeta scatter via GM scratch staging (verified R3 chain).
+            # Ablation: moving the scatter to the da kernel (barrier-free)
+            # is net-negative -- the barrier overlaps the epilogue here, and
+            # da has no loop to hide the extra load+scatter.
+            T.copy(acc, dbeta_flat[cid, 0:BS])
+            T.set_flag("MTE3", "MTE2", 0)
+            T.wait_flag("MTE3", "MTE2", 0)
+            T.copy(dbeta_flat_v[cid, 0:BS, 0:1], dbeta2)
+            T.copy(dbeta2, dbeta[bb, s0 : s0 + BS, bh])
+
+    return main
+
+
+# ============================================================================
 # bwd kernel 3: Z = S @ A_c^T (single gemm, one C/V round trip per block)
 # ============================================================================
 @tilelang.jit(out_idx=[2], pass_configs=PASS_CONFIGS)
@@ -973,7 +1073,7 @@ def fla_wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64):
     dk2, dg2, dbeta_flat = k2(k, beta_flat, gk, A, dw, dk, dg)
     v1 = fla_wy_bwd_v1_kernel(B, S, H, DV, chunk_size, _pick_block_d(DV))
     s_out = v1(v, beta_flat, du, msk, dA_part)
-    v2 = fla_wy_bwd_v2_kernel(B, S, H, DV, chunk_size, _pick_block_d(DV))
+    v2 = fla_wy_bwd_v2_fp32_kernel(B, S, H, DV, chunk_size, _pick_block_d(DV))
     dv, dbeta = v2(
         v,
         beta_flat,
@@ -999,6 +1099,7 @@ __all__ = [
     "fla_wy_bwd_k2_kernel",
     "fla_wy_bwd_v1_kernel",
     "fla_wy_bwd_v2_kernel",
+    "fla_wy_bwd_v2_fp32_kernel",
     "fla_wy_bwd_z_kernel",
     "fla_wy_bwd_da_kernel",
     "PASS_CONFIGS",
