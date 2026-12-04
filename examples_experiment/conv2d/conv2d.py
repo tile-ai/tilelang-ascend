@@ -1405,9 +1405,10 @@ def _gemm_hilo_kernel(
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
 def _post_nchw_band_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dtype, RPC, COB):
     """Band vgather repack (cst > 1, st == 1): ONE 2D GM load [RPC x w_k] +
-    per-row (UB copy + hardware vgather) + ONE 2D GM store [RPC x w_out]
-    per (n, co, band).  Guards: st==1, w_out%16==0 (32B aligned band
-    rows).  Y is the per-image dense tensor [N*Cout, y_stride]; Out is
+    per-row (UB copy + hardware vgather) + per-row 1D GM stores (the DMA
+    contract after #2017 only guarantees 1D compact copies; 2-D partial-column
+    stores lose the row stride).  Guards: st==1, w_out%16==0 (32B aligned
+    band rows).  Y is the per-image dense tensor [N*Cout, y_stride]; Out is
     [N*Cout*h_out, w_out].
     """
     bands = (h_out + RPC - 1) // RPC
@@ -1429,7 +1430,6 @@ def _post_nchw_band_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dt
             rows = T.min(RPC, h_out - oh0)
             ybase = (oh0 * st) * w_k
             band_in = T.alloc_ub((RPC, w_k), out_dtype)
-            band_out = T.alloc_ub((RPC, w_out), out_dtype)
             row_in = T.alloc_ub((w_k,), out_dtype)
             row_out = T.alloc_ub((w_out,), out_dtype)
             off = T.alloc_ub((w_out,), "uint32")
@@ -1443,8 +1443,7 @@ def _post_nchw_band_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dt
                         for rr in T.serial(rows):
                             T.copy(band_in[rr, 0:w_k], row_in[0:w_k])
                             T.tile.gather(row_out, row_in, off, 0)
-                            T.copy(row_out[0:w_out], band_out[rr, 0:w_out])
-                        T.copy(band_out[0:rows, 0:w_out], Out[obase : obase + rows, 0:w_out])
+                            T.copy(row_out[0:w_out], Out[obase + rr, 0:w_out])
 
     return main
 
@@ -1532,7 +1531,6 @@ def _post_nchw_band_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, o
             rows = T.min(RPC, h_out - oh0)
             ybase = (oh0 * st) * w_k
             band_in = T.alloc_ub((RPC, w_k), out_dtype)
-            band_out = T.alloc_ub((RPC, w_out), out_dtype)
             row_in = T.alloc_ub((w_k,), out_dtype)
             row_out = T.alloc_ub((w_out,), out_dtype)
             off = T.alloc_ub((w_out,), "uint32")
@@ -1554,8 +1552,7 @@ def _post_nchw_band_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, o
                         for rr in T.serial(rows):
                             T.copy(band_in[rr, 0:w_k], row_in[0:w_k])
                             T.tile.gather(row_out, row_in, off, 0)
-                            T.copy(row_out[0:w_out], band_out[rr, 0:w_out])
-                        T.copy(band_out[0:rows, 0:w_out], Out[obase : obase + rows, 0:w_out])
+                            T.copy(row_out[0:w_out], Out[obase + rr, 0:w_out])
 
     return main
 
@@ -1619,9 +1616,11 @@ def _post_nchw_row_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, ou
 def _post_compact_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TIER=0, has_bias=False):
     """[RPC, w_out_k] -> [RPC, w_out] band compression (DESIGN.md 1.4-7).
 
-    Two wide DMAs per (n, co, band): the GM->UB load truncates each row to
-    w_out (source extent < source inner dim -> DataCopyPad srcStride in BYTES,
-    probe P0-5) and the UB->GM store writes the compacted band contiguously.
+    Two per-row 1D DMAs per (n, co, band): the GM->UB load truncates each row
+    to w_out (source extent < source inner dim -> DataCopyPad srcStride in
+    BYTES, probe P0-5) and the UB->GM store writes the compacted row.  The
+    1D form is the one guaranteed by the #2017 DMA contract; a 2-D partial-
+    column copy drops the row stride after the first row.
 
     TIER > 0 is the iter-9 fp32 tier path (out_dtype is float32 there): the
     band is multiplied by 2^(kx+kw) (two exact multiplies by 2^((kx+kw)/2))
@@ -1676,7 +1675,8 @@ def _post_compact_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TI
                         co = cb * COB + ci
                         if co < Cout:
                             row = n * Cout + co
-                            T.copy(Y[row, oh0 : oh0 + rows, 0:w_out], band_ub[0:rows, 0:w_out])
+                            for rr in T.serial(rows):
+                                T.copy(Y[row, oh0 + rr, 0:w_out], band_ub[rr, 0:w_out])
                             # C * (2^((kx+kw)/2))**2 == C * 2^(kx+kw): exact,
                             # and the intermediate never exceeds the result
                             T.tile.mul(band_ub, band_ub, fg[0])
@@ -1684,7 +1684,8 @@ def _post_compact_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TI
                             if has_bias:
                                 T.copy(Bias[co], b32)
                                 T.tile.add(band_ub, band_ub, b32[0])
-                            T.copy(band_ub[0:rows, 0:w_out], Out[row, oh0 : oh0 + rows, 0:w_out])
+                            for rr in T.serial(rows):
+                                T.copy(band_ub[rr, 0:w_out], Out[row, oh0 + rr, 0:w_out])
 
         return main
 
@@ -1706,8 +1707,10 @@ def _post_compact_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TI
                     co = cb * COB + ci
                     if co < Cout:
                         row = n * Cout + co
-                        T.copy(Y[row, oh0 : oh0 + rows, 0:w_out], band_ub[0:rows, 0:w_out])
-                        T.copy(band_ub[0:rows, 0:w_out], Out[row, oh0 : oh0 + rows, 0:w_out])
+                        for rr in T.serial(rows):
+                            T.copy(Y[row, oh0 + rr, 0:w_out], band_ub[rr, 0:w_out])
+                        for rr in T.serial(rows):
+                            T.copy(band_ub[rr, 0:w_out], Out[row, oh0 + rr, 0:w_out])
 
     return main
 
@@ -1717,11 +1720,13 @@ def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, h
     """Channel-batched [rows, w_k] -> [rows, w_out] compression (perf r3-1).
 
     One block owns COB *consecutive* channels of one image at FULL height:
-    in the (N*Cout*h_out, w_k) row-major view those rows are contiguous, so a
-    single 2-D GM->UB DMA pulls the whole (COB*h_out, w_out) block, the two
+    in the (N*Cout*h_out, w_k) row-major view those rows are contiguous, so
+    per-row 1D GM->UB loads pull the whole (COB*h_out, w_out) block, the two
     unscale multiplies run once over the whole tile, Bias[co] is added on
-    per-channel row-range slices, and a single 2-D DMA writes the compacted
-    block out.  This replaces the per-channel copy->mul->mul->add->copy round
+    per-channel row-range slices, and per-row 1D DMAs write the compacted
+    block out (the #2017 DMA contract only guarantees 1D compact copies; a
+    2-D partial-column copy drops the row stride after the first row).  This
+    replaces the per-channel copy->mul->mul->add->copy round
     trip of `_post_compact_kernel` (guide 2.5 小块合并 / antipattern 纯 AIV
     memory bound 未流水), which the small official cases ran with 1.9~16 KB
     payloads at 0.04~0.17 TB/s vs the ~0.25-0.3 TB/s streaming ceiling.
@@ -1759,7 +1764,8 @@ def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, h
                 with T.Scope("V"):
                     # ---- tier factor: published once by the prep launch ----
                     T.copy(FG[0:1], fg)
-                    T.copy(Y[r0 : r0 + ch * h_out, 0:w_out], band_ub[0 : ch * h_out, 0:w_out])
+                    for rr in T.serial(ch * h_out):
+                        T.copy(Y[r0 + rr, 0:w_out], band_ub[rr, 0:w_out])
                     # C * (2^((kx+kw)/2))**2 == C * 2^(kx+kw): exact, and the
                     # intermediate never exceeds the result
                     T.tile.mul(band_ub, band_ub, fg[0])
@@ -1785,7 +1791,8 @@ def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, h
                                     ch_ub,
                                     band_ub[ci * h_out : ci * h_out + h_out, :],
                                 )
-                    T.copy(band_ub[0 : ch * h_out, 0:w_out], Out[r0 : r0 + ch * h_out, 0:w_out])
+                    for rr in T.serial(ch * h_out):
+                        T.copy(band_ub[rr, 0:w_out], Out[r0 + rr, 0:w_out])
 
         return main
 
@@ -1802,8 +1809,10 @@ def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, h
             r0 = (n * Cout + co0) * h_out
             band_ub = T.alloc_ub((COB * h_out, wpad), out_dtype)
             with T.Scope("V"):
-                T.copy(Y[r0 : r0 + ch * h_out, 0:w_out], band_ub[0 : ch * h_out, 0:w_out])
-                T.copy(band_ub[0 : ch * h_out, 0:w_out], Out[r0 : r0 + ch * h_out, 0:w_out])
+                for rr in T.serial(ch * h_out):
+                    T.copy(Y[r0 + rr, 0:w_out], band_ub[rr, 0:w_out])
+                for rr in T.serial(ch * h_out):
+                    T.copy(band_ub[rr, 0:w_out], Out[r0 + rr, 0:w_out])
 
     return main
 
