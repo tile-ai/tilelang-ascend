@@ -9,25 +9,10 @@ from sparse_mla_fwd import prepare_token_indices, sparse_mla_fwd_interface
 
 
 def calculate_tensor_similarity(x, y, name="tensor"):
-    """
-    Calculate similarity between two tensors using a normalized dot product metric.
+    """Global similarity score: sim = 2 * <x, y> / (||x||^2 + ||y||^2).
 
-    Unlike torch.testing.assert_close which uses absolute/relative tolerance based on
-    element-wise differences, this function computes a global similarity score:
-        sim = 2 * <x, y> / (||x||^2 + ||y||^2)
-
-    This metric is scale-invariant and measures the cosine-like similarity normalized
-    by the magnitude of both tensors. It returns 1 for identical tensors and values
-    closer to 0 for dissimilar ones. This is particularly useful for comparing tensors
-    with varying magnitudes where relative errors matter more than absolute differences.
-
-    Args:
-        x: First tensor to compare
-        y: Second tensor to compare
-        name: Name of the tensor for logging purposes
-
-    Returns:
-        Similarity score in range [0, 1] where 1 means identical
+    Scale-invariant, 1 for identical tensors, ~0 for dissimilar ones;
+    robust to outliers where element-wise tolerance checks are not.
     """
     x, y = x.data.double(), y.data.double()
     denominator = (x * x + y * y).sum()
@@ -39,25 +24,7 @@ def calculate_tensor_similarity(x, y, name="tensor"):
 
 
 def assert_tensors_similar(x, y, eps=1e-8, name="tensor", raise_assert=True):
-    """
-    Assert that two tensors are similar using a global similarity metric.
-
-    Key differences from torch.testing.assert_close:
-    - torch.testing.assert_close: Uses element-wise comparison with rtol/atol, checking
-      that |x - y| <= atol + rtol * |y| for each element. It's sensitive to outliers
-      and requires all elements to satisfy the tolerance.
-    - assert_tensors_similar: Uses a single global similarity score (1 - sim) where sim is the
-      normalized dot product. It's more robust to outliers and focuses on overall
-      tensor similarity rather than element-wise precision. This is better suited for
-      comparing large tensors where a few outlier elements shouldn't fail the test.
-
-    Args:
-        x: First tensor to compare
-        y: Second tensor to compare
-        eps: Maximum allowed difference (1 - similarity), default 1e-8
-        name: Name of the tensor for error messages
-        raise_assert: Whether to raise assertion error on failure
-    """
+    """Assert similarity via the global score: diff = 1 - sim in [0, eps]."""
     sim = calculate_tensor_similarity(x, y, name)
     diff = 1.0 - sim
     if not (0 <= diff <= eps):
@@ -178,9 +145,8 @@ def _build_indices(S, HKV, topk, offsets):
 
 
 def test_offsets_inplace_update_invalidates_cache():
-    """PR review regression: prepare_token_indices cached by object identity
-    only, so an in-place cu_seqlens update reused the stale segment mapping
-    (wrong gather / causal mask / output)."""
+    """In-place cu_seqlens updates must invalidate the prepare_token_indices
+    cache (a stale mapping silently mixes old segments with new boundaries)."""
     torch.random.manual_seed(0)
     S, H, HKV, DQK, topk = 256, 128, 1, 576, 64
     offsets = torch.tensor([0, 128, 256], dtype=torch.int32, device="npu")
@@ -211,9 +177,8 @@ def test_offsets_inplace_update_invalidates_cache():
 
 
 def test_head_kv_over_128_rejected():
-    """PR review regression: H=256/G=1 passed the host checks and entered
-    the portable path whose acc_o_all alone needs 262,144 B of UB (196,352 B
-    available). It must now be rejected up front with a clear error."""
+    """H=256/G=1 (head_kv over the portable-path UB budget) must be rejected
+    up front with a clear error."""
     q = torch.zeros((8, 256, 576), dtype=torch.bfloat16, device="npu")
     kv = torch.zeros((8, 1, 576), dtype=torch.bfloat16, device="npu")
     indices = torch.zeros((8, 1, 256), dtype=torch.int32, device="npu")
@@ -229,9 +194,8 @@ def test_head_kv_over_128_rejected():
 
 
 def test_extreme_finite_inputs_no_nan(target="ascendc", topk=256):
-    """PR review regression: the -(2**30) softmax floor sat above legal bf16
-    extremes (Q=-8192/KV=8192 with the default scale scores ~-1.6e9), so
-    every exp underflowed and the epilogue divided 0/0 -> NaN."""
+    """Legal bf16 extremes (Q=-8192/KV=8192, scores ~-1.6e9 with the default
+    scale) must not NaN the softmax epilogue."""
     S, H, HKV, DQK = 544, 128, 1, 576
     torch.random.manual_seed(0)
     q = torch.full((S, H, DQK), -8192.0, dtype=torch.bfloat16, device="npu")
@@ -247,8 +211,8 @@ def test_extreme_finite_inputs_no_nan(target="ascendc", topk=256):
 
 
 if __name__ == "__main__":
-    # PR review round-1 regressions: cache invalidation / domain rejection /
-    # extreme-input NaN — all three dispatch variants of the softmax fix.
+    # cache invalidation / domain rejection / extreme-input NaN regressions,
+    # covering all dispatch variants (fast / portable ascendc / pto).
     test_offsets_inplace_update_invalidates_cache()
     test_head_kv_over_128_rejected()
     test_extreme_finite_inputs_no_nan(target="ascendc", topk=256)  # fast path
