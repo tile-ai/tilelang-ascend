@@ -29,13 +29,16 @@ v2.2.0 + torch_npu 2.7.1.post11):
   (median 4.766 vs 4.741 ms over 5 rounds).
 
 * Backward -- REDESIGNED, 5-kernel pipeline (validated by the full
-  36-test suite and the journal redesign_bwd/ chain):
+  46-test suite and the journal redesign_bwd/ chain):
   - K1 (fused S): one CTA computes BOTH accumulating GEMM terms of
     S = dW@K_bg^T + dU@V_b^T on the SAME L0C fragment (V1 probe
-    verified), then applies strict_tril. Independent DK/DV block
-    sizes; when DK != DV the two reduction passes run sequentially
-    (K-side init, V-side accumulates). Eliminates the dA_part GM
-    round trip (~128 MiB) and one kernel launch.
+    verified), then applies strict_tril. Each Pipelined iteration
+    runs the K-side GEMM then the V-side GEMM back-to-back, both
+    accumulating into one s_frag (init on the first block, the rest
+    init=False). K and V use independent block sizes (bDK from DK,
+    bDV from DV), so DK != DV is handled without any sequential
+    second pass. Eliminates the dA_part GM round trip (~128 MiB)
+    and one kernel launch.
   - K2 (X = A^T@dW -> dk2/dg2/dbeta-K): stays fp16 hi/lo. The fp32
     port sits at the 192KB UB edge and trips the planner's
     non-deterministic LinearScan allocation (root-caused in the
@@ -51,15 +54,24 @@ Toolchain constraints on this baseline, re-verified 2026-12:
 
   FIXED (no longer applies):
   - fp32 gemm_v0 corruption (#1921-era finding): fixed by the catlass
-    v2.2.0 bump; the hi/lo workaround in fwd is retired on that basis.
-  - multi-dim scalar BufferLoad index in T.tile binary ops: fixed
-    upstream (#1785).
+    v2.2.0 bump; the hi/lo workaround in fwd is retired on that
+    basis. NOTE: the fix covers the T1 (transpose_B=True) and T2
+    (transpose_A=True) forms only; the UNTRANSPOSED form
+    (transpose_A=False AND transpose_B=False, fp32 operands) still
+    produces wrong results (fla_chunk_intra probe: max_abs=4.98e+01,
+    rel=1.588; bf16 same-shape control passes, so it is fp32-specific).
+    This operator uses only T1/T2 forms throughout.
 
   STILL PRESENT (constrains kernel design):
   - exactly ONE cross-core Pipelined body per kernel (codegen check);
-  - a Pipelined iteration containing >= 2 gemms corrupts the SECOND
-    gemm's first iteration (verified by u/w same-loop, u-removed and
-    order-swapped bisects; the reason the fwd stays two kernels);
+  - a Pipelined iteration containing >= 2 gemms writing to
+    DIFFERENT L0C fragments corrupts the second fragment's first
+    iteration (verified by u/w same-loop bisects -- two distinct
+    output fragments, both wrong; the reason the fwd stays two
+    kernels). Gemms accumulating into the SAME fragment are safe
+    and validated: K1's two-GEMM-per-iteration accumulation into
+    one s_frag and the historical fp16 hi/lo 3-gemm chains both
+    run correctly;
   - Pipelined extent must be exactly 2 (extent 1 crashes codegen,
     extent >= 3 corrupts the 3rd iteration; #2007 unmerged), so
     _pick_block_d forces block = dim // 2;
@@ -317,12 +329,12 @@ def fla_wy_bwd_s_fused_kernel(
     """bwd K1, fused P+Q: S = strict_tril(dW @ K_bg^T + dU @ V_b^T).
 
     The two GEMM terms have INDEPENDENT reduction dims (DK for the K-side,
-    DV for the V-side) and are accumulated into the same L0C fragment with
-    a single init: the K-side runs its full Pipelined(nDK) pass first
-    (init on the first block), then the V-side runs its full Pipelined(nDV)
-    pass (always init=False, accumulating on top). When DK == DV the two
-    passes interleave iteration-by-iteration inside one Pipelined body
-    (the validated fused form).
+    DV for the V-side) but share ONE Pipelined body: each iteration runs
+    the K-side GEMM then the V-side GEMM, both accumulating into the same
+    s_frag (init on block 0, the rest init=False). K-side and V-side use
+    their own block sizes (bDK/bDV) and tensor strides. Since _pick_block_d
+    forces exact-2 for both dims, the loop count is unchanged for any
+    supported DK/DV combination.
     """
     BS = chunk_size
     nchunk = S // BS
