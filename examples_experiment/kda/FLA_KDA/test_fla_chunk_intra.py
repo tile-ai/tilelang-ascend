@@ -1,15 +1,13 @@
-"""fla_chunk_intra rev2 分层测试：golden（PyTorch fp64 重写）+ L0 + main。
+"""fla_chunk_intra layered test suite: PyTorch fp64 golden + L0 + main.
 
-golden 语义权威：上游 Triton kernel chunk_kda_fwd_inter_solve_fused /
-chunk_kda_bwd_intra（tile-ai/tilelang examples/kda/FLA_KDA/）；
-输入构造对齐上游测试样例 examples/kda/chunk_inter_solve_fused.py +
-chunk_bwd_intra.py：
-  fwd: q/k/beta randn bf16; gk = logsigmoid(randn fp32) 后 chunk 内 cumsum;
+Input construction:
+
+  fwd: q/k/beta randn bf16; gk = logsigmoid(randn fp32) then chunk-local cumsum;
        Akk_diag = torch.ones fp32
-  bwd: 全 randn fp32（g 未 cumsum）
-精度标准：mixed-tolerance 双门限（按 dtype）。
-计时口径：do_bench（warmup=20, rep=10, mean, 仅设备侧 kernel 时间），对齐
-上游 test_utils_kda.py；分 kernel 明细 + fwd/bwd 合计。
+  bwd: all randn fp32 (g NOT cumsum'd)
+Precision: mixed-tolerance dual gate (by dtype).
+Timing: do_bench (warmup=20, rep=10, mean, device-side kernel time only);
+per-kernel breakdown + fwd/bwd totals.
 """
 
 import argparse
@@ -29,7 +27,7 @@ DEVICE = "npu:0"
 
 
 # ============================================================================
-# 输入构造语义参考（上游 cumsum 语义：chunk 内 cumsum、reverse）
+# Input construction (chunk-local cumsum, reverse)
 # ============================================================================
 def chunk_local_cumsum(g, chunk=64, reverse=False):
     B, S, H, D = g.shape
@@ -42,8 +40,8 @@ def chunk_local_cumsum(g, chunk=64, reverse=False):
 
 
 # ============================================================================
-# Golden：fwd（PyTorch fp64 重写；DESIGN §9.1 rev2 原样，rev1 90/90 验证版）
-# 未写出区域（Aqk 对角 + 块上三角）显式写 0（DESIGN §1.2 确定性口径）。
+# Golden: fwd (PyTorch fp64 rewrite). Unwritten regions (Aqk diagonal
+# + block upper triangle) are explicitly 0.
 # ============================================================================
 def fla_chunk_intra_fwd_ref(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_size=16, scale=1.0):
     B, S, H, DK = q.shape
@@ -55,7 +53,7 @@ def fla_chunk_intra_fwd_ref(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_s
     for c in range(S // CS):
         s0 = c * CS
         g_c, k_c, q_c = gf[:, s0 : s0 + CS], kf[:, s0 : s0 + CS], qf[:, s0 : s0 + CS]
-        # (1) off-diag Aqk（直接式 2^(g_r − g_j)，fp64 域安全）
+        # (1) off-diagonal Aqk blocks (direct 2^(g_r - g_j) form, fp64-safe)
         for s2 in range(1, 4):
             r0 = s2 * BC
             for s1 in range(0, s2):
@@ -63,7 +61,7 @@ def fla_chunk_intra_fwd_ref(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_s
                 e = torch.exp2(g_c[:, r0 : r0 + BC].unsqueeze(2) - g_c[:, j0 : j0 + BC].unsqueeze(1))
                 val = torch.einsum("brhd,bjhd,brjhd->brjh", q_c[:, r0 : r0 + BC], k_c[:, j0 : j0 + BC], e) * scale
                 Aqk[:, s0 + r0 : s0 + r0 + BC, :, j0 : j0 + BC] = val.permute(0, 1, 3, 2)
-        # (2) M 组装：M[s,s] = I + strict_tril(A_s)；M[s2,s1] = Akkβ[s2,s1]（正号）
+        # (2) M assembly: M[s,s] = I + strict_tril(A_s); M[s2,s1] = Akk-beta'[s2,s1]
         M = torch.zeros(B, CS, CS, H, dtype=torch.float64)
         Iblk = torch.eye(BC, dtype=torch.float64)
         Str = torch.tril(torch.ones(BC, BC, dtype=torch.float64), -1)
@@ -76,7 +74,8 @@ def fla_chunk_intra_fwd_ref(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_s
                 e = torch.exp2(g_c[:, r2 : r2 + BC].unsqueeze(2) - g_c[:, r0 : r0 + BC].unsqueeze(1))
                 akk = torch.einsum("brhd,bjhd,brjhd->brjh", k_c[:, r2 : r2 + BC], k_c[:, r0 : r0 + BC], e)
                 M[:, r2 : r2 + BC, r0 : r0 + BC, :] = akk * bf[:, s0 + r2 : s0 + r2 + BC].unsqueeze(2)
-        # (3) Ai = M^{-1}（与逐块前代求解 + 6 块递推代数等价，见 _fwd_ref_blockrec）
+        # (3) Ai = M^{-1} (algebraically equivalent to per-block forward
+        # substitution + 6-block recursion, see _fwd_ref_blockrec)
         Mi = M.permute(0, 3, 1, 2)
         eye = torch.eye(CS, dtype=torch.float64).expand(B, H, CS, CS).contiguous()
         Ai = torch.linalg.solve_triangular(Mi, eye, upper=False, unitriangular=True)
@@ -85,10 +84,10 @@ def fla_chunk_intra_fwd_ref(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_s
 
 
 # ============================================================================
-# Golden 交叉校验 1：fwd 逐块前代 + 6 块递推（上游 Triton 逐块公式直译，fp64）
+# Golden cross-check 1: fwd per-block forward substitution + 6-block recursion (fp64)
 # ============================================================================
 def _fwd_ref_blockrec(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_size=16, scale=1.0):
-    """[B, H, r, c] 布局；off-diag 用 (s2, s1) 逐对直接式。"""
+    """[B, H, r, c] layout; off-diagonal uses (s2, s1) direct form."""
     B, S, H, DK = q.shape
     CS, BC = chunk_size, sub_chunk_size
     qf, kf, bf, gf, adf = (t.double() for t in (q, k, beta, gk, Akk_diag))
@@ -106,16 +105,16 @@ def _fwd_ref_blockrec(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_size=16
                 val = torch.einsum("brhd,bjhd,brjhd->brjh", q_c[:, r2 : r2 + BC], k_c[:, r1 : r1 + BC], e)
                 Aqk[:, s0 + r2 : s0 + r2 + BC, :, r1 : r1 + BC] = (val * scale).permute(0, 1, 3, 2)
                 akk = torch.einsum("brhd,bjhd,brjhd->brjh", k_c[:, r2 : r2 + BC], k_c[:, r1 : r1 + BC], e).permute(0, 3, 1, 2)
-                # × β[s2 行]（正号）
+                # x beta[s2 rows] (positive)
                 Aikk[(s2, s1)] = akk * bf[:, s0 + r2 : s0 + r2 + BC].permute(0, 2, 1).unsqueeze(-1)
-        # 对角块：逐行前代（row_i = N[i,:] + Σ_{j<i} N[i,j]·Ai[j,:]；+I）
+        # Diagonal blocks: row forward substitution (row_i = N[i,:] + sum_{j<i} N[i,j]*Ai[j,:]; +I)
         Ai_d = {}
         Str = torch.tril(torch.ones(BC, BC, dtype=torch.float64), -1)
         for s in range(4):
             r0 = s * BC
             A_s = adf[:, s0 + r0 : s0 + r0 + BC, :, :].permute(0, 2, 1, 3)  # [B,H,r,c]
-            # N = −strict_tril(A_s)（负号在 N 内部，上游 L264-274 语义：
-            # 递推给出 (I−N)^{-1} = (I + strict_tril(A_s))^{-1}）
+            # N = -strict_tril(A_s) (negation inside N;
+            # recursion gives (I-N)^{-1} = (I + strict_tril(A_s))^{-1})
             N = -(A_s * Str)
             Ai = torch.zeros_like(N)
             for i in range(BC):
@@ -124,7 +123,7 @@ def _fwd_ref_blockrec(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_size=16
                     row = row + torch.einsum("bhj,bhjc->bhc", N[..., i, :], Ai)
                 Ai[..., i, :] = row
             Ai_d[s] = Ai + torch.eye(BC, dtype=torch.float64)
-        # 合并 6 块递推（上游公式）
+        # Merged 6-block recursion
         Ai10 = -Ai_d[1] @ Aikk[(1, 0)] @ Ai_d[0]
         Ai21 = -Ai_d[2] @ Aikk[(2, 1)] @ Ai_d[1]
         Ai32 = -Ai_d[3] @ Aikk[(3, 2)] @ Ai_d[2]
@@ -141,8 +140,8 @@ def _fwd_ref_blockrec(q, k, gk, beta, Akk_diag, chunk_size=64, sub_chunk_size=16
 
 
 # ============================================================================
-# Golden：bwd（统一掩码直接式，DESIGN §9.1 rev2 原样）
-# 返回 (dq2, dk2, dg2, dbp)（fp64 域；dbp = db2.sum(0) 等价，NK 无关）。
+# Golden: bwd (unified-mask direct form). Returns (dq2, dk2, dg2, dbp);
+# dbp is the db2.sum(0) equivalent (NK-independent).
 # ============================================================================
 def fla_chunk_intra_bwd_ref(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, chunk_size=64, sub_chunk_size=16):
     B, S, H, DK = q.shape
@@ -159,18 +158,18 @@ def fla_chunk_intra_bwd_ref(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, chunk_siz
         dA_c, dK_c = dAf[:, s0 : s0 + CS], dKf[:, s0 : s0 + CS]
         ar = torch.arange(CS)
         for i in range(CS):
-            m_lo = (ar <= i).double()  # j ≤ i：(A)+(B) 统一掩码
-            m_up = (ar >= i).double()  # j ≥ i：(D)+(E) 统一掩码
+            m_lo = (ar <= i).double()  # j <= i: (A)+(B) unified mask
+            m_up = (ar >= i).double()  # j >= i: (D)+(E) unified mask
             eij = torch.exp2(g_c[:, i].unsqueeze(1) - g_c)  # 2^(g_i−g_j) [B,CS,H,DK]
             eji = torch.exp2(g_c - g_c[:, i].unsqueeze(1))  # 2^(g_j−g_i)
             # (A)+(B)：dq2_pre[i] / dk2pre[i]（pre-β）
             dq2[:, s0 + i] = torch.einsum("bhj,bjhk->bhk", dA_c[:, i] * m_lo, k_c * eij)
             dk2pre = torch.einsum("bhj,bjhk->bhk", dK_c[:, i] * m_lo, k_c * eij)
-            # (D)+(E)：dkt[i]（转置侧；β_j 乘在 dK 项内）
+            # (D)+(E): dkt[i] (transposed side; beta_j folded into the dK term)
             dkt = torch.einsum("bjh,bjhk->bhk", dK_c[:, :, :, i] * m_up.unsqueeze(-1) * b_c, k_c * eji) + torch.einsum(
                 "bjh,bjhk->bhk", dA_c[:, :, :, i] * m_up.unsqueeze(-1), q_c * eji
             )
-            # 尾段（(F) post-β：dg2 的 q⊙dq2 用 +dq 之前的值，上游 L481-489 顺序）
+            # Tail ((F) post-beta: dg2 uses q*dq2_pre before the +dq add)
             dbp[:, s0 + i] = (dk2pre * k_c[:, i]).sum(-1)  # pre-β
             dk2b = dk2pre * b_c[:, i].unsqueeze(-1)
             dg2[:, s0 + i] = q_c[:, i] * dq2[:, s0 + i] + (dk2b - dkt) * k_c[:, i] + dgf[:, s0 + i]
@@ -180,9 +179,9 @@ def fla_chunk_intra_bwd_ref(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, chunk_siz
 
 
 # ============================================================================
-# Golden 交叉校验 2：bwd 上游逐列循环直译（(A)(B)(D)(E) 显式循环，fp64）
+# Golden cross-check 2: bwd per-column loop transcription ((A)(B)(D)(E) explicit loops, fp64)
 # ============================================================================
-def _bwd_ref_upstream(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, chunk_size=64, sub_chunk_size=16):
+def _bwd_ref_loops(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, chunk_size=64, sub_chunk_size=16):
     B, S, H, DK = q.shape
     CS = chunk_size
     qf, kf, bf, gf = (t.double() for t in (q, k, beta, g))
@@ -223,8 +222,8 @@ def _bwd_ref_upstream(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg, chunk_size=64, 
 
 
 def _golden_selfcheck():
-    """极小 shape 交叉校验（DESIGN §9.1 建议）：锁定块结构、符号方向与
-    (F) post-β 顺序，避免以错误 golden 烧 NPU 编译时间。"""
+    """Minimal-shape cross-check: locks block structure, sign conventions,
+    and (F) post-beta ordering."""
     ok = True
     torch.manual_seed(123)
     B, S, H, DK = 1, 64, 2, 32
@@ -252,21 +251,21 @@ def _golden_selfcheck():
     db = torch.randn(B, S, H)
     dg = torch.randn(B, S, H, DK)
     r1 = fla_chunk_intra_bwd_ref(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg)
-    r2 = _bwd_ref_upstream(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg)
+    r2 = _bwd_ref_loops(q, k, g, beta, dAqk, dAkk, dq, dk, db, dg)
     for name, x, y in zip(("dq2", "dk2", "dg2", "dbp"), r1, r2):
         d = (x - y).abs().max().item()
-        print(f"[SELFCHK] bwd golden vs upstream-loop {name}: max_diff={d:.3e}")
+        print(f"[SELFCHK] bwd golden vs loop {name}: max_diff={d:.3e}")
         ok &= d < 1e-9
     print(f"[SELFCHK] {'PASS' if ok else 'FAIL'}")
     return ok
 
 
 # ============================================================================
-# 精度标准（precision-standard.md §4.1 原样复制）
+# Precision standard (mixed-tolerance dual gate)
 # ============================================================================
 def get_precision(dtype):
-    """返回 (atol, rtol, max_abs_error_limit, required_matched_ratio)。
-    浮点：混合容差；整型：精确匹配（0 误差）。"""
+    """Returns (atol, rtol, max_abs_error_limit, required_matched_ratio).
+    Float: mixed tolerance; int: exact match (0 error)."""
     fp_table = {
         # dtype       : (atol,   rtol,   max_abs_error_limit, required_matched_ratio)
         "float16": (2**-14, 2**-9, 1e-1, 0.99),  # noqa: E241
@@ -283,25 +282,26 @@ def get_precision(dtype):
 
 
 def check_precision(actual, golden, dtype):
-    """精度判定：返回 (passed, matched_ratio, max_abs_error)。
-    浮点双门限：matched_ratio ≥ required 且 max_abs_error ≤ max_abs_error_limit；
-    整型：逐元素精确相等。inf/nan 位置做结构比对，不计入数值容差。"""
+    """Precision check: returns (passed, matched_ratio, max_abs_error).
+    Float dual gate: matched_ratio >= required AND max_abs_error <= limit;
+    int: exact element-wise equality. inf/nan positions are structurally
+    compared, excluded from numeric tolerance."""
     atol, rtol, max_abs_limit, required_ratio = get_precision(dtype)
     a = actual.detach().cpu()
     g = golden.detach().cpu()
-    if atol == 0.0 and rtol == 0.0:  # 整型精确匹配
+    if atol == 0.0 and rtol == 0.0:  # int types: exact match
         mism = (a != g).sum().item()
         total = max(a.numel(), 1)
         return mism == 0, 1.0 - mism / total, (0.0 if mism == 0 else float("inf"))
     a = a.float()
     g = g.float()
-    special = ~torch.isfinite(g)  # inf/nan 位置结构比对
+    special = ~torch.isfinite(g)  # inf/nan structural comparison
     if special.any():  # noqa: SIM102 (verbatim from precision-standard.md)
         if not torch.equal(torch.isnan(a[special]), torch.isnan(g[special])) or not torch.equal(
             torch.isinf(a[special]), torch.isinf(g[special])
         ):
             return False, 0.0, float("inf")
-    m = torch.isfinite(g)  # golden 有限值位置全比
+    m = torch.isfinite(g)  # compare all finite reference positions
     if m.sum().item() == 0:
         return True, 1.0, 0.0
     abs_err = (a[m] - g[m]).abs()
@@ -312,7 +312,7 @@ def check_precision(actual, golden, dtype):
 
 
 # ============================================================================
-# 输入构造（CPU 完成后单次 H2D；上游 prepare_input 语义）
+# Input construction (CPU, single H2D)
 # ============================================================================
 def prepare_input_fwd(B, S, H, DK, chunk_size=64, sub_chunk_size=16):
     q = torch.randn(B, S, H, DK, dtype=torch.bfloat16)
@@ -327,7 +327,7 @@ def prepare_input_fwd(B, S, H, DK, chunk_size=64, sub_chunk_size=16):
 def prepare_input_bwd(B, S, H, DK, chunk_size=64):
     q = torch.randn(B, S, H, DK, dtype=torch.float32)
     k = torch.randn(B, S, H, DK, dtype=torch.float32)
-    g = torch.randn(B, S, H, DK, dtype=torch.float32)  # 未 cumsum（上游口径）
+    g = torch.randn(B, S, H, DK, dtype=torch.float32)  # NOT cumsum'd
     beta = torch.randn(B, S, H, dtype=torch.float32)
     dAqk = torch.randn(B, S, H, chunk_size, dtype=torch.float32)
     dAkk = torch.randn(B, S, H, chunk_size, dtype=torch.float32)
@@ -339,7 +339,7 @@ def prepare_input_bwd(B, S, H, DK, chunk_size=64):
 
 
 # ============================================================================
-# 单用例执行
+# Per-case execution
 # ============================================================================
 def run_fwd_case(B, S, H, DK, tag, level):
     torch.manual_seed(42)
@@ -361,12 +361,12 @@ def run_bwd_case(B, S, H, DK, tag, level):
     ins = prepare_input_bwd(B, S, H, DK)
     q, k, g, beta, dAqk, dAkk, dq, dk, db, dg = ins
     dq2r, dk2r, dg2r, dbpr = fla_chunk_intra_bwd_ref(*ins)
-    # golden 侧同构 host 后处理（CPU fp64）
+    # fp64-side host post-processing (CPU)
     db_ref = dbpr + db.double()
     dg_ref = chunk_local_cumsum(dg2r, 64, reverse=True)
     ins_n = [t.to(DEVICE) for t in ins]
     dq2, dk2, db2, dg2 = fla_chunk_intra_bwd_intra(*ins_n)
-    # kernel 侧同构 host 后处理（proto 授权的 kernel 外边界，不计时）
+    # kernel-side host post-processing (outside kernel boundary, not timed)
     db_k = db2.sum(0) + ins_n[8]
     dg_k = chunk_local_cumsum(dg2, 64, reverse=True)
     ok = True
@@ -385,7 +385,7 @@ def run_bwd_case(B, S, H, DK, tag, level):
 
 
 # ============================================================================
-# L0 门槛测试（DESIGN §9.2 rev2，七用例）
+# L0 gate test (7 cases)
 # ============================================================================
 def test_fla_chunk_intra_l0():
     ok = True
@@ -400,8 +400,7 @@ def test_fla_chunk_intra_l0():
 
 
 # ============================================================================
-# L1/L2/Boundary（tilelang-op-test-design 场景 B 扩展；覆盖矩阵契约见
-# .agents/skills/tilelang-op-test-design/references/coverage-matrix.md）
+# L1/L2/Boundary (functional / rejection / special-value layers)
 # ============================================================================
 # Category: CV Fusion (Cube fp32-direct gemm_v0 T1/T2 + Vector exp2-gate/
 # mask/transpose-staging/tail).
@@ -587,7 +586,7 @@ def _make_l2_input(kind, payload):
     if kind == "fwd_kshape":
         # k with a mismatched DK dim: must be rejected by the wrapper's
         # cross-tensor shape guard (the jit adapter's shape check is
-        # disabled upstream, so a silent accept would misread the layout)
+        # disabled, so a silent accept would misread the layout
         B, S, H, DK = 1, 64, 2, 64
         q, k, gk, beta, ad = prepare_input_fwd(B, S, H, DK)
         k_bad = torch.randn(B, S, H, DK // 2, dtype=torch.bfloat16)
@@ -733,10 +732,10 @@ def test_fla_chunk_intra_boundary():
 
 
 # ============================================================================
-# benchmark（do_bench 对齐上游 test_utils_kda.py 口径）
+# benchmark (do_bench: warmup=20, rep=10, mean, device-side only)
 # ============================================================================
 def do_bench(fn, warmup=20, rep=10):
-    """NPU 事件计时：warmup=20 后 rep=10 取均值，仅设备侧 kernel 时间。"""
+    """NPU event timing: warmup=20, then rep=10, mean, device-side only."""
     starts = [torch.npu.Event(enable_timing=True) for _ in range(rep)]
     ends = [torch.npu.Event(enable_timing=True) for _ in range(rep)]
     for _ in range(warmup):
@@ -784,7 +783,7 @@ def bench_bwd(B=1, S=8192, H=8, DK=128):
 
 
 def bench_fwd_kernels(B=1, S=8192, H=64, DK=128):
-    """分 kernel 明细：预分配 ws 后逐 kernel 计时（同一工作目录、同输入）。"""
+    """Per-kernel breakdown: pre-allocate ws, time each kernel."""
     import fla_chunk_intra as impl
 
     torch.manual_seed(42)
@@ -820,7 +819,7 @@ def bench_fwd_kernels(B=1, S=8192, H=64, DK=128):
 
 
 def bench_bwd_kernels(B=1, S=8192, H=8, DK=128):
-    """分 kernel 明细（bwd 2 kernel）。"""
+    """Per-kernel breakdown (bwd 2 kernels)."""
     import fla_chunk_intra as impl
 
     torch.manual_seed(0)
@@ -855,14 +854,14 @@ def bench_bwd_kernels(B=1, S=8192, H=8, DK=128):
 
 
 # ============================================================================
-# main：--level 分发
+# main: --level dispatch
 # ============================================================================
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--level", default="l0", choices=["l0", "l1", "l2", "boundary", "all", "bench"])
     args = parser.parse_args()
 
-    tilelang.disable_cache()  # 禁用编译缓存，避免旧产物干扰
+    tilelang.disable_cache()  # avoid stale compile artifacts
     torch.manual_seed(0)
 
     if not _golden_selfcheck():
