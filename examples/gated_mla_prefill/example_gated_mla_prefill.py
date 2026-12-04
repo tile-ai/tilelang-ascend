@@ -1595,4 +1595,7 @@ if __name__ == "__main__":
             torch.testing.assert_close(actual.float(), expected.float(), rtol=2**-9, atol=2**-10)
             print("  Passed!")
 
+    # examples/bench_test.sh accepts a script only when it exits zero AND
+    # prints one of two markers, so the last line is the one it looks for.
     print("Gated MLA prefill output matches the reference!")
+    print("Kernel Output Match!")

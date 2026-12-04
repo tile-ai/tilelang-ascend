@@ -347,7 +347,12 @@ def main():
     and the six CPU-only reference-agreement cases still run on a host with no
     device, because `npu_device` is requested per test rather than at import.
     """
-    return pytest.main([__file__, "-q", "-p", "no:warnings"])
+    code = pytest.main([__file__, "-q", "-p", "no:warnings"])
+    if code == 0:
+        # The marker examples/bench_test.sh requires; a zero exit alone
+        # leaves the script reported as failed.
+        print("Test Passed!")
+    return code
 
 
 if __name__ == "__main__":
