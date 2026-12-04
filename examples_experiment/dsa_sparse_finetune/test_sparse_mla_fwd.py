@@ -82,7 +82,7 @@ def test_sparse_mla_fwd(
     HKV=1,
     DQK=576,
     DV=512,
-    topk=1024,  # upstream __main__ case; 2048 exceeds the first varlen segment (2047)
+    topk=1024,  # 2048 would exceed the first varlen segment (2047)
     dtype=torch.bfloat16,
     check_correctness=True,
     block_I=64,

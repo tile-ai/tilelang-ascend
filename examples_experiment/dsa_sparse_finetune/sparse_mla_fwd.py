@@ -508,11 +508,11 @@ def sparse_mla_fwd_interface(
     threads=128,
     target="ascendc",
 ):
-    """Host entry (main-repo signature compatible): dispatch fast/portable,
-    allocate outputs and workspaces, return (Output, Lse)."""
+    """Host entry: dispatch fast/portable, allocate outputs and workspaces,
+    return (Output, Lse)."""
     import torch
 
-    assert return_p_sum == False, "This kernel file is for fwd only"  # noqa: E712  (main-repo verbatim)
+    assert return_p_sum == False, "This kernel file is for fwd only"  # noqa: E712
     assert q.is_contiguous() and kv.is_contiguous() and indices.is_contiguous()
     seq_len, heads, dim_plus_tail_dim = q.shape
     seq_len_kv, kv_group, _ = kv.shape
