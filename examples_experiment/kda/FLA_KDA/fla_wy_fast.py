@@ -237,8 +237,7 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
 # fused in one Pipelined body accumulating into the same L0C fragment.
 # ============================================================================
 @tilelang.jit(out_idx=[7], pass_configs=PASS_CONFIGS)
-def fla_wy_bwd_s_fused_kernel(
-        B, S, H, DK, DV, chunk_size=64, block_DK=64, block_DV=64):
+def fla_wy_bwd_s_fused_kernel(B, S, H, DK, DV, chunk_size=64, block_DK=64, block_DV=64):
     """bwd K1, fused: S = strict_tril(dW @ K_bg^T + dU @ V_b^T).
 
     Both GEMM terms share one Pipelined body: each iteration runs the
@@ -317,10 +316,8 @@ def fla_wy_bwd_s_fused_kernel(
                 T.copy(kbg_f32, kbg_l1)
                 T.copy(du_f32, du_l1)
                 T.copy(vb_f32, vb_l1)
-                T.gemm_v0(dw_l1, kbg_l1, s_frag, transpose_B=True,
-                          init=(i == 0))
-                T.gemm_v0(du_l1, vb_l1, s_frag, transpose_B=True,
-                          init=False)
+                T.gemm_v0(dw_l1, kbg_l1, s_frag, transpose_B=True, init=(i == 0))
+                T.gemm_v0(du_l1, vb_l1, s_frag, transpose_B=True, init=False)
 
             s_ub = T.alloc_shared([BS, BS], "float32")
             msk_ub = T.alloc_shared([BS, BS], "float32")
@@ -1217,3 +1214,69 @@ __all__ = [
     "fla_wy_bwd_da_fp32_kernel",
     "PASS_CONFIGS",
 ]
+
+
+if __name__ == "__main__":
+    # Smoke entry (the CI legacy runner executes this file with ):
+    # L0-gate shape, output shape/finite checks and one-chunk numerical
+    # spot checks against direct torch matmuls; full precision coverage
+    # lives in test_fla_wy_fast.py (PyTorch chunk-loop golden).
+    import torch_npu  # noqa: F401  (registers .npu() on torch)
+
+    tilelang.cache.clear_cache()
+    B, S, H, DK, DV, BS = 1, 128, 2, 64, 64, 64
+    gen = torch.Generator().manual_seed(42)
+
+    k = torch.randn(B, S, H, DK, generator=gen).to(torch.bfloat16)
+    v = torch.randn(B, S, H, DV, generator=gen).to(torch.bfloat16)
+    beta = torch.randn(B, S, H, generator=gen).to(torch.bfloat16)
+    gk = torch.randn(B, S, H, DK, generator=gen, dtype=torch.float32)
+    A = torch.randn(B, S, H, BS, generator=gen).to(torch.bfloat16)
+
+    w, u, kg = fla_wy_fast_fwd(k.npu(), v.npu(), beta.npu(), gk.npu(), A.npu())
+    torch.npu.synchronize()
+    assert w.shape == (B, S, H, DK) and u.shape == (B, S, H, DV)
+    assert kg.shape == (B, S, H, DK)
+    for name, out in (("w", w), ("u", u), ("kg", kg)):
+        assert torch.isfinite(out.float()).all().item(), f"{name} contains NaN/Inf"
+    A0 = A[0, :BS, 0, :].float()
+    b0 = beta[0, :BS, 0].float()[:, None]
+    u0 = A0 @ (b0 * v[0, :BS, 0, :].float())
+    du = (u[0, :BS, 0, :].float().cpu() - u0).abs()
+    assert (du <= 2**-10 + 2**-6 * u0.abs()).all().item(), "u smoke precision fail"
+    w0 = A0 @ (b0 * k[0, :BS, 0, :].float() * torch.exp2(gk[0, :BS, 0, :]))
+    dw = (w[0, :BS, 0, :].float().cpu() - w0).abs()
+    assert (dw <= 2**-10 + 2**-6 * w0.abs()).all().item(), "w smoke precision fail"
+
+    kf = torch.randn(B, S, H, DK, generator=gen, dtype=torch.float32)
+    vf = torch.randn(B, S, H, DV, generator=gen, dtype=torch.float32)
+    betaf = torch.randn(B, S, H, generator=gen, dtype=torch.float32)
+    gkf = torch.randn(B, S, H, DK, generator=gen, dtype=torch.float32)
+    Af = torch.randn(B, S, H, BS, generator=gen, dtype=torch.float32)
+    dwf = torch.randn(B, S, H, DK, generator=gen, dtype=torch.float32)
+    duf = torch.randn(B, S, H, DV, generator=gen, dtype=torch.float32)
+    dkf = torch.randn(B, S, H, DK, generator=gen, dtype=torch.float32)
+    dgf = torch.randn(B, S, H, DK, generator=gen, dtype=torch.float32)
+    dA, dk2, dv, dbeta, dg2 = fla_wy_fast_bwd(
+        kf.npu(),
+        vf.npu(),
+        betaf.npu(),
+        gkf.npu(),
+        Af.npu(),
+        dwf.npu(),
+        duf.npu(),
+        dkf.npu(),
+        dgf.npu(),
+    )
+    torch.npu.synchronize()
+    assert dA.shape == (B, S, H, BS) and dk2.shape == (B, S, H, DK)
+    assert dv.shape == (B, S, H, DV) and dbeta.shape == (B, S, H)
+    assert dg2.shape == (B, S, H, DK)
+    for name, out in (("dA", dA), ("dk2", dk2), ("dv", dv), ("dbeta", dbeta), ("dg2", dg2)):
+        assert torch.isfinite(out).all().item(), f"{name} contains NaN/Inf"
+    dv0 = (Af[0, :BS, 0, :].T @ duf[0, :BS, 0, :]) * betaf[0, :BS, 0][:, None]
+    ddv = (dv[0, :BS, 0, :].cpu() - dv0).abs()
+    assert (ddv <= 2**-16 + 2**-10 * dv0.abs()).all().item(), "dv smoke precision fail"
+
+    print(f"[SMOKE_PASS] fla_wy_fast fwd+bwd B={B} S={S} H={H} DK={DK} DV={DV}")
+    print("Kernel Output Match!")

@@ -265,13 +265,12 @@ if __name__ == "__main__":
         e_math = (y - g32.float()).abs().max().item()
         e_up = (gup.float() - g32.float()).abs().max().item()
         e_duel = (y - gup.float()).abs().max().item()
-        print(f"  {name}: ours-vs-fp32math={e_math:.4g} "
-              f"upstream-vs-fp32math={e_up:.4g} ours-vs-upstream={e_duel:.4g}")
+        print(f"  {name}: ours-vs-fp32math={e_math:.4g} upstream-vs-fp32math={e_up:.4g} ours-vs-upstream={e_duel:.4g}")
         # the native fp32 path must be no further from fp32 math than the
         # upstream dtype path is (higher-precision semantics retained)
         assert e_math <= e_up + 1e-6, (
-            f"{name}: native fp32 path drifted further from fp32 math "
-            f"({e_math:.4g}) than the upstream dtype path ({e_up:.4g})")
+            f"{name}: native fp32 path drifted further from fp32 math ({e_math:.4g}) than the upstream dtype path ({e_up:.4g})"
+        )
     print("Test pass! fwd dtype semantics: native fp32 >= upstream precision")
 
     print("Kernel Output Match!")
