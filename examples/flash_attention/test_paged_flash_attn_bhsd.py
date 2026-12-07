@@ -36,31 +36,38 @@ def test_paged_flash_attn_bhsd_accuracy() -> None:
     block_size = 128
 
     # gen_cache and the kernel place their tensors on the device of their inputs,
-    # which is how the example reaches the NPU from its own main().
+    # which is how the example reaches the NPU from its own main(). Restoring the
+    # default afterwards keeps that choice from reaching whatever else shares the
+    # process: a test that keeps one of its own tensors on the host would
+    # otherwise build the rest on the accelerator and compare across devices.
+    previous = torch.get_default_device()
     torch.set_default_device("npu")
-    torch.manual_seed(0)
+    try:
+        torch.manual_seed(0)
 
-    query = torch.randn((batch, heads, seq_len, dim), dtype=torch.float16)
-    key = torch.randn((batch, heads, seq_len, dim), dtype=torch.float16)
-    value = torch.randn((batch, heads, seq_len, dim), dtype=torch.float16)
+        query = torch.randn((batch, heads, seq_len, dim), dtype=torch.float16)
+        key = torch.randn((batch, heads, seq_len, dim), dtype=torch.float16)
+        value = torch.randn((batch, heads, seq_len, dim), dtype=torch.float16)
 
-    table_blocks = example.ceildiv(seq_len, block_size)
-    block_table = torch.zeros((batch, table_blocks), dtype=torch.int32)
-    key_cache = example.gen_cache(key, block_table, block_size)
-    value_cache = example.gen_cache(value, block_table, block_size)
+        table_blocks = example.ceildiv(seq_len, block_size)
+        block_table = torch.zeros((batch, table_blocks), dtype=torch.int32)
+        key_cache = example.gen_cache(key, block_table, block_size)
+        value_cache = example.gen_cache(value, block_table, block_size)
 
-    kernel = example.paged_flash_attention_fwd(
-        batch,
-        heads,
-        seq_len,
-        dim,
-        key_cache.shape[0],
-        table_blocks,
-        block_size=block_size,
-    )
+        kernel = example.paged_flash_attention_fwd(
+            batch,
+            heads,
+            seq_len,
+            dim,
+            key_cache.shape[0],
+            table_blocks,
+            block_size=block_size,
+        )
 
-    actual = kernel(query, key_cache, value_cache, block_table)
-    expected = example.ref_program(query, key_cache, value_cache, block_table)
-    torch.npu.synchronize()
+        actual = kernel(query, key_cache, value_cache, block_table)
+        expected = example.ref_program(query, key_cache, value_cache, block_table)
+        torch.npu.synchronize()
+    finally:
+        torch.set_default_device(previous)
 
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
