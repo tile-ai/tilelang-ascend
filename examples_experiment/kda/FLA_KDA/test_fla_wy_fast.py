@@ -176,10 +176,8 @@ def check_output(name, out, ref, atol, rtol, max_abs_limit, required_ratio):
     print(f"Test pass! {name}: matched_ratio={ratio:.4f} max_abs={max_abs:.3e}")
 
 
-if __name__ == "__main__":
-    tilelang.cache.clear_cache()
-    torch.manual_seed(0)
-
+def test_fla_wy_fast_l0_l1():
+    """L0 minimal gates + L1 benchmark shapes, fwd and bwd."""
     # Representative configs: L0 minimal gates + L1 benchmark shapes
     test_configs = [
         ("l0_fwd_min", "fwd", (1, 128, 2, 64, 64), 1001, "L0"),
@@ -218,6 +216,9 @@ if __name__ == "__main__":
             check_output("dbeta", dbeta, gdbeta, atol, rtol, max_abs_limit, required_ratio)
             check_output("dg2", dg2, gdg2, atol, rtol, max_abs_limit, required_ratio)
 
+
+def test_fla_wy_fast_fwd_coverage():
+    """Fwd shape coverage, unsupported-DK rejection, dtype-semantics duel."""
     # ========================================================================
     # fwd coverage (review fix): shape/tiling edges + dtype-semantics duel
     # ========================================================================
@@ -273,4 +274,10 @@ if __name__ == "__main__":
         )
     print("Test pass! fwd dtype semantics: native fp32 >= upstream precision")
 
+
+if __name__ == "__main__":
+    tilelang.cache.clear_cache()
+    torch.manual_seed(0)
+    test_fla_wy_fast_l0_l1()
+    test_fla_wy_fast_fwd_coverage()
     print("Kernel Output Match!")
