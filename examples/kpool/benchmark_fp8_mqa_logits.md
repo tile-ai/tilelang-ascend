@@ -60,14 +60,17 @@ page table backing every page (the pattern used by the upstream tests).
 
 | R (rows) | max_num_pools | grid (blocks) | pages/block | kernel-only (us) | ns / pool-row |
 |----------|---------------|---------------|-------------|------------------|---------------|
-| 2 | 128 | 4 | 1 | 8.9 | 34.8 |
-| 8 | 1,024 | 16 | 8 | 28.3 | 3.5 |
-| 4 | 32,768 | 256 | 8 | 283.5 | 2.2 |
-| 32 | 32,768 | 2,048 | 8 | 2,166.6 | 2.1 |
+| 2 | 128 | 4 | 1 | 8.8 | 34.4 |
+| 8 | 1,024 | 16 | 8 | 25.4 | 3.1 |
+| 4 | 32,768 | 256 | 8 | 243.1 | 1.85 |
+| 32 | 32,768 | 2,048 | 8 | 1,868.7 | 1.78 |
 
-The current numbers include the fast-path mask and bit-sign decode (§8); they
-are 14.2% (R=4) and 15.3% (R=32) faster than the pre-optimization values
-(330.5 / 2,557.5 us). The R=2/R=8 rows were re-measured on the same build.
+The current numbers include the fast-path mask, bit-sign decode and int16-lane
+decode (§8). Against the immediately previous build (283.5 / 2,166.6 us) the
+int16 decode is 14.2% (R=4) and 13.7% (R=32) faster; against the original
+pre-optimization baseline (330.5 / 2,557.5 us) the kernel as a whole is 26.4%
+and 26.9% faster. All four rows were re-measured on the same build; run-to-run
+variance is below 1.5%.
 
 ## 5. Performance Analysis
 
@@ -83,17 +86,19 @@ msprof (`op`, R=4 / 32,768 pools, **pre-optimization baseline**: Task Duration
 
 - The AIV is busy ~94% of the block duration on the baseline; scalar and vector
   are both well above 50%, so the kernel is instruction-issue bound, not memory
-  bound. At the current 283.5 us, effective bandwidth is roughly
-  120 MB / 283.5 us ~ 423 GB/s, about 35% of the 1.2 TB/s HBM peak.
+  bound. At the current 243.1 us, effective bandwidth is roughly
+  120 MB / 243.1 us ~ 494 GB/s, about 41% of the 1.2 TB/s HBM peak.
 - The E4M3 bit-level decode is the largest single cost: replacing it with a
-  trivial cast drops the baseline R=4 / 32,768 pools from 330 us to 232 us,
-  i.e. the decode chain is ~30% of the kernel.  After the fast-path mask and
-  bit-sign decode the kernel is 283.5 us, with the decode chain still the
-  largest single cost.  The Cube is nearly idle (cube 1.8%, MTE 6.7%, FIX 5.4%
-  of the AIC time) because one 64x32x128 GEMM per page is tiny.
+  trivial cast drops the pre-optimization R=4 / 32,768 pools from 330 us to
+  232 us, i.e. the int32 decode chain was ~30% of the kernel.  The int16 decode
+  (§8) then removes 14.2% of the kernel time, consistent with halving the
+  element width of most decode instructions.  The remaining decode share has
+  not been re-profiled this round.  The Cube is nearly idle (cube 1.8%,
+  MTE 6.7%, FIX 5.4% of the AIC time) because one 64x32x128 GEMM per page is
+  tiny.
 - Batching pages is what removed the per-block overhead: at one page per block
   the same kernel takes 543 us; at 8 pages per block the baseline was 330 us
-  and the current build is 283.5 us.  Larger batches are capped by the
+  and the current build is 243.1 us.  Larger batches are capped by the
   cross-core flag counter (16 pages hang, 8 are safe).
 
 ## 6. End-to-end (host adapter included, wall clock)
@@ -135,7 +140,25 @@ documented tolerance regime.
   R=4 / 32,768 pools.
 - The E4M3 sign is applied by setting the FP32 sign bit instead of a sign
   multiply, saving one vector op and 16 KB of UB.
-- Decode double buffering via `T.Pipelined` is currently blocked by a codegen
-  limitation: the pipelined body re-emits the `T.reinterpretcast` locals
-  (`dfnorm` / `dmag` / `dfval`) and fails to compile at `pages_per_block > 1`.
-  Manual double buffering (`AUTO_SYNC=False` + manual flags) remains future work.
+- The E4M3 decode now assembles the BF16 bit pattern of each key directly in
+  int16 lanes: the normal magnitude is `(nos << 4) + 0x3C00`, the subnormal
+  `m3 * 2^-9` goes through fp32, and the two are merged with an
+  arithmetic-shift mask (`(nos - 8) >> 15`) instead of a compare/select.  That
+  is 17 vector ops (15 on 8 KB int16 tiles, 2 on 16 KB fp32 tiles) instead of
+  19 int32 ops on 16 KB tiles, and it is bit-identical to the int32 chain.
+  Measured: 283.5 -> 243.1 us (R=4) and 2,166.6 -> 1,868.7 us (R=32).
+  Toolchain facts behind the shape of the chain: `Compare`/`Select` only take
+  half/float (int32 only for `EQ`), so int16 compare/select does not compile;
+  `Cast` has no `int16 <- uint8` or `bfloat16 <- int16` (both go through fp16 /
+  fp32); and the natural int16 `Or` produces wrong data on device, so the sign
+  bit is merged with `Add`.
+- The final magnitude is written through the int16 view of `key_ub`.  The auto
+  sync pass pairs buffers by physical address and cannot see that alias, so the
+  V -> MTE3 hand-off before the `workspace_keys` copy is issued explicitly
+  (`T.set_flag("v", "mte3", 0)` / `T.wait_flag`, event id 0 is never handed out
+  by the auto pass, which cycles 1..7).
+- Decode double buffering via `T.Pipelined`: the earlier redefinition failure
+  came from the `T.reinterpretcast` locals inside the pipelined body.  With the
+  aliases hoisted out of the loop, a 4-page `T.Pipelined(num_stages=2)` probe
+  compiles and is bit-exact on device; integrating it into the kernel (and the
+  manual-buffer fallback with `AUTO_SYNC=False`) remains future work.

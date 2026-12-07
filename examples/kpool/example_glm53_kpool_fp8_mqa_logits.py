@@ -34,6 +34,14 @@ Device-side notes:
     and one static-extent write.  Batching pages keeps the per-block query
     load, page-table metadata and cross-core handshake out of the per-page
     critical path.
+  - The E4M3 decode assembles the BF16 bit pattern of each key directly in int16
+    lanes: the normal magnitude is shift / add, the subnormal (fp32, since
+    int16 -> bf16 and bf16 arithmetic are unavailable) case is merged with an
+    arithmetic-shift mask instead of a compare/select (AscendC Compare/Select
+    only take half/float here), then the sign bit is added: 17 vector ops
+    instead of 19 int32 ops, 15 of them on 8 KB instead of 16 KB tiles.  The
+    decoded keys are bit-identical to the former int32 chain, so the precision
+    contract is unchanged.
   - The Cube/Vector exchange runs through explicit ``workspace_keys`` /
     ``workspace_scores`` GM buffers (one producer/consumer pair each), which
     the auto cross-core sync can pair 1:1.  This follows
@@ -63,16 +71,18 @@ GLM53_INDEX_HEADS = 32
 GLM53_PAGE_SIZE = 64
 E4M3_MAX = 448.0
 
-# E4M3 lane layout: sign(1) | exp(4) | mantissa(3). Decoding rebuilds the FP32
-# bit pattern from those fields, so every shift/bias below is named.
-E4M3_SIGN_SHIFT = 7
-E4M3_EXP_SHIFT = 3
-E4M3_EXP_BITS = 4
-E4M3_EXP_BIAS_GAP = 120  # fp32 exponent bias (127) - E4M3 exponent bias (7)
-FP32_EXP_SHIFT = 23
-E4M3_MANT_TO_FP32_SHIFT = 20  # fp32 mantissa bits (23) - E4M3 mantissa bits (3)
+# E4M3 lane layout: sign(1) | exp(4) | mantissa(3).  The decode assembles the BF16
+# bit pattern of the key directly in int16 lanes (bf16: sign(1) | exp(8) | mant(7)),
+# so every shift / mask / bias below is named.
+E4M3_EXP_BIAS_GAP = 120  # fp32/bf16 exponent bias (127) - E4M3 exponent bias (7)
 E4M3_SUBNORMAL_SCALE = 2.0**-9  # subnormal code step (2^-9)
-FP32_SIGN_SHIFT = 31
+E4M3_TO_BF16_SHIFT = 4  # sign-free byte << 4: exponent -> bf16 bits 10..7, mantissa -> 6..4
+BF16_EXP_BIAS_BITS = E4M3_EXP_BIAS_GAP << 7  # 0x3C00: bias 120 inside the bf16 exponent field
+E4M3_NO_SIGN_MASK = 0x7F  # drops the sign bit
+E4M3_SIGN_MASK = 0x80  # sign bit inside the raw byte
+BF16_SIGN_SHIFT = 8  # byte bit 7 -> bf16 bit 15
+E4M3_SUBNORMAL_CODE_LIMIT = 8  # sign-free byte < 8 <=> exponent field is zero (subnormal)
+E4M3_MANT_MASK = 0x07  # mantissa field of the raw byte
 
 # One tile = one cache page (64 pools).
 POOL_TILE = GLM53_PAGE_SIZE
@@ -188,19 +198,27 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             mask2d = T.alloc_ub((half, num_heads), "float32")
             mask_ub = T.alloc_ub((half,), "float32")
 
-            # E4M3 decode temporaries (this half).
-            df16 = T.alloc_ub((half, head_dim), "float16")
-            dbits = T.alloc_ub((half, head_dim), "int32")
-            dsign = T.alloc_ub((half, head_dim), "int32")
-            dtmp = T.alloc_ub((half, head_dim), "int32")
-            de4 = T.alloc_ub((half, head_dim), "int32")
-            dm3 = T.alloc_ub((half, head_dim), "int32")
-            dmag = T.alloc_ub((half, head_dim), "int32")
-            dfnorm = T.alloc_ub((half, head_dim), "float32")
-            dfsub = T.alloc_ub((half, head_dim), "float32")
-            dfmag = T.alloc_ub((half, head_dim), "float32")
-            dmask = T.alloc_ub((half, head_dim), "uint8")
-            dfval = T.alloc_ub((half, head_dim), "float32")
+            # E4M3 decode temporaries (this half).  ``dman_i16`` and ``key_ub_i16`` are
+            # int16 views of bf16 buffers (type aliases, no data movement).
+            dbyte_f = T.alloc_ub((half, head_dim), "float16")
+            dbyte = T.alloc_ub((half, head_dim), "int16")  # raw byte value
+            dmag = T.alloc_ub((half, head_dim), "int16")  # magnitude bits (bf16 layout)
+            dnos = T.alloc_ub((half, head_dim), "int16")  # byte without the sign bit
+            dman = T.alloc_ub((half, head_dim), "int16")  # mantissa (0..7), then the merge diff
+            dtmp = T.alloc_ub((half, head_dim), "int16")  # subnormal mask, then the sign bits
+            dman_f = T.alloc_ub((half, head_dim), "float32")  # subnormal magnitude
+            dman_bf = T.alloc_ub((half, head_dim), "bfloat16")
+            dman_i16 = T.alloc_ub((half, head_dim), "int16")  # int16 view of dman_bf
+            key_ub_i16 = T.alloc_ub((half, head_dim), "int16")  # int16 view of key_ub
+            # Bitwise AND has no scalar form on this target: constant masks, filled once.
+            c_nos = T.alloc_ub((half, head_dim), "int16")
+            c_man = T.alloc_ub((half, head_dim), "int16")
+            c_sgn = T.alloc_ub((half, head_dim), "int16")
+            T.tile.fill(c_nos, T.int16(E4M3_NO_SIGN_MASK))
+            T.tile.fill(c_man, T.int16(E4M3_MANT_MASK))
+            T.tile.fill(c_sgn, T.int16(E4M3_SIGN_MASK))
+            T.reinterpretcast(dman_i16, dman_bf, "int16_t")
+            T.reinterpretcast(key_ub_i16, key_ub, "int16_t")
 
             # Per-row metadata: one scalar GM read each for the whole block.
             tr = T.alloc_var("int32")
@@ -221,29 +239,39 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                 T.copy(k_cache[blk, v0 : v0 + half, 0:head_dim], key_u8)
                 T.copy(scale_cache[blk, v0 : v0 + half], sc_ub)
 
-                # E4M3 bytes -> BF16 (same bit-level chain as the compressor).
-                T.tile.cast(df16, key_u8, "CAST_NONE", half_elems)
-                T.tile.cast(dbits, df16, "CAST_RINT", half_elems)
-                T.tile.bitwise_rshift(dsign, dbits, E4M3_SIGN_SHIFT)
-                T.tile.bitwise_rshift(dtmp, dbits, E4M3_EXP_SHIFT)
-                T.tile.bitwise_lshift(de4, dsign, E4M3_EXP_BITS)
-                T.tile.sub(de4, dtmp, de4)
-                T.tile.bitwise_lshift(dtmp, dtmp, E4M3_EXP_SHIFT)
-                T.tile.sub(dm3, dbits, dtmp)
-                T.tile.add(dmag, de4, E4M3_EXP_BIAS_GAP)
-                T.tile.bitwise_lshift(dmag, dmag, FP32_EXP_SHIFT)
-                T.tile.bitwise_lshift(dtmp, dm3, E4M3_MANT_TO_FP32_SHIFT)
-                T.tile.add(dmag, dmag, dtmp)
-                T.reinterpretcast(dfnorm, dmag, "float")
-                T.tile.cast(dfsub, dm3, "CAST_RINT", half_elems)
-                T.tile.mul(dfsub, dfsub, E4M3_SUBNORMAL_SCALE)
-                T.tile.compare(dmask, de4, T.int32(0), "EQ")
-                T.tile.select(dfmag, dmask, dfsub, dfnorm, "VSEL_TENSOR_TENSOR_MODE")
-                T.tile.bitwise_lshift(dsign, dsign, FP32_SIGN_SHIFT)
-                T.reinterpretcast(dmag, dfmag, "int32_t")
-                T.tile.add(dmag, dmag, dsign)
-                T.reinterpretcast(dfval, dmag, "float")
-                T.tile.cast(key_ub, dfval, "CAST_RINT", half_elems)
+                # E4M3 bytes -> BF16 bits assembled in int16 lanes: 17 vector ops (15 on
+                # 8 KB int16/f16 tiles, 2 on 16 KB fp32 tiles) instead of 19 int32 ops
+                # on 16 KB tiles; the decoded keys are bit-identical.
+                # Normal (e4 >= 1): mag = (nos << 4) + 0x3C00, i.e. exponent 120 + e4
+                # and mantissa m3 << 4.  Subnormal (e4 == 0, i.e. the sign-free byte is
+                # < 8): m3 * 2^-9 through fp32 (int16 -> bf16 and bf16 arithmetic are
+                # unavailable here).  Compare/Select only take half/float, so the merge
+                # uses an arithmetic-shift mask: (nos - 8) >> 15 is -1 exactly on
+                # subnormal codes, and `mag += (m - mag) & mask` picks the subnormal.
+                # The sign bit is added afterwards so negative subnormals keep it.
+                T.tile.cast(dbyte_f, key_u8, "CAST_NONE", half_elems)  # u8 -> f16 (value)
+                T.tile.cast(dbyte, dbyte_f, "CAST_RINT", half_elems)  # f16 -> i16 (value)
+                T.tile.bitwise_and(dnos, dbyte, c_nos)
+                T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
+                T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
+                T.tile.bitwise_and(dman, dnos, c_man)
+                T.tile.cast(dman_f, dman, "CAST_NONE", half_elems)  # i16 -> f32 (value)
+                T.tile.mul(dman_f, dman_f, E4M3_SUBNORMAL_SCALE)
+                T.tile.cast(dman_bf, dman_f, "CAST_RINT", half_elems)  # f32 -> bf16
+                T.tile.add(dtmp, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
+                T.tile.bitwise_rshift(dtmp, dtmp, 15)  # arithmetic: -1 on subnormals, 0 else
+                T.tile.sub(dman, dman_i16, dmag)  # dman is free after the fp32 cast
+                T.tile.bitwise_and(dman, dman, dtmp)
+                T.tile.add(dmag, dmag, dman)
+                T.tile.bitwise_and(dtmp, dbyte, c_sgn)
+                T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
+                T.tile.add(key_ub_i16, dmag, dtmp)
+                # ``key_ub`` is written through the int16 alias, which the auto sync pass
+                # cannot tie to the bf16 buffer (it pairs buffers by physical address), so
+                # the V -> MTE3 hand-off for the copy below is issued explicitly.  Event
+                # id 0 is never handed out by the auto sync pass (it cycles 1..7).
+                T.set_flag("v", "mte3", 0)
+                T.wait_flag("v", "mte3", 0)
                 T.copy(key_ub, workspace_keys[cid, k * tile_pools + v0 : k * tile_pools + v0 + half, 0:head_dim])
 
             # 2. Cube: scores = keys @ query^T, one GEMM per page.
