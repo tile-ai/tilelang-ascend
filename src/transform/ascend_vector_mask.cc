@@ -232,7 +232,8 @@ PrimExpr SelectedCallView::mask_hi() const {
 
 bool UseCompilerManagedVectorMask(const Target &target,
                                   const std::string &platform) {
-  if (!target.defined() || (platform != "A2" && platform != "A3")) {
+  if (!target.defined() ||
+      (platform != "A2" && platform != "A3" && platform != "M300")) {
     return false;
   }
   Optional<ObjectRef> model = target->attrs.Get("model");

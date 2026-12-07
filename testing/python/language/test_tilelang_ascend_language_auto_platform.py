@@ -26,6 +26,7 @@ def test_determine_platform_explicit():
     assert determine_platform("A2") == "A2"
     assert determine_platform("A3") == "A3"
     assert determine_platform("A5") == "A5"
+    assert determine_platform("M300") == "M300"
 
 
 def test_determine_platform_env(monkeypatch):
@@ -33,11 +34,18 @@ def test_determine_platform_env(monkeypatch):
     assert determine_platform("auto") == "A2"
     monkeypatch.setenv("TL_PLATFORM", "A5")
     assert determine_platform("auto") == "A5"
+    monkeypatch.setenv("TL_PLATFORM", "M300")
+    assert determine_platform("auto") == "M300"
 
 
 def test_determine_platform_auto_910B(monkeypatch):
     _mock_acl(monkeypatch, soc_name="Ascend910B")
     assert determine_platform("auto") == "A2"
+
+
+def test_determine_platform_auto_310B(monkeypatch):
+    _mock_acl(monkeypatch, soc_name="Ascend310B1")
+    assert determine_platform("auto") == "M300"
 
 
 def test_determine_platform_auto_910C(monkeypatch):
@@ -53,11 +61,18 @@ def test_determine_platform_auto_950D(monkeypatch):
 def test_determine_platform_auto_unknown_device(monkeypatch):
     _mock_acl(monkeypatch, soc_name="AscendUnknown")
     assert determine_platform("auto") == "A3"
+    _mock_acl(monkeypatch, soc_name="Ascend310B4")
+    assert determine_platform("auto") == "A3"
 
 
 def test_determine_platform_auto_910B_torch_fallback(monkeypatch):
     _mock_torch_fallback(monkeypatch, device_name="Ascend910B")
     assert determine_platform("auto") == "A2"
+
+
+def test_determine_platform_auto_310B_torch_fallback(monkeypatch):
+    _mock_torch_fallback(monkeypatch, device_name="Ascend310B1")
+    assert determine_platform("auto") == "M300"
 
 
 def test_determine_platform_auto_950D_torch_fallback(monkeypatch):

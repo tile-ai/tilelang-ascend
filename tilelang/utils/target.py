@@ -110,7 +110,7 @@ def determine_target(target: str | Target | Literal["auto"] = "auto", return_obj
 
 def determine_platform(platform: str = "auto") -> str:
     """
-    Determine the appropriate platform for compilation (e.g., "A3", "A2").
+    Determine the appropriate platform for compilation (e.g., "A3", "A2", "A5", "M300").
 
     Args:
         platform (str): User-specified platform.
@@ -119,7 +119,7 @@ def determine_platform(platform: str = "auto") -> str:
             - If a string, it is directly validated.
 
     Returns:
-        str: The selected platform ("A3", "A2", etc.).
+        str: The selected platform ("A3", "A2", "A5", "M300", etc.).
     """
     if platform != "auto":
         return platform
@@ -144,6 +144,8 @@ def determine_platform(platform: str = "auto") -> str:
 
     if "910B" in name:
         return "A2"
+    elif "310B1" in name:
+        return "M300"
     elif "910_93" in name or "910C" in name:
         return "A3"
     elif "950" in name or "910_95" in name:

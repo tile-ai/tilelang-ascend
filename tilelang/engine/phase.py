@@ -98,7 +98,7 @@ def OptimizeForTarget(mod: IRModule, target: Target, platform: str) -> IRModule:
     from tilelang.utils.target import check_npu_availability
 
     pass_ctx = tilelang.transform.get_pass_context()
-    managed_vector_mask = target.model in {"ascendc", "auto"} and platform in {"A2", "A3"}
+    managed_vector_mask = target.model in {"ascendc", "auto"} and platform in {"A2", "A3", "M300"}
     mod = tir.transform.PlanAndUpdateBufferAllocationLocation()(mod)
     mod = tilelang.transform.CrossCorePipeline()(mod)
     mod = tilelang.transform.CombineCV()(mod)
