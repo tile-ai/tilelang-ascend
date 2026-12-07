@@ -65,7 +65,8 @@ logits[r,p] = sum_h relu( dot(q[r,h,:], decode(k_cache[blk, off, :])) * scale_ca
 当前数字包含 fast-path mask、bit-sign 解码与 int16 lane 解码（§8）。相对
 上一构建（283.5 / 2,166.6 us），int16 解码分别快 14.2%（R=4）和 13.7%
 （R=32）；相对最初优化前基线（330.5 / 2,557.5 us），整个 kernel 累计快
-26.4% 和 26.9%。四行均在同一构建上重测，同构建多次测量差异小于 1.5%。
+26.4% 和 26.9%。四行均在同一构建上重测，同构建多次测量差异小于 2%
+（R=32 两次测量为 1,838.2 与 1,868.7 us）。
 
 ## 5. 性能分析
 
@@ -137,7 +138,8 @@ no-launch 路径与负向参数校验。测试数据使用非负头权重（gate
 - 最终幅度是通过 `key_ub` 的 int16 视图写入的。自动同步 pass 按物理地址
   配对 buffer，看不到该别名，因此 `workspace_keys` 拷贝前的 V → MTE3
   交接用显式 flag 完成（`T.set_flag("v", "mte3", 0)` / `T.wait_flag`；
-  事件 id 0 不会被自动 pass 使用，它只在 1..7 之间循环）。
+  事件 id 按管道对独立计数，本 kernel 的自动同步没有发出 V → MTE3 flag，
+  因此该管道对的 id 0 空闲）。
 - `T.Pipelined` 解码双缓冲：此前的 redefinition 失败来自流水循环体内的
   `T.reinterpretcast` 局部声明。把别名提到循环外后，4 页
   `T.Pipelined(num_stages=2)` 探针已能编译并在真机逐位正确；把它集成进

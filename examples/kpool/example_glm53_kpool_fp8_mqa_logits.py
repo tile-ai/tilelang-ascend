@@ -268,8 +268,9 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                 T.tile.add(key_ub_i16, dmag, dtmp)
                 # ``key_ub`` is written through the int16 alias, which the auto sync pass
                 # cannot tie to the bf16 buffer (it pairs buffers by physical address), so
-                # the V -> MTE3 hand-off for the copy below is issued explicitly.  Event
-                # id 0 is never handed out by the auto sync pass (it cycles 1..7).
+                # the V -> MTE3 hand-off for the copy below is issued explicitly.  Event ids
+                # are scoped per pipe pair, and the auto pass emits no V -> MTE3 flag in
+                # this kernel, so id 0 of that pair is free.
                 T.set_flag("v", "mte3", 0)
                 T.wait_flag("v", "mte3", 0)
                 T.copy(key_ub, workspace_keys[cid, k * tile_pools + v0 : k * tile_pools + v0 + half, 0:head_dim])

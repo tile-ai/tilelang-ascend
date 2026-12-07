@@ -70,7 +70,7 @@ decode (§8). Against the immediately previous build (283.5 / 2,166.6 us) the
 int16 decode is 14.2% (R=4) and 13.7% (R=32) faster; against the original
 pre-optimization baseline (330.5 / 2,557.5 us) the kernel as a whole is 26.4%
 and 26.9% faster. All four rows were re-measured on the same build; run-to-run
-variance is below 1.5%.
+variance is below 2% (R=32 measured 1,838.2 ~ 1,868.7 us across runs).
 
 ## 5. Performance Analysis
 
@@ -155,8 +155,9 @@ documented tolerance regime.
 - The final magnitude is written through the int16 view of `key_ub`.  The auto
   sync pass pairs buffers by physical address and cannot see that alias, so the
   V -> MTE3 hand-off before the `workspace_keys` copy is issued explicitly
-  (`T.set_flag("v", "mte3", 0)` / `T.wait_flag`, event id 0 is never handed out
-  by the auto pass, which cycles 1..7).
+  (`T.set_flag("v", "mte3", 0)` / `T.wait_flag`; event ids are scoped per pipe
+  pair, and the auto pass emits no V -> MTE3 flag in this kernel, so id 0 of
+  that pair is free).
 - Decode double buffering via `T.Pipelined`: the earlier redefinition failure
   came from the `T.reinterpretcast` locals inside the pipelined body.  With the
   aliases hoisted out of the loop, a 4-page `T.Pipelined(num_stages=2)` probe
