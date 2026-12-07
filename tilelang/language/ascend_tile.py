@@ -81,6 +81,24 @@ def _handle_buffer_region(br: BufferRegion, mask):
     return bf.access_ptr(mask, offset=offset, extent=size_extent), extent
 
 
+def _scalar_load_offset(load: BufferLoad) -> PrimExpr:
+    """Resolve a scalar BufferLoad into its logical element offset.
+
+    A multi-dimensional element access such as ``s_ub[1, 3]`` must address the
+    requested element; forwarding only the first index would silently read
+    ``s_ub.flatten()[1]``.
+
+    Only the dense row-major offset is resolved here. The *physical* layout is
+    not known at frontend time: a ``T.alloc_shared`` buffer is only inferred as
+    UB/L1 by AscendInferBufferScope afterwards, and ``shared.ub`` rows are then
+    padded to a 32-byte boundary by Flatten2DBuffer. The backends' codegen
+    upgrades this dense offset against the final storage scope and the padded
+    shape recorded in ``kLogicBufferShapes`` -- the same address rule the write
+    side (DMA copy) applies -- so both ends agree after layout determination.
+    """
+    return load.buffer.offset_of(load.indices)[0]
+
+
 def _is_const_one(val) -> bool:
     """Check if a value is constant 1 (int or IntImm)."""
     if isinstance(val, (int, float)):
@@ -353,11 +371,25 @@ def fill(buffer: Buffer | BufferRegion, value: PrimExpr):
     """Fill a buffer or buffer region with a specified value.
 
     Args:
-        buffer: Either a TVM buffer or buffer region to be filled
-        value: The value to fill the buffer with
+        buffer: Either a TVM buffer or buffer region to be filled.
+        value: The value to fill the buffer with.  Can be a Python scalar
+               or PrimExpr.  When the value dtype differs from the buffer
+               dtype, the frontend automatically casts it without range
+               checks.  Out-of-range values may be silently truncated or
+               wrapped.
 
     Returns:
-        A TVM intrinsic call that performs the fill operation
+        A TVM intrinsic call that performs the fill operation.
+
+    Note:
+        On AscendC, dtype support: float16, float32, bfloat16,
+        int16, uint16, int32, uint32.  int8/uint8 are not supported.
+        On PTO, int8 and uint8 are additionally supported.
+        The buffer should reside in UB (Unified Buffer) memory.  A buffer
+        allocated by ``T.alloc_shared`` is supported only when memory planning
+        infers it as UB.  Buffer regions must be physically contiguous; 2D
+        column-offset slices are unsupported and may silently write incorrect
+        locations.
     """
     if isinstance(buffer, BufferRegion):
         buffer_ptr, buffer_extent = _handle_buffer_region(buffer, "w")
@@ -376,12 +408,11 @@ def fill(buffer: Buffer | BufferRegion, value: PrimExpr):
     )
 
 
-def clear(buffer: Buffer | tir.Var):
+def clear(buffer: Buffer | BufferRegion):
     """Clear a buffer or buffer region by filling with zeros.
 
     Args:
-        buffer: The buffer, buffer region, or variable to be cleared.
-                If a tir.Var is provided, it will be resolved automatically.
+        buffer: The buffer or buffer region to be cleared.
 
     Returns:
         A TVM intrinsic call that fills the buffer with zeros.
@@ -860,7 +891,6 @@ def select(
 
         src1_type = 0
         buffer_1 = src1.buffer
-        indices_1 = src1.indices
         return _call_intrin_with_optional_tmp(
             "select",
             [
@@ -869,7 +899,7 @@ def select(
                 src0_ptr,
                 src1_type,
                 buffer_1.access_ptr("r"),
-                indices_1[0],
+                _scalar_load_offset(src1),
                 selMode,
                 size_0,
             ],
@@ -1072,14 +1102,13 @@ def binary_op(
     assert size_0 == size_1, "size must be same"
     if isinstance(src1, BufferLoad):
         buffer_1 = src1.buffer
-        indices_1 = src1.indices
         return T.call_intrin(
             "handle",
             tir.op.Op.get(f"tl.ascend_{op}s"),
             dst_ptr,
             src0_ptr,
             buffer_1.access_ptr("r"),
-            indices_1[0],
+            _scalar_load_offset(src1),
             size_0,
         )
 
@@ -1100,6 +1129,13 @@ def binary_op(
             size_0,
         )
     else:
+        # Guard against dynamic (symbolic) shapes: only validate when both
+        # dst's element count and src1's capacity are statically known.
+        # Comparing a TIR expression against an int produces a symbolic
+        # expression that Python's assert cannot evaluate.
+        src1_shape_static = all(isinstance(d, (int, IntImm)) for d in src1.shape)
+        if isinstance(size_0, (int, IntImm)) and src1_shape_static:
+            assert size_0 <= math.prod(src1.shape), "src1 must have at least dst.size elements"
         return T.call_intrin(
             "handle",
             tir.op.Op.get(f"tl.ascend_{op}"),
@@ -1226,24 +1262,32 @@ def min(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion, src1: Buffer | 
     return binary_op(dst, src0, src1, "min")
 
 
-def bitwise_and(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion, src1: Buffer | BufferRegion | BufferLoad | PrimExpr):
+def bitwise_and(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion, src1: Buffer | BufferRegion):
     """Performs element-wise bitwise AND: dst = src0 & src1.
 
     Args:
         dst: The destination buffer.
         src0: The first source buffer.
-        src1: The second source operand (Buffer, BufferLoad, or Scalar).
+        src1: The second source operand. Scalar operands are currently unsupported.
+
+    Supported dtypes on A2/A3:
+        - Ascend C: int16, uint16.
+        - PTO: int8, uint8, int16, uint16.
     """
     return binary_op(dst, src0, src1, "bitwise_and")
 
 
-def bitwise_or(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion, src1: Buffer | BufferRegion | BufferLoad | PrimExpr):
+def bitwise_or(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion, src1: Buffer | BufferRegion):
     """Performs element-wise bitwise OR: dst = src0 | src1.
 
     Args:
         dst: The destination buffer.
         src0: The first source buffer.
-        src1: The second source operand (Buffer, BufferLoad, or Scalar).
+        src1: The second source operand. Scalar operands are currently unsupported.
+
+    Supported dtypes on A2/A3:
+        - Ascend C: uint8, int16, uint16.
+        - PTO: int8, uint8, int16, uint16.
     """
     return binary_op(dst, src0, src1, "bitwise_or")
 
@@ -1442,6 +1486,23 @@ def bitwise_not(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion):
     Args:
         dst: The destination buffer.
         src0: The source buffer.
+
+    Supported dtypes on A2/A3:
+        - Ascend C: int16, uint16.
+        - PTO: int8, uint8, int16, uint16.
+
+    Physically contiguous BufferRegion slice operands are supported
+    (full-width row ranges, single-row column ranges, and 1D ranges);
+    non-contiguous regions (e.g. multi-row column slices such as
+    buf[:, a:b]) are not.
+
+    Note (Ascend C): for a full 2-D tile, the current Ascend C implementation
+    requires each row's logical byte width to be a multiple of 32. For
+    int16/uint16 (2 bytes per element) this means the tile inner dim must be a
+    multiple of 16; a tile whose total byte size is 32-aligned but whose rows
+    are not (e.g. a (64, 100) int16 tile) may compile and run yet return
+    incorrect results. This is the current implementation's support scope,
+    not a hardware limitation.
     """
     return unary_op(dst, src0, "bitwise_not")
 
@@ -1575,33 +1636,90 @@ def mul_add_dst(
     )
 
 
-def bitwise_lshift(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion, scalarValue: PrimExpr):  # noqa: F821
+def bitwise_lshift(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion, scalarValue: Buffer | BufferRegion | PrimExpr):  # noqa: F821
     """Performs element-wise bitwise left shift: dst = src0 << scalarValue.
 
+    ``scalarValue`` may be either a scalar shift amount or a per-element
+    shift-amount buffer (or a contiguous region of one). The scalar form
+    lowers to ``TSHLS`` on the PTO backend and ``AscendC::ShiftLeft`` on the
+    AscendC backend. The tensor form (per-element shift amounts) lowers to
+    ``TSHL`` on the PTO backend and a device-side per-element loop on the
+    AscendC backend (A2/A3 has no native tensor ``ShiftLeft``). Both forms
+    support int16/uint16/int32/uint32.
+
     Args:
-        dst: The destination buffer.
-        src0: The source buffer.
-        scalarValue: The number of bits to shift (scalar).
+        dst: The destination buffer (UB).
+        src0: The source buffer (UB).
+        scalarValue: The number of bits to shift (scalar), or a per-element
+            shift-amount buffer / buffer region. The tensor form must share
+            ``src0``'s dtype and shape, and must also live in UB.
+
+    Note:
+        Shift amounts must be within ``[0, element-bit-width)`` for
+        well-defined results. The tensor form's per-element shift amounts are
+        runtime values: the compiler checks dtype and shape only, not the
+        value range, and negative or out-of-range (>= bit width) shift amounts
+        are not guaranteed to produce defined results.
     """
     if isinstance(dst, BufferRegion):
         dst_ptr, dst_extent = _handle_buffer_region(dst, "w")
-        size_2 = math.prod(dst_extent)
     else:
         dst_ptr = dst.access_ptr("w")
-        size_2 = math.prod(dst.shape)
+        dst_extent = dst.shape
 
     if isinstance(src0, BufferRegion):
         src0_ptr, src0_extent = _handle_buffer_region(src0, "r")
-        size_0 = math.prod(src0_extent)
     else:
         src0_ptr = src0.access_ptr("r")
-        size_0 = math.prod(src0.shape)
+        src0_extent = src0.shape
 
+    size_0 = math.prod(src0_extent)
+    size_2 = math.prod(dst_extent)
     assert size_0 == size_2, "size must be same"
+
+    if isinstance(scalarValue, (Buffer, BufferRegion)):
+        # Tensor (per-element) shift-amount path. Lowered to PTO TSHL or an
+        # AscendC device-side per-element implementation.
+        if isinstance(dst, BufferRegion):
+            _validate_binary_op_region(dst, "bitwise_lshift", "dst")
+        if isinstance(src0, BufferRegion):
+            _validate_binary_op_region(src0, "bitwise_lshift", "src0")
+        if isinstance(scalarValue, BufferRegion):
+            _validate_binary_op_region(scalarValue, "bitwise_lshift", "scalarValue")
+            shift_ptr, shift_extent = _handle_buffer_region(scalarValue, "r")
+        else:
+            shift_ptr = scalarValue.access_ptr("r")
+            shift_extent = scalarValue.shape
+
+        assert size_0 == math.prod(shift_extent), "size must be same"
+        if not (_shapes_equal(list(dst_extent), list(src0_extent)) and _shapes_equal(list(dst_extent), list(shift_extent))):
+            raise ValueError(
+                "T.tile.bitwise_lshift with a tensor shift amount requires dst, src0 and scalarValue to have identical shapes."
+            )
+        dst_dtype = DataType(_underlying_buffer(dst).dtype)
+        src0_dtype = DataType(_underlying_buffer(src0).dtype)
+        shift_dtype = DataType(_underlying_buffer(scalarValue).dtype)
+        if not (dst_dtype == src0_dtype == shift_dtype):
+            raise ValueError("T.tile.bitwise_lshift with a tensor shift amount requires dst, src0 and scalarValue to have the same dtype.")
+        if dst_dtype not in (DataType("int16"), DataType("uint16"), DataType("int32"), DataType("uint32")):
+            # Keep the tensor form consistent with the scalar form (AscendC
+            # ShiftLeft and PTO TSHLS): only 16/32-bit signed/unsigned integers.
+            # PTO TSHL itself also accepts int8/uint8, but the scalar form does
+            # not, so those are rejected here for API consistency.
+            raise ValueError(f"T.tile.bitwise_lshift supports int16/uint16/int32/uint32; got {dst_dtype}.")
+
+        return tir.call_intrin(
+            "handle",
+            tir.op.Op.get("tl.ascend_bitwise_lshift"),
+            dst_ptr,
+            src0_ptr,
+            shift_ptr,
+            size_0,
+        )
 
     return tir.call_intrin(
         "handle",
-        tir.op.Op.get("tl.ascend_bitwise_lshift"),
+        tir.op.Op.get("tl.ascend_bitwise_lshifts"),
         dst_ptr,
         src0_ptr,
         scalarValue,
@@ -1622,6 +1740,15 @@ def bitwise_rshift(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion, scal
         src0: The source buffer (UB), must have the same size and dtype as dst.
         scalarValue: The number of bits to shift (scalar).
     """
+    _supported = ("int16", "uint16", "int32", "uint32")
+    dst_dtype = _underlying_buffer(dst).dtype
+    src0_dtype = _underlying_buffer(src0).dtype
+    if dst_dtype not in _supported or src0_dtype not in _supported:
+        raise ValueError(
+            "tilelang.language.bitwise_rshift supports only int16, uint16, int32, "
+            f"uint32 data operands on Ascend A2/A3; got dst={dst_dtype}, src0={src0_dtype}."
+        )
+
     if isinstance(dst, BufferRegion):
         dst_ptr, dst_extent = _handle_buffer_region(dst, "w")
         size_2 = math.prod(dst_extent)
@@ -2099,14 +2226,13 @@ def compare(
 
     if isinstance(src1, BufferLoad):
         buffer_1 = src1.buffer
-        indices_1 = src1.indices
         return T.call_intrin(
             "handle",
             tir.op.Op.get("tl.ascend_compare_scalar"),
             dst_ptr,
             src0_ptr,
             buffer_1.access_ptr("r"),
-            indices_1[0],
+            _scalar_load_offset(src1),
             mode,
             dst_size,
         )
@@ -2329,11 +2455,28 @@ def bitwise_xor(
         tmp: Optional one-dimensional UB scratch buffer. When omitted, the
             framework allocates the workspace automatically.
 
-    Supported dtypes: int16, uint16.
+    Supported dtypes (front-end): int8, uint8, int16, uint16, int32, uint32.
+    Backend/arch restrictions are enforced by the lowering: AscendC supports
+    int16/uint16; PTO A2/A3 supports int8/uint8/int16/uint16; PTO A5 additionally
+    supports int32/uint32, but only when ``tl.ascend_memory_planning`` is disabled
+    (enabling it currently crashes OptimizeForTarget for int32/uint32).
 
     Returns:
         A TVM intrinsic call that performs the bitwise XOR operation.
     """
+    _supported = ("int8", "uint8", "int16", "uint16", "int32", "uint32")
+    # BufferRegion / vectorized accesses may surface a lane-suffixed dtype
+    # (e.g. "int16x256"); compare against the scalar element type only.
+    dst_dtype = _underlying_buffer(dst).dtype.split("x")[0]
+    src0_dtype = _underlying_buffer(src0).dtype.split("x")[0]
+    src1_dtype = _underlying_buffer(src1).dtype.split("x")[0]
+    if dst_dtype not in _supported or src0_dtype not in _supported or src1_dtype not in _supported:
+        raise ValueError(
+            "tilelang.language.bitwise_xor: unsupported operand dtype "
+            f"(dst={dst_dtype}, src0={src0_dtype}, src1={src1_dtype}); "
+            "bitwise_xor requires integer operands (int8/uint8/int16/uint16/int32/uint32)."
+        )
+
     if isinstance(dst, BufferRegion):
         dst_ptr, _ = _handle_buffer_region(dst, "w")
     else:
