@@ -428,6 +428,7 @@ def _run_quant_case(in_dtype, acc_dtype, out_dtype, scale):
         ("int8", "int32", "int8", 0.25 / 127.0),  # W8A8 quantize, REQ8
         ("int8", "int32", "uint8", 0.5 / 127.0),  # unsigned quantize
         ("int8", "int32", "int8", 1.5),  # saturation: products beyond 255
+        ("int8", "int32", "uint8", 1.0),  # integral scale: locks the literal emission
         ("int8", "int32", "float16", 1.0 / 127.0),  # DEQF16 dequantize, signed
         ("float16", "float32", "int8", 0.25 / 127.0),  # QF322B8_PRE quantize
         ("float16", "float32", "uint8", 0.5 / 127.0),  # QF322B8_PRE unsigned

@@ -10,6 +10,7 @@
 #include "ascend.h"
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <tuple>
 #include <vector>
@@ -87,11 +88,12 @@ AscendCopy::AscendCopy(Array<PrimExpr> args, BufferMap vmap) : args_(args) {
     realN = args[8];
   }
   if (args.size() >= 10) {
-    // A negative scale smears 1s into the deq register's control bits
-    // (catlass sign-extends the fp32 bits); reject constant negatives early.
+    // A negative (or -0.0) scale smears 1s into the deq register's control
+    // bits (catlass sign-extends the fp32 bits); reject constants early.
     if (const auto *scale_imm = args[9].as<FloatImmNode>()) {
-      ICHECK(scale_imm->value >= 0)
-          << "copy scale must be >= 0 (unsigned-saturating quantized epilogue)";
+      ICHECK(std::isfinite(scale_imm->value) && !std::signbit(scale_imm->value))
+          << "copy scale must be a finite value >= 0 (unsigned-saturating "
+             "quantized epilogue)";
     }
     deqScale = args[9];
   }

@@ -2812,9 +2812,17 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
           op->args[kL0cToGmQuantArgc - 1].as<FloatImmNode>();
       ICHECK(scale_imm != nullptr)
           << "copy_l0c_to_gm_quant expects a constant scale";
+      ICHECK(std::isfinite(scale_imm->value)) << "copy scale must be finite";
       char buf[32];
       std::snprintf(buf, sizeof(buf), "%.9g", scale_imm->value);
-      this->stream << ", " << buf << "f";
+      std::string literal(buf);
+      // %.9g drops the decimal point for integral values; "1f" is not a
+      // valid C++ float literal, so restore it.
+      if (literal.find('.') == std::string::npos &&
+          literal.find('e') == std::string::npos) {
+        literal += ".0";
+      }
+      this->stream << ", " << literal << "f";
     }
 
     this->stream << ");\n";
