@@ -46,9 +46,9 @@ logits[r,p] = sum_h relu( dot(q[r,h,:], decode(k_cache[blk, off, :])) * scale_ca
 
 | Component | Choice | Reason |
 |-----------|--------|--------|
-| Main kernel | one block owns `pages_per_block` consecutive 64-pool pages of one row; two AIVs each own a 32-pool half of every page: clamped page-table lookup, bulk 32x128B gather, whole-half E4M3 decode; Cube runs one 64x32x128 GEMM per page; Vector does scale, ReLU, per-head weights, 32-head reduce and the mask; one static-extent write per half-page | batching pages amortizes the per-block query load, page-table metadata and cross-core handshake; the page-sized GEMM satisfies the L0 fractal constraints with an 8KB L0C accumulator |
+| Main kernel | one block owns `pages_per_block` consecutive 64-pool pages of one row; two AIVs each own a 32-pool half of every page: clamped page-table lookup, bulk 32x128B gather, whole-half E4M3 decode; Cube runs one 64x32x128 GEMM per page; Vector post-processes up to 8 pages at a time (scale, ReLU, per-head weights, 32-head reduce on one `[256, 32]` tile) and writes each half-page | batching pages amortizes the per-block query load, page-table metadata and cross-core handshake; the page-sized GEMM satisfies the L0 fractal constraints with an 8KB L0C accumulator |
 | Page batching | `pages_per_block` defaults to enough pages to cover the device's AI Cores once per row, capped at 8 | 8 pages/block measured faster than 1, 2, 4 and 16 pages/block on 910B3; the auto cross-core sync emits one flag pair per page, and the flag counter saturates above 16 pages |
-| Validity mask | built in-kernel on a `[32 pools, 32 heads]` tile (0 inside the range with a valid page, -inf otherwise) and added after the head reduce; fully valid tiles skip it on a fast path | removes a separate mask kernel (previously ~25% of device time) and keeps every compare/select above the 256B vector-op floor |
+| Validity mask | built in-kernel (0 inside the range with a valid page, -inf otherwise) and added after the head reduce; invalid pages are marked while their keys are decoded, and a batch that is not fully covered by the range evaluates the range mask on 256B-aligned 1D vectors; fully covered batches skip it | removes a separate mask kernel (previously ~25% of device time); the fast path keeps the common full-range case free of mask work |
 | CV exchange | explicit `workspace_keys` / `workspace_scores` GM buffers, one producer/consumer pair each; auto cross-core sync | the `threads=2` vid-reduction path mis-splits this kernel's sub-region copies and small compare/broadcast/index ops (confirmed with probes) |
 | FP8 path | `k_cache` uint8 + in-kernel bit-level E4M3 decode | A2/A3 has no FP8 data path; bytes match the reference cache exactly |
 | Host adapter | metadata-only validation (no `.item()`/device reads); padded output + view | keeps the D2H round-trip out of the hot path |
@@ -62,62 +62,68 @@ page table backing every page (the pattern used by the upstream tests).
 |----------|---------------|---------------|-------------|------------------|---------------|
 | 2 | 128 | 4 | 1 | 8.8 | 34.4 |
 | 8 | 1,024 | 16 | 8 | 25.4 | 3.1 |
-| 4 | 32,768 | 256 | 8 | 243.1 | 1.85 |
-| 32 | 32,768 | 2,048 | 8 | 1,868.7 | 1.78 |
+| 4 | 32,768 | 256 | 8 | 211.7 | 1.61 |
+| 32 | 32,768 | 2,048 | 8 | 1,645.8 | 1.57 |
 
-The current numbers include the fast-path mask, bit-sign decode and int16-lane
-decode (§8). Against the immediately previous build (283.5 / 2,166.6 us) the
-int16 decode is 14.2% (R=4) and 13.7% (R=32) faster; against the original
-pre-optimization baseline (330.5 / 2,557.5 us) the kernel as a whole is 26.4%
-and 26.9% faster. All four rows were re-measured on the same build; run-to-run
-variance is below 2% (R=32 measured 1,838.2 ~ 1,868.7 us across runs).
+The R=4 and R=32 rows are the current build, which includes the fast-path
+mask, bit-sign decode, int16-lane decode and batched post-processing (§8).
+The R=2 and R=8 rows were measured on the previous build (int16 decode);
+the batched post-processing changes a smaller share of those host-bound
+shapes and they were not re-measured. Against the previous build (243.1 /
+1,868.7 us) the batched post-processing is 12.9% (R=4) and 11.9% (R=32)
+faster; against the first version of this kernel (283.5 / 2,166.6 us) the
+current build is 25.3% / 24.0% faster, and against the original
+pre-optimization baseline (330.5 / 2,557.5 us) 35.9% / 35.6%. Run-to-run
+variance is below 2% (R=32 measured 1,838.2 ~ 1,868.7 us across runs on the
+previous build, 1,644.7 ~ 1,645.8 us on the current one).
 
 ## 5. Performance Analysis
 
 msprof (`op`, R=4 / 32,768 pools, 512 AIVs, one launch, mean per AIV block):
 
-| Pipe (AIV) | PR head (int32 decode) | int16 decode | delta |
-|------------|------------------------|--------------|-------|
-| Task Duration | 284.9 us | 252.4 us | −11.4% |
-| AIV block time | 20.94 us | 18.38 us | −12.2% |
-| vector | 10.66 us (51.0%) | 7.51 us (41.3%) | **−29.5%** |
-| MTE2 | 4.29 us (20.5%) | 4.37 us (23.8%) | +1.9% |
-| MTE3 | 2.21 us (10.6%) | 2.22 us (12.2%) | +0.5% |
-| scalar | 16.36 us (78.1%) | 13.64 us (74.0%) | −16.6% |
-| AIC block time | 16.52 us | 13.78 us | −16.6% |
-| AIC cube | 0.48 us (2.9%) | 0.48 us (3.5%) | — |
+| Pipe (AIV) | first version (int32 decode) | int16 decode | batched post-processing | step 2 vs step 1 |
+|------------|------------------------------|--------------|-------------------------|------------------|
+| Task Duration | 284.9 us | 252.4 us | 221.8 us | −12.1% |
+| AIV block time | 20.94 us | 18.38 us | 16.02 us | −12.8% |
+| vector | 10.66 us (51.0%) | 7.51 us (41.3%) | 6.35 us (39.8%) | −15.5% |
+| scalar | 16.36 us (78.1%) | 13.64 us (74.0%) | 10.21 us (63.7%) | −25.1% |
+| MTE2 | 4.29 us (20.5%) | 4.37 us (23.8%) | 4.46 us (27.8%) | +2.1% |
+| MTE3 | 2.21 us (10.6%) | 2.22 us (12.2%) | 2.50 us (15.7%) | +12.6% |
+| other (sync waits, scalar-only) | 3.78 us (18.1%) | 4.28 us (23.3%) | 2.53 us (15.8%) | −40.9% |
+| AIV MTE2 + MTE3 instructions | 51 | 51 | 43 | −8 |
+| AIC block time | 16.52 us | 13.78 us | 13.42 us | −2.6% |
+| AIC cube | 0.48 us (2.9%) | 0.48 us (3.5%) | 0.48 us (3.6%) | — |
 
 The Task Duration row is one profiled launch; the graph-replay numbers in §4
-are ~4% lower (243.1 us) because the profiled launch includes the msprof
+are ~5% lower (211.7 us) because the profiled launch includes the msprof
 serialization.
 
 - The int16 decode moved exactly the vector lane: −3.15 us per AIV block
   (−29.5%) with MTE2/MTE3 unchanged, i.e. the GM traffic did not move (as
   designed). Scalar dropped −16.6% as well because the chain issues 17
-  instructions instead of 19 and most repeat counts halved. The AIC block
-  shrinks in step with the AIV because it mostly waits for the vector side.
+  instructions instead of 19 and most repeat counts halved.
+- The batched post-processing moved the issue lanes: vector −1.16 us (the 48
+  small ops became 6 large ones), scalar −3.43 us (no per-page page-table and
+  scale reads, 8 fewer DMA instructions) and the sync waits −1.75 us; MTE3
+  grew +0.28 us because the 8 logits copies are now issued back to back and
+  wait on one explicit V -> MTE3 flag. The AIC block time follows the AIV
+  because the Cube mostly waits for the vector side.
 - The kernel is still instruction-issue bound, not bandwidth bound: at
-  252.4 us the effective bandwidth is ~120 MB / 252.4 us ~ 475 GB/s, about 40%
+  221.8 us the effective bandwidth is ~120 MB / 221.8 us ~ 541 GB/s, about 45%
   of the 1.2 TB/s HBM peak, and the per-block UB GM->UB / UB->GM bandwidth
-  usage rates are ~0.11% / 0.13%.
-- After the change, scalar (13.64 us, 74%) is the largest AIV lane, vector is
-  7.51 us (41%), and MTE2 + MTE3 are 6.59 us (36% together). Simulator
-  timelines (smoke 4-block and 16-block x 2-page) show the change only on the
-  VECTOR lane (union 1.38 -> 1.18 us and 2.74 -> 2.26 us, -14% / -18%);
-  VECTOR x MTE2 overlap stays low (0.12-0.34 us, ~2-20% of the MTE2 time
-  depending on shape) and MTE3 never overlaps. The 16x2 sim models the key
-  copy on MTE3 ~1.6x longer than before while the real profile has MTE3
-  unchanged, so the simulator's MTE3 waits are not reliable; the practical
-  conclusion is only that the MTE paths are still not hidden. The next two
-  steps therefore keep their targets: block-level post-processing merge
-  (fewer, larger vector ops and less issue/sync overhead) and decode double
-  buffering (hide MTE2/MTE3 behind compute, judged by a real-machine A/B).
-  The Cube stays nearly idle (3.5% of the AIC time) because one 64x32x128 GEMM
+  usage rates are ~0.11% / ~0.13%.
+- After the two steps, MTE2 + MTE3 are 6.96 us (43% of the AIV block) and
+  vector is 6.35 us (40%); the moves are issued back to back but still not
+  overlapped with the vector work. The simulator smoke timeline shows the
+  VECTOR x MTE2 overlap rising from 0.12 us (13% of MTE2) to 0.23 us (27%)
+  with this change, and MTE3 still never overlaps. Hiding the remaining
+  moves behind the decode (double buffering) is therefore the next target.
+  The Cube stays nearly idle (3.6% of the AIC time) because one 64x32x128 GEMM
   per page is tiny.
 - Batching pages is what removed the per-block overhead: at one page per block
-  the same kernel takes 543 us; at 8 pages per block the baseline was 330 us
-  and the current build is 243.1 us.  Larger batches are capped by the
-  cross-core flag counter (16 pages hang, 8 are safe).
+  the same kernel takes 543 us; at 8 pages per block the pre-optimization
+  build was 330 us and the current build is 211.7 us. Larger batches are
+  capped by the cross-core flag counter (16 pages hang, 8 are safe).
 
 ## 6. End-to-end (host adapter included, wall clock)
 
@@ -138,13 +144,14 @@ performance gate.
 
 ## 7. Accuracy
 
-All tests in `test_example_glm53_kpool_fp8_mqa_logits.py` pass (11/11). The
+All tests in `test_example_glm53_kpool_fp8_mqa_logits.py` pass (12/12). The
 comparison is position-sensitive: the exact `-inf` mask is compared first, then
 the finite logits are checked with `rtol=2^-10`, `atol=2^-16` (the smoke case
 reports max diff 1.953e-3, within tolerance). Metadata (`uint8` bytes, `int32`
 indices) is compared exactly. The cases cover full ranges, partial/empty/
 page-unaligned ranges, invalid page entries, non-multiple `max_num_pools`,
-batched pages (including a non-page-aligned batched tail), an exhaustive
+batched pages (including a non-page-aligned batched tail and 16 pages per
+block, i.e. two post-processing batches), an exhaustive
 sweep of every finite E4M3 byte pattern, the empty-input no-launch paths and
 metadata rejection. Test data uses non-negative head
 weights (the gated-indexer regime), where the 32-head sum has no cancellation
@@ -176,6 +183,23 @@ documented tolerance regime.
   (`T.set_flag("v", "mte3", 0)` / `T.wait_flag`; event ids are scoped per pipe
   pair, and the auto pass emits no V -> MTE3 flag in this kernel, so id 0 of
   that pair is free).
+- The post-processing handles up to 8 pages of a block on one `[256, 32]`
+  score tile: the 8 score copies are issued back to back (still one statement
+  per page, paired 1:1 with the Cube's writes), scale broadcast, multiply,
+  ReLU, weight broadcast, multiply and the 32-head reduce are each issued once,
+  and the 8 logits writes are issued back to back. The decode loop stages the
+  per-pool scales and the `-inf` marks of invalid pages, so the post-processing
+  no longer reads the page table per page. The range mask runs only for a
+  batch that is not fully covered by `[pool_start, pool_end)`, on 1D vectors
+  padded to a multiple of 64 fp32 lanes (256B compare alignment); `Compare` /
+  `Select` need that alignment, which is why a 3-, 5-, 6- or 7-page block pads
+  its lanes. The scales and the reduced logits are read through `reinterpret`
+  aliases that the auto sync pass cannot follow, so their hand-offs (MTE2 -> V
+  before the scale broadcast, V -> MTE3 before the logits copies) are issued
+  explicitly with event id 0; a 16-page block runs two batches with an
+  explicit MTE3 -> V flag between them. Measured: 243.1 -> 211.7 us (R=4) and
+  1,868.7 -> 1,645.8 us (R=32). Scalar time per AIV block drops 25% and vector
+  15.5%; MTE3 grows 12.6% (back-to-back copies behind one explicit flag).
 - Decode double buffering via `T.Pipelined`: the earlier redefinition failure
   came from the `T.reinterpretcast` locals inside the pipelined body.  With the
   aliases hoisted out of the loop, a 4-page `T.Pipelined(num_stages=2)` probe

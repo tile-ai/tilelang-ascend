@@ -237,6 +237,37 @@ def test_glm53_kpool_logits_batched_pages_partial_tile() -> None:
     _assert_logits(actual, expected)
 
 
+def test_glm53_kpool_logits_sixteen_pages_two_post_batches() -> None:
+    """pages_per_block = 16: the post-processing runs two 8-page batches per block,
+    with a partial range and an invalid table entry inside the second batch."""
+    example = _load_example()
+    example.tilelang.disable_cache()
+
+    # 16 pages of 64 pools = 1,024 pools per block; page 9 (pools 576..639) is invalid.
+    inputs = _make_case(
+        2,
+        1024,
+        32,
+        table_shape=(2, 16),
+        starts=[0, 100],
+        ends=[1024, 900],
+        invalid_entry=(1, 9, -1),
+    )
+    actual, _ = _run(example, inputs, 1024, pages_per_block=16)
+
+    # The raw reference indexes the page table directly (PyTorch wraps -1), so the
+    # invalid page is evaluated by hand: same case with a valid entry, with that
+    # page's lanes replaced by -inf (same pattern as the single-page invalid test).
+    valid_inputs = dict(inputs)
+    valid_table = inputs["pool_page_table"].clone()
+    valid_table[1, 9] = 25
+    valid_inputs["pool_page_table"] = valid_table
+    _, expected = _run(example, valid_inputs, 1024, pages_per_block=16)
+    expected[1, 576:640] = -torch.inf
+
+    _assert_logits(actual, expected)
+
+
 def test_glm53_kpool_logits_all_e4m3_codes() -> None:
     """Every finite E4M3 byte pattern must decode to the reference value."""
     example = _load_example()
