@@ -5,6 +5,7 @@
 import torch
 cimport cython
 import ctypes
+from collections import OrderedDict
 from libc.stdint cimport int64_t, uintptr_t
 from libc.stdlib cimport malloc, free
 from tvm import tir
@@ -30,7 +31,8 @@ cdef class CythonKernelWrapper:
         list param_shapes    # Cache for parameter shapes as native Python lists
         object get_current_device
     # Exposed read-only for introspection/testing
-    cdef readonly object shape_cache  # Cache for resolved output shapes, keyed by symbolic values
+    cdef readonly object shape_cache  # LRU cache for resolved output shapes, keyed by symbolic values
+    cdef readonly int shape_cache_capacity  # Maximum number of entries kept in shape_cache
     def __cinit__(self, result_idx, workspace_idx, auto_gm_idx, params, lib):
         # Initialize wrapper with kernel configuration
         self.result_idx = result_idx
@@ -43,7 +45,8 @@ cdef class CythonKernelWrapper:
         # Convert TVM shape arrays to native Python lists
         self.param_shapes = []
         self.get_current_device = torch.npu.current_device
-        self.shape_cache = {}
+        self.shape_cache = OrderedDict()
+        self.shape_cache_capacity = 8192
         for param in params:
             native_shape = []
             for dim in param.shape:
@@ -105,7 +108,12 @@ cdef class CythonKernelWrapper:
         # that repeated calls with identical shapes skip the TVM FFI shape resolution entirely
         cached_shapes = self.shape_cache.get(cache_key)
         cdef bint cache_miss = cached_shapes is None
-        if cache_miss:
+        if not cache_miss:
+            try:
+                self.shape_cache.move_to_end(cache_key)
+            except KeyError:
+                pass
+        else:
             # Constructed lazily in the tir.PrimExpr branch below; static-shape
             # kernels must not pay the TVM Analyzer construction cost even once.
             analyzer = None
@@ -165,8 +173,8 @@ cdef class CythonKernelWrapper:
         # Store the successfully resolved shapes only after all buffers resolved,
         # so a failed resolution does not leave a partial cache entry behind
         if cache_miss:
-            if len(self.shape_cache) >= 1024:
-                self.shape_cache.clear()
+            if len(self.shape_cache) >= self.shape_cache_capacity:
+                self.shape_cache.popitem(last=False)
             self.shape_cache[cache_key] = cached_shapes
 
         # Convert tensor pointers to C void pointers for kernel call

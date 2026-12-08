@@ -14,7 +14,9 @@ contract of that cache:
   * repeated calls with the same shape return freshly allocated, independent
     output tensors (the cache must not alias or reuse output buffers);
   * static-shape kernels share the same code path (empty symbolic map);
-  * the cache is actually populated (the fix itself, not just correct output).
+  * the cache is actually populated (the fix itself, not just correct output);
+  * the cache is capacity-bounded and evicts the least recently used entry
+    instead of clearing every entry.
 """
 
 import pytest
@@ -137,16 +139,50 @@ def test_repeated_shape_returns_independent_outputs(symbolic_func):
 def test_cache_is_populated_per_distinct_shape(symbolic_func):
     """The cache itself, not just correct output: the wrapper's shape cache
     must hold exactly one entry per distinct shape."""
+    wrapper = symbolic_func.adapter.cython_wrapper
+    shape_cache = getattr(wrapper, "shape_cache", None)
+    assert shape_cache is not None, "cython wrapper should expose shape_cache"
+    shape_cache.clear()
+
     order = [SHAPES[0], SHAPES[1], SHAPES[0], SHAPES[2], SHAPES[1], SHAPES[0]]
     for M, N in order:
         a, b = _make_inputs(M, N)
         symbolic_func(a, b)
     torch.npu.synchronize()
 
-    wrapper = symbolic_func.adapter.cython_wrapper
-    shape_cache = getattr(wrapper, "shape_cache", None)
-    assert shape_cache is not None, "cython wrapper should expose shape_cache"
     assert len(shape_cache) == len(SHAPES), f"expected {len(SHAPES)} cache entries (one per distinct shape), got {len(shape_cache)}"
+
+
+def test_shape_cache_is_bounded_and_evicts_lru(symbolic_func):
+    """The cache must stay within its capacity and evict only the least
+    recently used entry, so hot shapes survive a flood of cold ones."""
+    wrapper = symbolic_func.adapter.cython_wrapper
+    shape_cache = wrapper.shape_cache
+    capacity = wrapper.shape_cache_capacity
+    shape_cache.clear()
+
+    for M, N in SHAPES[:2]:
+        a, b = _make_inputs(M, N)
+        symbolic_func(a, b)
+    a, b = _make_inputs(*SHAPES[0])
+    symbolic_func(a, b)  # SHAPES[0] becomes the most recently used entry
+    torch.npu.synchronize()
+    assert len(shape_cache) == 2
+    lru_key, hot_key = tuple(shape_cache)
+
+    while len(shape_cache) < capacity:
+        shape_cache[("filler", len(shape_cache))] = {}
+
+    M, N = SHAPES[2]
+    a, b = _make_inputs(M, N)
+    c = symbolic_func(a, b)
+    torch.npu.synchronize()
+
+    assert len(shape_cache) == capacity, f"cache exceeded capacity: {len(shape_cache)} > {capacity}"
+    assert lru_key not in shape_cache, "least recently used entry should be evicted"
+    assert hot_key in shape_cache, "recently used entry should survive eviction"
+    assert tuple(c.shape) == (M, N)
+    torch.testing.assert_close(c, a + b, rtol=1e-2, atol=1e-2)
 
 
 def test_static_shape_kernel_shares_cache_path():
