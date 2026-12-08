@@ -70,25 +70,39 @@ logits[r,p] = sum_h relu( dot(q[r,h,:], decode(k_cache[blk, off, :])) * scale_ca
 
 ## 5. 性能分析
 
-msprof（`op`，R=4 / 32,768 pools，**优化前基线**：Task Duration 338.6 us，
-Block Dim 256）：
+msprof（`op`，R=4 / 32,768 pools，512 个 AIV，单次 launch，AIV 每 block 均值）：
 
-| 管道（AIV，按 40 AIV 归一） | 利用率 |
-|-----------------------------|--------|
-| scalar | 69.2% |
-| vector | 52.8% |
-| MTE2 | 16.3% |
-| MTE3 | 8.3% |
+| 管道（AIV） | PR head（int32 解码） | int16 解码 | 变化 |
+|-------------|----------------------|------------|------|
+| Task Duration | 284.9 us | 252.4 us | −11.4% |
+| AIV block 时间 | 20.94 us | 18.38 us | −12.2% |
+| vector | 10.66 us (51.0%) | 7.51 us (41.3%) | **−29.5%** |
+| MTE2 | 4.29 us (20.5%) | 4.37 us (23.8%) | +1.9% |
+| MTE3 | 2.21 us (10.6%) | 2.22 us (12.2%) | +0.5% |
+| scalar | 16.36 us (78.1%) | 13.64 us (74.0%) | −16.6% |
+| AIC block 时间 | 16.52 us | 13.78 us | −16.6% |
+| AIC cube | 0.48 us (2.9%) | 0.48 us (3.5%) | — |
 
-- AIV 在基线上忙碌约占 block 时长的 94%；scalar 与 vector 都明显高于 50%，
-  属于指令发射/计算受限，而不是带宽受限。当前 243.1 us 下有效带宽约
-  120 MB / 243.1 us ≈ 494 GB/s，约为 1.2 TB/s HBM 峰值的 41%。
-- E4M3 位级解码是最大的单项开销：把它换成一次平凡 cast 后，优化前的
-  R=4 / 32,768 pools 从 330 us 降到 232 us，即 int32 解码链约占 kernel 的
-  30%。int16 解码（§8）再削掉 kernel 时间的 14.2%，与大多数解码指令元素
-  宽度减半的预期一致。剩余解码占比本轮未重新 profile。Cube 基本空闲
-  （cube 1.8%、MTE 6.7%、FIX 5.4% 的 AIC 时间），因为每页的
-  64x32x128 GEMM 很小。
+Task Duration 是单次带 msprof 串行化的 launch；§4 的图捕获回放口径约为
+243.1 us，低约 4%。
+
+- int16 解码只改变了 vector 管道：每个 AIV block −3.15 us（−29.5%），
+  MTE2/MTE3 基本不变，说明 GM 流量没有变化（符合设计）。scalar 也降了
+  −16.6%，因为指令数从 19 条减到 17 条、大多数 repeat 数减半。AIC block
+  随 AIV 同步缩短，因为它主要在等 vector 侧。
+- kernel 仍然是指令发射受限，不是带宽受限：252.4 us 下有效带宽约
+  120 MB / 252.4 us ≈ 475 GB/s，约为 1.2 TB/s HBM 峰值的 40%；每 block
+  的 UB GM→UB / UB→GM 带宽占用率只有约 0.11% / 0.13%。
+- 改动后 scalar（13.64 us，74%）是 AIV 上最大的一条，vector 7.51 us（41%），
+  MTE2 + MTE3 合计 6.59 us（36%）。仿真时间线（smoke 4 block 与 16 block ×
+  2 页）显示变化只落在 VECTOR 管道（union 1.38 → 1.18 us、2.74 → 2.26 us，
+  −14% / −18%）；VECTOR × MTE2 重叠仍然很低（0.12~0.34 us，按 shape 约
+  占 MTE2 的 2%~20%），MTE3 始终不与 vector 重叠。16×2 仿真把 key 拷贝的
+  MTE3 时长建模成基线的约 1.6 倍，而真机 MTE3 不变，说明仿真对 MTE3 等待
+  的归因不可靠；能下的结论只是"MTE 仍没有被藏住"。后两步因此保持原目标：
+  后处理按 block 合并（更少、更大的向量指令，降低发射/同步开销）与解码
+  双缓冲（把 MTE2/MTE3 藏到计算后面，最终以真机 A/B 裁决）。Cube 基本空闲
+  （AIC 时间的 3.5%），因为每页的 64x32x128 GEMM 很小。
 - 多页合块是去掉 per-block 开销的关键：同一 kernel 在 1 页/块时 543 us；
   8 页/块基线 330 us，当前构建 243.1 us。再往上受核间 flag 计数器限制
   （16 页会挂死，8 页安全）。

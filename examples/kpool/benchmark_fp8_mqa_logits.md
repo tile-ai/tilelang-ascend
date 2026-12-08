@@ -74,28 +74,46 @@ variance is below 2% (R=32 measured 1,838.2 ~ 1,868.7 us across runs).
 
 ## 5. Performance Analysis
 
-msprof (`op`, R=4 / 32,768 pools, **pre-optimization baseline**: Task Duration
-338.6 us, Block Dim 256):
+msprof (`op`, R=4 / 32,768 pools, 512 AIVs, one launch, mean per AIV block):
 
-| Pipe (AIV, normalized by 40 AIVs) | Utilization |
-|-----------------------------------|-------------|
-| scalar | 69.2% |
-| vector | 52.8% |
-| MTE2 | 16.3% |
-| MTE3 | 8.3% |
+| Pipe (AIV) | PR head (int32 decode) | int16 decode | delta |
+|------------|------------------------|--------------|-------|
+| Task Duration | 284.9 us | 252.4 us | −11.4% |
+| AIV block time | 20.94 us | 18.38 us | −12.2% |
+| vector | 10.66 us (51.0%) | 7.51 us (41.3%) | **−29.5%** |
+| MTE2 | 4.29 us (20.5%) | 4.37 us (23.8%) | +1.9% |
+| MTE3 | 2.21 us (10.6%) | 2.22 us (12.2%) | +0.5% |
+| scalar | 16.36 us (78.1%) | 13.64 us (74.0%) | −16.6% |
+| AIC block time | 16.52 us | 13.78 us | −16.6% |
+| AIC cube | 0.48 us (2.9%) | 0.48 us (3.5%) | — |
 
-- The AIV is busy ~94% of the block duration on the baseline; scalar and vector
-  are both well above 50%, so the kernel is instruction-issue bound, not memory
-  bound. At the current 243.1 us, effective bandwidth is roughly
-  120 MB / 243.1 us ~ 494 GB/s, about 41% of the 1.2 TB/s HBM peak.
-- The E4M3 bit-level decode is the largest single cost: replacing it with a
-  trivial cast drops the pre-optimization R=4 / 32,768 pools from 330 us to
-  232 us, i.e. the int32 decode chain was ~30% of the kernel.  The int16 decode
-  (§8) then removes 14.2% of the kernel time, consistent with halving the
-  element width of most decode instructions.  The remaining decode share has
-  not been re-profiled this round.  The Cube is nearly idle (cube 1.8%,
-  MTE 6.7%, FIX 5.4% of the AIC time) because one 64x32x128 GEMM per page is
-  tiny.
+The Task Duration row is one profiled launch; the graph-replay numbers in §4
+are ~4% lower (243.1 us) because the profiled launch includes the msprof
+serialization.
+
+- The int16 decode moved exactly the vector lane: −3.15 us per AIV block
+  (−29.5%) with MTE2/MTE3 unchanged, i.e. the GM traffic did not move (as
+  designed). Scalar dropped −16.6% as well because the chain issues 17
+  instructions instead of 19 and most repeat counts halved. The AIC block
+  shrinks in step with the AIV because it mostly waits for the vector side.
+- The kernel is still instruction-issue bound, not bandwidth bound: at
+  252.4 us the effective bandwidth is ~120 MB / 252.4 us ~ 475 GB/s, about 40%
+  of the 1.2 TB/s HBM peak, and the per-block UB GM->UB / UB->GM bandwidth
+  usage rates are ~0.11% / 0.13%.
+- After the change, scalar (13.64 us, 74%) is the largest AIV lane, vector is
+  7.51 us (41%), and MTE2 + MTE3 are 6.59 us (36% together). Simulator
+  timelines (smoke 4-block and 16-block x 2-page) show the change only on the
+  VECTOR lane (union 1.38 -> 1.18 us and 2.74 -> 2.26 us, -14% / -18%);
+  VECTOR x MTE2 overlap stays low (0.12-0.34 us, ~2-20% of the MTE2 time
+  depending on shape) and MTE3 never overlaps. The 16x2 sim models the key
+  copy on MTE3 ~1.6x longer than before while the real profile has MTE3
+  unchanged, so the simulator's MTE3 waits are not reliable; the practical
+  conclusion is only that the MTE paths are still not hidden. The next two
+  steps therefore keep their targets: block-level post-processing merge
+  (fewer, larger vector ops and less issue/sync overhead) and decode double
+  buffering (hide MTE2/MTE3 behind compute, judged by a real-machine A/B).
+  The Cube stays nearly idle (3.5% of the AIC time) because one 64x32x128 GEMM
+  per page is tiny.
 - Batching pages is what removed the per-block overhead: at one page per block
   the same kernel takes 543 us; at 8 pages per block the baseline was 330 us
   and the current build is 243.1 us.  Larger batches are capped by the
