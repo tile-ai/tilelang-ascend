@@ -106,8 +106,9 @@ Task Duration 是单次带 msprof 串行化的 launch；§4 的图捕获回放�
 - 两步之后，MTE2 + MTE3 合计 6.96 us（占 AIV block 的 43%），vector 为
   6.35 us（40%）；搬运已经连续发出，但仍未与 vector 计算重叠。仿真冒烟
   时间线显示 VECTOR × MTE2 重叠由 0.12 us（占 MTE2 的 13%）升到 0.23 us
-  （27%），MTE3 仍不与 vector 重叠。因此下一步是把剩余搬运藏到解码后面
-  （双缓冲）。Cube 基本空闲（AIC 时间的 3.6%），因为每页的 64x32x128 GEMM
+  （27%），MTE3 仍不与 vector 重叠。把剩余搬运藏到解码后面（双缓冲）之后
+  经真机实测为回归（+7%，已回退），因此保留当前未重叠的搬运。
+  Cube 基本空闲（AIC 时间的 3.6%），因为每页的 64x32x128 GEMM
   很小。
 - 多页合块是去掉 per-block 开销的关键：同一 kernel 在 1 页/块时 543 us；
   8 页/块基线 330 us，当前构建 211.7 us。再往上受核间 flag 计数器限制
@@ -186,5 +187,6 @@ no-launch 路径与负向参数校验。测试数据使用非负头权重（gate
   显式 flag）。
 - `T.Pipelined` 解码双缓冲：此前的 redefinition 失败来自流水循环体内的
   `T.reinterpretcast` 局部声明。把别名提到循环外后，4 页
-  `T.Pipelined(num_stages=2)` 探针已能编译并在真机逐位正确；把它集成进
-  kernel（以及 `AUTO_SYNC=False` + 手动 buffer 的退路）留作后续工作。
+  `T.Pipelined(num_stages=2)` 探针已能编译并在真机逐位正确。但集成进 kernel
+  后真机实测 +7% 回归：Cube 每页链与 AIV 解码链等长，暂存页使 Cube 起点后移，
+  省下的 MTE3 变成等 Cube，因此 kernel 保留单缓冲形态。

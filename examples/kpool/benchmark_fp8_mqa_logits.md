@@ -117,7 +117,8 @@ serialization.
   overlapped with the vector work. The simulator smoke timeline shows the
   VECTOR x MTE2 overlap rising from 0.12 us (13% of MTE2) to 0.23 us (27%)
   with this change, and MTE3 still never overlaps. Hiding the remaining
-  moves behind the decode (double buffering) is therefore the next target.
+  moves behind the decode (double buffering) was implemented later and measured
+  a device regression (+7%, reverted), so the moves stay exposed.
   The Cube stays nearly idle (3.6% of the AIC time) because one 64x32x128 GEMM
   per page is tiny.
 - Batching pages is what removed the per-block overhead: at one page per block
@@ -219,5 +220,8 @@ documented tolerance regime.
 - Decode double buffering via `T.Pipelined`: the earlier redefinition failure
   came from the `T.reinterpretcast` locals inside the pipelined body.  With the
   aliases hoisted out of the loop, a 4-page `T.Pipelined(num_stages=2)` probe
-  compiles and is bit-exact on device; integrating it into the kernel (and the
-  manual-buffer fallback with `AUTO_SYNC=False`) remains future work.
+  compiles and is bit-exact on device.  Integrating it into the kernel regresses
+  +7% on device: the per-page Cube chain and the AIV decode chain are the same
+  length, so staging pages only moves the Cube start later and the saved MTE3
+  time turns into waiting for the Cube.  The kernel therefore keeps the
+  single-buffered form.
