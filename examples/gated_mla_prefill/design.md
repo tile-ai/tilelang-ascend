@@ -355,12 +355,12 @@ EXPERT_PASSES = {
 
 | 入口 | 内容 | 冷 JIT 缓存 | CI runner 实测 |
 |---|---|---:|---:|
-| `test_example_gated_mla_prefill.py` | 28 项（含 6 项纯 CPU 金标互证） | 200 s | 87 s、91 s |
-| `example_gated_mla_prefill.py` `__main__` | 5 个配置 × 2 后端 | 233 s | 103 s、103 s |
+| `test_example_gated_mla_prefill.py` | 31 项（含 6 项纯 CPU 金标互证） | 254 s | 115 s |
+| `example_gated_mla_prefill.py` `__main__` | 5 个配置 × 2 后端 | 300 s | 125 s |
 
-runner 把两者并行启动，墙钟等于较慢的那一个：两轮实测都是 103 s。冷缓存一栏是
-开发节点上 JIT 缓存为空时的实测值，同机缓存命中时测试一栏为 173 s；CI runner
-比后者还低，与它的工作目录跨 run 复用相符。
+runner 把两者并行启动，墙钟等于较慢的那一个：实测 125 s。冷缓存一栏是开发节点上
+JIT 缓存为空时的实测值，同机缓存命中后两栏分别降到 42 s 与 29 s；CI runner 落在
+冷热之间，与它的工作目录只部分复用相符。
 
 ---
 

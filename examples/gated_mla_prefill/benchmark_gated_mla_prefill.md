@@ -230,6 +230,11 @@ together down the table, which is exactly what makes the raw ratios misleading o
 their own — H96/Tq128/Tk128 is faster in absolute terms than H64/Tq128/Tk128
 despite half again the work, purely because it is the only row on the pipeline.
 
+The cache preparation this operator runs before the attention launch is not
+inside this window. Measured as a paired before/after under the same protocol,
+the attention core does not move -- 94.49 us against 94.18 us, under the 1.2 us
+spread between rounds -- and the preparation adds 5.13 us to the stage.
+
 ### What the pipeline is worth, at a fixed shape
 
 To separate the pipeline from the shape, hold the shape still and move `block_n`
@@ -370,14 +375,14 @@ KV block. If that ever starts passing, the documented domain has changed.
 
 | Entry | Content | Cold JIT cache | On the CI runner |
 |---|---|---:|---:|
-| `test_example_gated_mla_prefill.py` | 31 cases, 6 of them CPU-only | 200 s | 87 s, 91 s |
-| `example_gated_mla_prefill.py` `__main__` | 5 configurations x 2 backends | 233 s | 103 s, 103 s |
+| `test_example_gated_mla_prefill.py` | 31 cases, 6 of them CPU-only | 254 s | 115 s |
+| `example_gated_mla_prefill.py` `__main__` | 5 configurations x 2 backends | 300 s | 125 s |
 
 The runner starts the two in parallel, so the wall clock is the slower of them:
-103 s on both of the runs measured. The cold-cache column is what an empty JIT
-cache costs on the development node; a warm cache there brings the test file to
-173 s, and the CI runner comes in below even that, which is consistent with its
-workspace persisting between runs. A new shape costs roughly 6 s of JIT
+125 s on the run measured. The cold-cache column is what an empty JIT cache
+costs on the development node; a warm cache there brings the two entries down to
+42 s and 29 s, and the CI runner falls between cold and warm, which is
+consistent with its workspace being only partly reused. A new shape costs roughly 6 s of JIT
 compilation and a repeated one about 0.2 s, so the figure tracks the number of
 **distinct** shapes rather than the number of cases; the configurations above
 reuse shapes wherever a case only needs a different dtype or backend.

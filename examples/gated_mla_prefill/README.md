@@ -52,8 +52,8 @@ check before applying any tolerance.
 | `example_gated_mla_prefill.py` | 1732 | The operator, two independent references, and a `__main__` that runs five configurations against both backends |
 | `test_example_gated_mla_prefill.py` | 404 | 31 cases in four kinds — budgeted, analytic, bit-exact and negative — plus six CPU-only reference-agreement cases |
 | `design.md` | 379 | How it works: programming mode, the cross-wave pipeline, the on-chip budget, `pass_configs`, and the mapping onto the K3 released config |
-| `benchmark_gated_mla_prefill.md` | 429 | Measurements and their protocol |
-| `benchmark_gated_mla_prefill_zh.md` | 350 | The same in Chinese |
+| `benchmark_gated_mla_prefill.md` | 434 | Measurements and their protocol |
+| `benchmark_gated_mla_prefill_zh.md` | 353 | The same in Chinese |
 
 ## Usage
 
