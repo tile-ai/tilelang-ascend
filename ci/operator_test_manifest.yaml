@@ -251,6 +251,9 @@ mappings:
   # examples_experiment/cumsum_kda
   examples_experiment/cumsum_kda/example_cumsum_kda.py: examples_experiment/cumsum_kda/test_example_cumsum_kda.py
 
+  # examples_experiment/kda/FLA_KDA
+  examples_experiment/kda/FLA_KDA/fla_chunk_intra_token_parallel.py: examples_experiment/kda/FLA_KDA/test_fla_chunk_intra_token_parallel.py
+
   # examples_experiment/dequantize_gemm
   examples_experiment/dequantize_gemm/example_dequant_gemm_fine_grained.py: examples_experiment/dequantize_gemm/test_example_dequant_gemm_fine_grained.py
   examples_experiment/dequantize_gemm/example_dequant_gemm_w4a8.py: examples_experiment/dequantize_gemm/test_example_dequant_gemm_w4a8.py
