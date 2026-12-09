@@ -32,7 +32,7 @@ y[b,t,h,:]  = ( z[b,t,h,:] @ w_v[h]ᵀ ) * sigmoid( gate_logits[b,t,h,:] ) # [12
 | 框架 | torch 2.7.1 + torch_npu 2.7.1 |
 | 编程模式 | Expert(显式 C/V 所有权、L1/L0/UB 与核间同步) |
 
-## 3. 架构(三次 kernel 发射)
+## 3. 架构(三次计算发射)
 
 与 kpool 一类的单 kernel 算子不同,本算子的三个阶段形状与计算特性差异很大,
 不强行融成一次发射。
@@ -45,6 +45,7 @@ y[b,t,h,:]  = ( z[b,t,h,:] @ w_v[h]ᵀ ) * sigmoid( gate_logits[b,t,h,:] ) # [12
 | `block_n` 选择 | host 侧 `public_prefill_block_n`,**不暴露为调参旋钮** | 只有实测过的那一个 profile 用 128,其余 64 |
 | 掩码 | head 对齐时整块 packed mask,否则逐行 | 整块路径省去逐行比较 |
 | 双入口 | 满足 `iterations == 1 且 heads % block_m == 0 且 batch == 1` 时编译 `main_pipelined`,否则 `main` | 见下节 |
+| cache 填充 | 一次很小的准备发射,把有效长度之外的 cache 行清零 | 跨过该长度的那一块必须整块读,而 0 乘一个非有限值是 NaN 不是 0 |
 
 ### 跨 wave Cube/Vector 软件流水
 
@@ -138,7 +139,7 @@ vector bank 冲突 1%,**既不是带宽也不是冲突受限**。
 而 `query_start = 64` 让两块都活。79.29 µs 对 139.80 µs 的差别全部来自这里,
 它是 kernel 的真实性质,不是两张表之间的矛盾。
 
-同一套装置实测整条三发射链为每次调用 15.9–18.1 ms,由本改动不触碰的 Q absorb 与
+同一套装置实测整条链为每次调用 15.9–18.1 ms,由本改动不触碰的 Q absorb 与
 value/gate 阶段主导。**该数字尚未拆分到各阶段,不应当作分阶段结果读** ——
 列出它只是为了把本改动真正影响的 attention 核心放在整条链里看。
 
@@ -294,7 +295,10 @@ CPU 实测(无需 NPU),按输出幅度归一:
 
 **逐位相同判据** —— 同批内各 batch 与单独计算必须逐位相同;空 batch 不得扰动相邻活跃 batch。
 这两条用容差会比不测更糟:它们要抓的是 tile 越界写入相邻 batch,
-产生的是有界且看起来合理的小差值。
+产生的是有界且看起来合理的小差值。第三条把有效长度之外的 cache 行与 gate 行填成 NaN,
+要求输出逐位不变:那些行是调用方的填充区、两个参考都不读,
+而这里要抓的恰好是另一个极端——块宽固定,kernel 必然整块读进来,
+零概率乘一个非有限值得到的是 NaN 而不是 0。
 
 **负判据** —— 非法形状、非连续(strided)操作数、错误 dtype 必须抛出具体异常并匹配消息片段,
 不接受笼统的异常;以及流水入口在 `batch ≥ 2` 与多 KV 块时**必须不被编译**,
@@ -304,7 +308,7 @@ CPU 实测(无需 NPU),按输出幅度归一:
 
 | 入口 | 内容 | 冷 JIT 缓存 | CI runner 实测 |
 |---|---|---:|---:|
-| `test_example_gated_mla_prefill.py` | 28 项,其中 6 项纯 CPU | 200 s | 87 s、91 s |
+| `test_example_gated_mla_prefill.py` | 31 项,其中 6 项纯 CPU | 200 s | 87 s、91 s |
 | `example_gated_mla_prefill.py` `__main__` | 5 个配置 × 2 后端 | 233 s | 103 s、103 s |
 
 runner 把两者并行启动,所以墙钟等于较慢的那一个:两轮实测都是 103 s。冷缓存一栏是

@@ -49,11 +49,11 @@ check before applying any tolerance.
 
 | File | Lines | What it is |
 |---|---:|---|
-| `example_gated_mla_prefill.py` | 1601 | The operator, two independent references, and a `__main__` that runs five configurations against both backends |
-| `test_example_gated_mla_prefill.py` | 359 | 28 cases in four kinds — budgeted, analytic, bit-exact and negative — plus six CPU-only reference-agreement cases |
-| `design.md` | 355 | How it works: programming mode, the cross-wave pipeline, the on-chip budget, `pass_configs`, and the mapping onto the K3 released config |
-| `benchmark_gated_mla_prefill.md` | 423 | Measurements and their protocol |
-| `benchmark_gated_mla_prefill_zh.md` | 346 | The same in Chinese |
+| `example_gated_mla_prefill.py` | 1732 | The operator, two independent references, and a `__main__` that runs five configurations against both backends |
+| `test_example_gated_mla_prefill.py` | 404 | 31 cases in four kinds — budgeted, analytic, bit-exact and negative — plus six CPU-only reference-agreement cases |
+| `design.md` | 379 | How it works: programming mode, the cross-wave pipeline, the on-chip budget, `pass_configs`, and the mapping onto the K3 released config |
+| `benchmark_gated_mla_prefill.md` | 429 | Measurements and their protocol |
+| `benchmark_gated_mla_prefill_zh.md` | 350 | The same in Chinese |
 
 ## Usage
 
@@ -68,7 +68,7 @@ python example_gated_mla_prefill.py
 Run the gates:
 
 ```bash
-# everything (needs an NPU; 22 of the 28 cases launch kernels)
+# everything (needs an NPU; 25 of the 31 cases launch kernels)
 pytest test_example_gated_mla_prefill.py
 
 # the six reference-agreement cases only -- pure CPU, no device needed

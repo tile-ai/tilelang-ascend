@@ -130,11 +130,34 @@ pipeline_domain = single_block_uniform and (batch == 1)
 同一个 `Tq=64, Tk=128` 形状，`query_start=0` 时只有一块活、`query_start=64` 时两块都活，
 实测耗时差一倍（79.29 µs 对 139.80 µs）。引用本算子的耗时时必须说明 `query_start`。
 
+### 3.4 有效长度之外的填充区域
+
+块级跳过只保证**整块**落在 `kv_len` 之外的 cache 不被搬运。跨过 `kv_len` 的那一块必须
+整块读进来，于是行号 `≥ kv_len` 的 cache 行也随之进入 L1 —— 它们的概率已被掩码置为
+精确 0，但 `0 × NaN` 是 NaN 而不是 0，Cube 会把它累加进完全有效的 query 行。在真实服务
+里这不是假设：有效长度之外的 cache 行就是分配器上一次留在那里的内容。
+
+因此 `build_cache_pad` 在每次调用前为每个 batch 准备**跨过有效长度的那一块**：`< kv_len`
+的行照原样搬运，`≥ kv_len` 的行写显式 0。注意力 kernel 用 `if c_kvlen < (k + 1) * block_n`
+把这一块替换掉。判据只有一次标量比较，而且 `c_kvlen` 复用了本来就要为 `c_max_visible`
+做的那次 metadata 读取；在流水入口里它还落在 cache 标签变化的分支内，因此不进内循环。
+这一块同时覆盖了 `cache_capacity % block_n != 0` 时最后一块越过物理长度的读取：有效长度
+先被钳到物理容量（入口只校验 metadata 的形状与 dtype、不校验取值，而按块整读要对任何
+取值都落在界内），钳位之后被清零的行必然包含越界的行，因此原先按形状决定的 cache 尾块
+准备不再需要。
+
+同一条约定也适用于 query 方向：`value_gate_kernel` 收 `metadata`，对 `t ≥ 有效 query 长度`
+的行直接写 0，不读 `gate_logits`。否则这些行的 latent 虽已是 0，填充区的 gate 若不是有限值，
+`0 × NaN` 会把两个参考实现都保证为精确 0 的尾部变成 NaN。
+
+两处都由 `test_padding_the_operator_never_reads_cannot_change_the_result` 把住：在填充区
+写入 NaN 后，输出必须与填充区为普通数值时**逐位相同**。
+
 ---
 
 ## 4. Kernel 设计
 
-三次 kernel 发射，由 `gated_mla_prefill()` 串联：
+三次计算发射，由 `gated_mla_prefill()` 串联（另有准备用的小发射，见 §3.4）：
 
 | # | kernel | 计算 | 引擎 |
 |:-:|---|---|:-:|
@@ -254,7 +277,7 @@ EXPERT_PASSES = {
 }
 ```
 
-三次发射共用同一份配置。逐条说明：
+各次发射共用同一份配置。逐条说明：
 
 - `AUTO_SYNC: False` —— 同步点由 §5.2 的六信号量协议手工给出。
 - `MEMORY_PLANNING: False` —— 地址由 `buffer_plan()` 给出，理由见 §3.1。
@@ -310,7 +333,8 @@ EXPERT_PASSES = {
   再对其余用上述容差。覆盖 fp16/bf16 × PTO/AscendC。
 - **解析判据**：令 `QL = QA = 0`、`latent_kv[k,:] = k`，则期望值全是 0.5 的整数倍，
   而掩码多收或少收一个 key 恰好移动 0.5，故判据是「四舍五入到最近 0.5 后精确相等」。
-- **逐位相同判据**：同批内各 batch 与单独计算必须逐位相同；空 batch 不得扰动相邻活跃 batch。
+- **逐位相同判据**：同批内各 batch 与单独计算必须逐位相同；空 batch 不得扰动相邻活跃 batch；
+  有效长度之外的填充区写入 NaN 后输出必须逐位不变（§3.4）。
 - **负判据**：非法形状、非连续操作数、错误 dtype 必须抛出具体异常；以及 §2.2 的域边界。
 
 ### 9.3 性能

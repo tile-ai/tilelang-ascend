@@ -37,7 +37,7 @@ y[b,t,h,:]  = ( z[b,t,h,:] @ w_v[h]^T ) * sigmoid( gate_logits[b,t,h,:] ) # [128
 | Framework | torch 2.7.1 + torch_npu 2.7.1 |
 | Programming mode | Expert (explicit Cube/Vector ownership, L1/L0/UB and cross-core sync) |
 
-## 3. Architecture (three kernel launches)
+## 3. Architecture (three compute launches)
 
 Unlike a single-kernel operator such as kpool, the three stages here differ
 enough in shape and in compute character that they are not forced into one
@@ -51,6 +51,7 @@ launch.
 | `block_n` selection | the host selector `public_prefill_block_n`, **not exposed as a tuning knob** | Only the one measured profile selects 128; every other shape selects 64 |
 | Mask | whole-tile packed mask when heads are aligned, row-wise otherwise | The whole-tile path removes the per-row comparison |
 | Two entry points | `main_pipelined` when `iterations == 1`, `heads % block_m == 0` and `batch == 1`; `main` otherwise | See below |
+| Cache padding | a small preparation launch zeroes the cache rows at or past the valid length | The block straddling that length is read whole, and a zero times a row that is not finite is a NaN rather than a zero |
 
 ### Cross-wave Cube/Vector software pipeline
 
@@ -162,7 +163,7 @@ two 64-wide blocks is ever live, while `query_start = 64` makes both live. That
 is the whole of the 79.29 us against 139.80 us difference, and it is a real
 property of the kernel rather than a discrepancy between the tables.
 
-The same harness measured the full three-launch chain at 15.9–18.1 ms per call
+The same harness measured the full chain at 15.9–18.1 ms per call
 across these cells, dominated by the Q absorption and value/gate stages that this
 change does not touch. **That figure has not been attributed to its stages and
 should not be read as one** — it is reported only to place the attention core,
@@ -331,7 +332,7 @@ floor at one ULP.
 
 ### Gates
 
-`test_example_gated_mla_prefill.py`, 28 cases, six of which are the CPU
+`test_example_gated_mla_prefill.py`, 31 cases, six of which are the CPU
 reference-agreement gate above. Four kinds of gate, held to deliberately
 different standards.
 
@@ -353,7 +354,12 @@ mask paths, `query_start` shifts and `kv_len` clamping.
 computing it alone, and an empty batch must not disturb a live neighbour. A
 tolerance would be worse than no test here: the fault these catch is a tile
 writing past its own rows into a neighbour, which produces a bounded,
-plausible-looking difference.
+plausible-looking difference. The third case of this kind fills the cache and
+gate rows past the valid lengths with NaN and requires the output not to move
+one bit: those rows are the caller's padding, which neither reference reads,
+and the fault it catches is the opposite of plausible-looking — the kernel
+reads them whole because a block is a fixed width, and a zero probability
+times a row that is not finite is a NaN rather than a zero.
 
 **Negative** — an invalid shape, a strided operand and a wrong dtype must each
 raise a specific exception matching a message fragment, not a generic one; and
@@ -364,7 +370,7 @@ KV block. If that ever starts passing, the documented domain has changed.
 
 | Entry | Content | Cold JIT cache | On the CI runner |
 |---|---|---:|---:|
-| `test_example_gated_mla_prefill.py` | 28 cases, 6 of them CPU-only | 200 s | 87 s, 91 s |
+| `test_example_gated_mla_prefill.py` | 31 cases, 6 of them CPU-only | 200 s | 87 s, 91 s |
 | `example_gated_mla_prefill.py` `__main__` | 5 configurations x 2 backends | 233 s | 103 s, 103 s |
 
 The runner starts the two in parallel, so the wall clock is the slower of them:

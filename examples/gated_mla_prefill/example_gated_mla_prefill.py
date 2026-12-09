@@ -246,6 +246,7 @@ def value_gate_kernel(B, Tq, H, dtype="float16", *, target="pto"):
         Z: T.Tensor((B, Tq, H, 512), "float32"),
         W: T.Tensor((H, 128, 512), dtype),
         G: T.Tensor((B, Tq, H, 128), dtype),
+        Metadata: T.Tensor((B, 8), "int32"),
         Y: T.Tensor((B, Tq, H, 128), dtype),
     ):
         with T.Kernel(blocks, is_npu=True) as (cid, vid):
@@ -267,33 +268,48 @@ def value_gate_kernel(B, Tq, H, dtype="float16", *, target="pto"):
                         h = row % H
                         t = (row // H) % Tq
                         b = row // (H * Tq)
-                        T.copy(Z[b, t, h, 0], z)
-                        T.copy(W[h, v0, 0], wh)
-                        T.copy(G[b, t, h, v0], gh)
-                        T.barrier_all()
-                        T.copy(wh, wf)
-                        T.copy(gh, gf)
-                        T.barrier_all()
-                        for i, j in T.Parallel(32, 512):
-                            wf[i, j] = wf[i, j] * z[j]
-                        T.barrier_all()
-                        T.reduce_sum(wf, out, dim=1)
-                        T.barrier_all()
-                        T.tile.abs(sigmoid, gf)
-                        T.barrier_all()
-                        T.tile.mul(sigmoid, sigmoid, -1.0)
-                        T.barrier_all()
-                        T.tile.exp(sigmoid, sigmoid)
-                        T.barrier_all()
-                        for i in T.Parallel(32):
-                            sigmoid[i] = T.if_then_else(gf[i] >= 0, 1.0 / (1.0 + sigmoid[i]), sigmoid[i] / (1.0 + sigmoid[i]))
-                        T.barrier_all()
-                        T.tile.mul(out, out, sigmoid)
-                        T.barrier_all()
-                        T.copy(out, yh)
-                        T.barrier_all()
-                        T.copy(yh, Y[b, t, h, v0])
-                        T.barrier_all()
+                        if t < Metadata[b, 0]:
+                            T.copy(Z[b, t, h, 0], z)
+                            T.copy(W[h, v0, 0], wh)
+                            T.copy(G[b, t, h, v0], gh)
+                            T.barrier_all()
+                            T.copy(wh, wf)
+                            T.copy(gh, gf)
+                            T.barrier_all()
+                            for i, j in T.Parallel(32, 512):
+                                wf[i, j] = wf[i, j] * z[j]
+                            T.barrier_all()
+                            T.reduce_sum(wf, out, dim=1)
+                            T.barrier_all()
+                            T.tile.abs(sigmoid, gf)
+                            T.barrier_all()
+                            T.tile.mul(sigmoid, sigmoid, -1.0)
+                            T.barrier_all()
+                            T.tile.exp(sigmoid, sigmoid)
+                            T.barrier_all()
+                            for i in T.Parallel(32):
+                                sigmoid[i] = T.if_then_else(gf[i] >= 0, 1.0 / (1.0 + sigmoid[i]), sigmoid[i] / (1.0 + sigmoid[i]))
+                            T.barrier_all()
+                            T.tile.mul(out, out, sigmoid)
+                            T.barrier_all()
+                            T.copy(out, yh)
+                            T.barrier_all()
+                            T.copy(yh, Y[b, t, h, v0])
+                            T.barrier_all()
+                        else:
+                            # A row past the valid query length is not an
+                            # attention output at all: both references leave it
+                            # zero and read neither the latent nor the gate
+                            # there. Writing that zero directly, rather than
+                            # scaling an already zero latent by the gate, is
+                            # what keeps the inactive tail exact when the gate
+                            # of a padding row is not a finite number.
+                            T.tile.fill(out, 0.0)
+                            T.barrier_all()
+                            T.copy(out, yh)
+                            T.barrier_all()
+                            T.copy(yh, Y[b, t, h, v0])
+                            T.barrier_all()
 
     return tilelang.compile(main, out_idx=[-1], target=target, pass_configs=EXPERT_PASSES)
 
@@ -312,8 +328,14 @@ def q_absorb(q_content, w_k, *, target="pto"):
     return q_absorb_kernel(B, Tq, H, DTYPES[q_content.dtype], target=target)(q_content, w_k)
 
 
-def value_gate(latent_out, w_v, gate_logits, *, target="pto"):
-    """Return (Z@W_V.T)*sigmoid(G); Z is FP32, W/G/output share FP16 or BF16."""
+def value_gate(latent_out, w_v, gate_logits, metadata, *, target="pto"):
+    """Return (Z@W_V.T)*sigmoid(G); Z is FP32, W/G/output share FP16 or BF16.
+
+    metadata supplies the valid query length per batch. Rows at or beyond it
+    are written as zeros without reading the gate, which is the only way the
+    inactive tail can stay exact: their latent is already zero, and a zero
+    times a gate that is not a finite number is a NaN rather than a zero.
+    """
     _target(target)
     _tensor("latent_out", latent_out, dtype=torch.float32)
     if latent_out.ndim != 4 or latent_out.shape[-1] != 512:
@@ -324,7 +346,8 @@ def value_gate(latent_out, w_v, gate_logits, *, target="pto"):
         raise TypeError("w_v must be float16 or bfloat16")
     _tensor("w_v", w_v, (H, 128, 512), w_v.dtype, latent_out.device)
     _tensor("gate_logits", gate_logits, (B, Tq, H, 128), w_v.dtype, latent_out.device)
-    return value_gate_kernel(B, Tq, H, DTYPES[w_v.dtype], target=target)(latent_out, w_v, gate_logits)
+    _tensor("metadata", metadata, (B, 8), torch.int32, latent_out.device)
+    return value_gate_kernel(B, Tq, H, DTYPES[w_v.dtype], target=target)(latent_out, w_v, gate_logits, metadata)
 
 
 DEFAULT_SCALE = 1.0 / math.sqrt(192)
@@ -475,9 +498,7 @@ def build_cube_attention(
     blocks = min(max_blocks, total_tasks)
     waves = (total_tasks + blocks - 1) // blocks
     head_remainder = rows % block_m
-    cache_remainder = cache_capacity % block_n
     head_tail_extent = block_m if head_remainder else rows
-    cache_tail_extent = block_n if cache_remainder else cache_capacity
     half_m = block_m // 2
     iterations = (cache_capacity + block_n - 1) // block_n
     single_block_uniform = iterations == 1 and heads % block_m == 0
@@ -486,7 +507,8 @@ def build_cube_attention(
     # batch into the same L1 buffers the pending PV still reads. With one batch the
     # cache tag never changes so the conflict cannot arise; more than one would need
     # a second C/E slot and an L1 budget confirmed on hardware.
-    # tests/test_prefill_mask_exact_npu.py pins this boundary.
+    # test_the_pipelined_entry_is_compiled_only_inside_its_documented_domain
+    # in this example's test file pins this boundary.
     pipeline_domain = single_block_uniform and batch == 1
     pv_l0_k = 64 if target == "pto" else 32
 
@@ -505,8 +527,8 @@ def build_cube_attention(
         Metadata: T.Tensor((batch, 8), "int32"),
         QTail: T.Tensor((batch, head_tail_extent, 512), dtype),
         QATail: T.Tensor((batch, head_tail_extent, 64), dtype),
-        CTail: T.Tensor((batch, cache_tail_extent, 512), dtype),
-        ETail: T.Tensor((batch, cache_tail_extent, 64), dtype),
+        CPad: T.Tensor((batch, block_n, 512), dtype),
+        EPad: T.Tensor((batch, block_n, 64), dtype),
         QLo: T.Tensor((batch, rows, 512), dtype),
         QLoTail: T.Tensor((batch, head_tail_extent, 512), dtype),
         Z: T.Tensor((batch, rows, 512), "float32"),
@@ -519,6 +541,7 @@ def build_cube_attention(
             c_live_rows = T.alloc_var("int32", init=0)
             c_last_row = T.alloc_var("int32", init=0)
             c_max_visible = T.alloc_var("int32", init=0)
+            c_kvlen = T.alloc_var("int32", init=0)
             c_cached_bid = T.alloc_var("int32")
             c_prefetched_task = T.alloc_var("int32")
             c_next_task = T.alloc_var("int32")
@@ -599,9 +622,12 @@ def build_cube_attention(
                             c_last_row = c_row_start + block_m - 1
                             if c_last_row >= c_live_rows:
                                 c_last_row = c_live_rows - 1
+                            c_kvlen = Metadata[c_bid, 1]
+                            if c_kvlen > cache_capacity:
+                                c_kvlen = cache_capacity
                             c_max_visible = Metadata[c_bid, 2] + c_last_row // heads + 1
-                            if c_max_visible > Metadata[c_bid, 1]:
-                                c_max_visible = Metadata[c_bid, 1]
+                            if c_max_visible > c_kvlen:
+                                c_max_visible = c_kvlen
                             if iterations == 1:
                                 if c_prefetched_task != c_task:
                                     if head_remainder != 0 and c_row_start + block_m > rows:
@@ -631,18 +657,29 @@ def build_cube_attention(
                                 if k * block_n < c_max_visible:
                                     if iterations == 1:
                                         if c_cached_bid != c_bid:
-                                            if cache_remainder != 0 and k == iterations - 1:
-                                                T.copy(CTail[c_bid, :, :], c_l1)
-                                                T.copy(ETail[c_bid, :, :], e_l1)
+                                            # The block that ends past the valid
+                                            # cache length reads the padded tile
+                                            # instead, so no row beyond that
+                                            # length reaches PV. Later blocks
+                                            # never run: the guard above needs
+                                            # k * block_n < c_max_visible, and
+                                            # c_max_visible is at most c_kvlen.
+                                            # That also covers the last block of
+                                            # a capacity that is not a whole
+                                            # number of blocks, whose plain read
+                                            # would run past the tensor.
+                                            if c_kvlen < (k + 1) * block_n:
+                                                T.copy(CPad[c_bid, :, :], c_l1)
+                                                T.copy(EPad[c_bid, :, :], e_l1)
                                             else:
                                                 T.copy(C[c_bid, k * block_n : (k + 1) * block_n, :], c_l1)
                                                 T.copy(E[c_bid, k * block_n : (k + 1) * block_n, :], e_l1)
                                         T.barrier_all()
                                         c_cached_bid = c_bid
                                     else:
-                                        if cache_remainder != 0 and k == iterations - 1:
-                                            T.copy(CTail[c_bid, :, :], c_l1)
-                                            T.copy(ETail[c_bid, :, :], e_l1)
+                                        if c_kvlen < (k + 1) * block_n:
+                                            T.copy(CPad[c_bid, :, :], c_l1)
+                                            T.copy(EPad[c_bid, :, :], e_l1)
                                         else:
                                             T.copy(C[c_bid, k * block_n : (k + 1) * block_n, :], c_l1)
                                             T.copy(E[c_bid, k * block_n : (k + 1) * block_n, :], e_l1)
@@ -888,8 +925,8 @@ def build_cube_attention(
             Metadata: T.Tensor((batch, 8), "int32"),
             QTail: T.Tensor((batch, head_tail_extent, 512), dtype),
             QATail: T.Tensor((batch, head_tail_extent, 64), dtype),
-            CTail: T.Tensor((batch, cache_tail_extent, 512), dtype),
-            ETail: T.Tensor((batch, cache_tail_extent, 64), dtype),
+            CPad: T.Tensor((batch, block_n, 512), dtype),
+            EPad: T.Tensor((batch, block_n, 64), dtype),
             QLo: T.Tensor((batch, rows, 512), dtype),
             QLoTail: T.Tensor((batch, head_tail_extent, 512), dtype),
             Z: T.Tensor((batch, rows, 512), "float32"),
@@ -902,6 +939,7 @@ def build_cube_attention(
                 c_live_rows = T.alloc_var("int32", init=0)
                 c_last_row = T.alloc_var("int32", init=0)
                 c_max_visible = T.alloc_var("int32", init=0)
+                c_kvlen = T.alloc_var("int32", init=0)
                 c_cached_bid = T.alloc_var("int32")
                 # A10: one-step carry. The PV stage reads no metadata of its own.
                 c_prev_active = T.alloc_var("int32")
@@ -1008,9 +1046,12 @@ def build_cube_attention(
                                     c_last_row = c_row_start + block_m - 1
                                     if c_last_row >= c_live_rows:
                                         c_last_row = c_live_rows - 1
+                                    c_kvlen = Metadata[c_bid, 1]
+                                    if c_kvlen > cache_capacity:
+                                        c_kvlen = cache_capacity
                                     c_max_visible = Metadata[c_bid, 2] + c_last_row // heads + 1
-                                    if c_max_visible > Metadata[c_bid, 1]:
-                                        c_max_visible = Metadata[c_bid, 1]
+                                    if c_max_visible > c_kvlen:
+                                        c_max_visible = c_kvlen
                                     if head_remainder != 0 and c_row_start + block_m > rows:
                                         T.copy(QTail[c_bid, :, :], q_l1)
                                         T.copy(QATail[c_bid, :, :], qa_l1)
@@ -1024,9 +1065,15 @@ def build_cube_attention(
                                     T.barrier_all()
                                     if c_max_visible > 0:
                                         if c_cached_bid != c_bid:
-                                            if cache_remainder != 0 and iterations == 1:
-                                                T.copy(CTail[c_bid, :, :], c_l1)
-                                                T.copy(ETail[c_bid, :, :], e_l1)
+                                            # One block here, so the padded
+                                            # tile applies whenever the valid
+                                            # cache length is short of it. One
+                                            # compare, and only when the cache
+                                            # tag changes, which is why this
+                                            # costs the pipeline nothing.
+                                            if c_kvlen < block_n:
+                                                T.copy(CPad[c_bid, :, :], c_l1)
+                                                T.copy(EPad[c_bid, :, :], e_l1)
                                             else:
                                                 T.copy(C[c_bid, 0:block_n, :], c_l1)
                                                 T.copy(E[c_bid, 0:block_n, :], e_l1)
@@ -1255,8 +1302,10 @@ def build_cube_attention(
 def build_tail_pair(*, batch, extent, tile, dtype="float16", target="pto"):
     """Prepare only the last physical row tile of a 512/64-width tensor pair.
 
-    Used for QL/QA head tails and C/E cache tails. Every output row is written,
-    including explicit zero rows beyond the original physical tensor extent.
+    Used for the QL/QA head tail. Every output row is written, including
+    explicit zero rows beyond the original physical tensor extent. The cache
+    pair has its own preparation, `build_cache_pad`, because the row it has to
+    pad from is a runtime value rather than a property of the shape.
     """
     if target not in ("pto", "ascendc") or dtype not in ("float16", "bfloat16"):
         raise ValueError("unsupported target or dtype")
@@ -1299,6 +1348,87 @@ def build_tail_pair(*, batch, extent, tile, dtype="float16", target="pto"):
                 T.barrier_all()
 
     return tilelang.compile(main, out_idx=[2, 3], target=target, pass_configs=EXPERT_PASSES)
+
+
+@lru_cache(maxsize=128)
+def build_cache_pad(*, batch, capacity, tile, dtype="float16", target="pto"):
+    """Prepare the one cache tile that straddles the valid cache length.
+
+    Rows below that length carry the cache unchanged; rows at or beyond it are
+    written as explicit zeros. The attention kernel substitutes this tile for
+    the block that ends past the length, so no cache row the caller never
+    filled reaches the PV accumulation.
+
+    Zeroing is what makes the result independent of those rows, rather than
+    merely scaled by nothing. Their probability is already exactly zero, the
+    row mask having sent the column to minus infinity before the softmax, but a
+    zero times a value that is not finite is a NaN, and the Cube accumulates
+    that NaN into the output of a query that is entirely valid. A cache buffer
+    is the one input where this is not a hypothetical: the rows past the valid
+    length are whatever the allocator last left there.
+
+    One tile per batch is enough. Blocks that begin at or after the length do
+    not run at all, because the Cube loop advances only while the block start
+    is below the visible extent and that extent never exceeds the length. The
+    substituted tile also covers the last block of a cache whose capacity is
+    not a whole number of blocks: the length never exceeds the capacity, so the
+    rows zeroed here always include the rows past the physical extent, which a
+    plain block read would have walked into.
+    """
+    if target not in ("pto", "ascendc") or dtype not in ("float16", "bfloat16"):
+        raise ValueError("unsupported target or dtype")
+    if any(type(value) is not int or value < 1 for value in (batch, capacity, tile)):
+        raise ValueError("batch, capacity and tile must be positive integers")
+    if tile not in (16, 32, 64, 128):
+        raise ValueError("cache padding requires a supported tile")
+    validate_tail_spans(batch, capacity, tile)
+    half = tile // 2
+
+    @T.prim_func
+    def main(
+        C: T.Tensor((batch, capacity, 512), dtype),
+        E: T.Tensor((batch, capacity, 64), dtype),
+        Metadata: T.Tensor((batch, 8), "int32"),
+        CPad: T.Tensor((batch, tile, 512), dtype),
+        EPad: T.Tensor((batch, tile, 64), dtype),
+    ):
+        with T.Kernel(batch, is_npu=True) as (bid, vid):
+            row0 = vid * half
+            kvlen = T.alloc_var("int32", init=0)
+            remainder = T.alloc_var("int32", init=0)
+            last_start = T.alloc_var("int32", init=0)
+            valid = T.alloc_var("int32", init=0)
+            pad_c = T.alloc_ub((half, 512), dtype)
+            pad_e = T.alloc_ub((half, 64), dtype)
+            T.annotate_address({pad_c: 0, pad_e: half * 512 * 2})
+            with T.Scope("V"):
+                # The straddling block starts at the last whole multiple of the
+                # tile below the valid length, so the length's own remainder is
+                # how many of its rows the caller filled. The length is
+                # clamped to the capacity first: the entry validates the shape
+                # and dtype of the metadata but not its values, and the read
+                # below has to stay inside the cache whatever it is handed.
+                kvlen = Metadata[bid, 1]
+                if kvlen > capacity:
+                    kvlen = capacity
+                remainder = kvlen % tile
+                last_start = kvlen - remainder
+                if remainder > row0:
+                    valid = remainder - row0
+                    if valid > half:
+                        valid = half
+                T.tile.fill(pad_c, 0.0)
+                T.tile.fill(pad_e, 0.0)
+                T.barrier_all()
+                if valid > 0:
+                    T.copy(C[bid, last_start + row0 : last_start + row0 + valid, :], pad_c[0:valid, :])
+                    T.copy(E[bid, last_start + row0 : last_start + row0 + valid, :], pad_e[0:valid, :])
+                    T.barrier_all()
+                T.copy(pad_c, CPad[bid, row0 : row0 + half, :])
+                T.copy(pad_e, EPad[bid, row0 : row0 + half, :])
+                T.barrier_all()
+
+    return tilelang.compile(main, out_idx=[3, 4], target=target, pass_configs=EXPERT_PASSES)
 
 
 @lru_cache(maxsize=128)
@@ -1439,7 +1569,6 @@ def cube_prefill(
     qa_flat = qa.view(batch, rows, 64)
     q_low_flat = q_flat if ql_residual is None else ql_residual.view(batch, rows, 512)
     q_tail, q_low_tail, qa_tail = q_flat, q_low_flat, qa_flat
-    c_tail, e_tail = cache, auxiliary_cache
     if rows % block_m:
         if has_ql_residual:
             prepare = build_tail_triple(batch=batch, extent=rows, tile=block_m, dtype=dtype, target=target)
@@ -1450,11 +1579,13 @@ def cube_prefill(
             q_tail, qa_tail = prepare(q_flat, qa_flat)
             q_low_tail = q_tail
             kernels["query_tail"] = prepare
-    if capacity % block_n:
-        prepare = build_tail_pair(batch=batch, extent=capacity, tile=block_n, dtype=dtype, target=target)
-        c_tail, e_tail = prepare(cache, auxiliary_cache)
-        kernels["cache_tail"] = prepare
-    flat_result = kernel(q_flat, qa_flat, cache, auxiliary_cache, metadata, q_tail, qa_tail, c_tail, e_tail, q_low_flat, q_low_tail)
+    # Unlike the head tail, this one cannot be decided from the shapes: the row
+    # it pads from is the valid cache length, which only the metadata knows. It
+    # runs on every call and reads one block per batch.
+    prepare_cache = build_cache_pad(batch=batch, capacity=capacity, tile=block_n, dtype=dtype, target=target)
+    c_pad, e_pad = prepare_cache(cache, auxiliary_cache, metadata)
+    kernels["cache_pad"] = prepare_cache
+    flat_result = kernel(q_flat, qa_flat, cache, auxiliary_cache, metadata, q_tail, qa_tail, c_pad, e_pad, q_low_flat, q_low_tail)
     result = flat_result.view(batch, query_capacity, heads, 512)
     return (result, kernels) if return_kernels else result
 
@@ -1489,7 +1620,7 @@ def gated_mla_prefill(q_content, q_aux, latent_kv, key_aux, w_k, w_v, gate_logit
         max_blocks=20,
         scale=scale,
     )
-    return value_gate(latent.view(batch, query_capacity, heads, 512), w_v, gate_logits, target=target)
+    return value_gate(latent.view(batch, query_capacity, heads, 512), w_v, gate_logits, metadata, target=target)
 
 
 def reference_gated_mla_prefill(q_content, q_aux, latent_kv, key_aux, w_k, w_v, gate_logits, metadata, *, scale=None):

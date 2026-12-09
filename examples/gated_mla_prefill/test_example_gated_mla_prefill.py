@@ -207,6 +207,51 @@ def test_rows_past_the_valid_query_length_are_exactly_zero(npu_device, target):
     assert not torch.equal(actual[:, :valid], torch.zeros_like(actual[:, :valid]))
 
 
+# --- the padding the operator promises not to read ---------------------------
+
+
+@pytest.mark.parametrize(
+    "shape, kv_valid",
+    [(WHOLE_TILE, 97), (ROW_WISE, 97), ((2, 64, 64), 33)],
+    ids=["pipelined_entry", "multi_block_loop", "cached_single_block"],
+)
+def test_padding_the_operator_never_reads_cannot_change_the_result(npu_device, shape, kv_valid):
+    """Not a number in the unread padding must not move one output bit.
+
+    Both references read `latent_kv[:kv_valid]`, `key_aux[:kv_valid]` and
+    `gate_logits[:valid_q]` and nothing else, so whatever lies past those rows
+    belongs to the caller. In a serving cache that is not a hypothetical: it is
+    whatever the allocator left there. The kernel does read it, because a Cube
+    block and a Vector tile are fixed widths, and it meets a probability or a
+    latent that is exactly zero. Zero times a finite number is zero and the
+    read is forgiven; zero times a NaN is a NaN, which then accumulates into
+    rows that are entirely valid.
+
+    The gate is therefore a comparison against the same call with ordinary
+    padding, and it is bit-exact rather than approximate, because the two runs
+    differ only in memory that must not reach the result. Every case here
+    leaves a cache block straddling the valid length, and the three drive that
+    block through a different entry: the pipelined one, the multi-block loop,
+    and the single block the plain entry caches across waves.
+    """
+    batch, q_len, capacity = shape
+    valid_q = q_len // 2
+    clean = _inputs(batch, q_len, capacity, torch.float16)
+    metadata = _metadata([[valid_q, kv_valid, 0]] * batch)
+    expected = gated_mla_prefill(**_to_device(clean), metadata=metadata.npu(), target="pto").cpu()
+
+    poisoned = {name: value.clone() for name, value in clean.items()}
+    poisoned["latent_kv"][:, kv_valid:, :] = float("nan")
+    poisoned["key_aux"][:, kv_valid:, :] = float("nan")
+    poisoned["gate_logits"][:, valid_q:, :, :] = float("nan")
+    actual = gated_mla_prefill(**_to_device(poisoned), metadata=metadata.npu(), target="pto").cpu()
+
+    assert not torch.isnan(actual).any(), "padding reached the output"
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual[:, valid_q:], torch.zeros_like(actual[:, valid_q:]))
+    assert not torch.equal(actual[:, :valid_q], torch.zeros_like(actual[:, :valid_q]))
+
+
 # --- analytic causal-mask oracle ---------------------------------------------
 
 
