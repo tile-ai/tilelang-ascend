@@ -60,16 +60,16 @@ page table backing every page (the pattern used by the upstream tests).
 
 | R (rows) | max_num_pools | grid (blocks) | pages/block | kernel-only (us) | ns / pool-row |
 |----------|---------------|---------------|-------------|------------------|---------------|
-| 2 | 128 | 4 | 1 | 8.8 | 34.4 |
-| 8 | 1,024 | 16 | 8 | 25.4 | 3.1 |
+| 2 | 128 | 4 | 1 | 9.0 | 35.2 |
+| 8 | 1,024 | 16 | 8 | 22.6 | 2.76 |
 | 4 | 32,768 | 256 | 8 | 211.7 | 1.61 |
 | 32 | 32,768 | 2,048 | 8 | 1,645.8 | 1.57 |
 
-The R=4 and R=32 rows are the current build, which includes the fast-path
-mask, bit-sign decode, int16-lane decode and batched post-processing (§8).
-The R=2 and R=8 rows were measured on the previous build (int16 decode);
-the batched post-processing changes a smaller share of those host-bound
-shapes and they were not re-measured. Against the previous build (243.1 /
+All four rows are the current build, which includes the fast-path mask,
+bit-sign decode, int16-lane decode and batched post-processing (§8). The R=2
+shape launches only 4 blocks (4 of 20 AI Cores, 20% occupancy) and is bound by
+the launch/prologue, which is why its ns/pool-row is ~20x the large shapes'.
+Against the previous build (243.1 /
 1,868.7 us) the batched post-processing is 12.9% (R=4) and 11.9% (R=32)
 faster; against the first version of this kernel (283.5 / 2,166.6 us) the
 current build is 25.3% / 24.0% faster, and against the original
