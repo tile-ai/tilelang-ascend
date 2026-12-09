@@ -91,6 +91,8 @@ GetOperationConfig() {
         "PIPE_MTE3",
         {"shared.ub", "shared.l1"},
         1}},
+      {"copy_gm_to_l1_linear",
+       {{{0, "read"}, {1, "write"}}, "PIPE_MTE2", {"global", "shared.l1"}, 0}},
       {"copy_l0c_to_gm",
        {{{0, "read"}, {1, "write"}},
         "PIPE_FIX",

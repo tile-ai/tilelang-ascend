@@ -522,6 +522,119 @@ def test_gemm_v0_quant_rejected_on_pto():
 
 
 # ============================================================
+# gemm_v0 fused-bias tests
+# ============================================================
+
+
+def _gemm_v0_bias_kernel(M, N, K, block_M, block_N, K_L1, dtype="float16", transpose_B=False, bias_dtype=None):
+    m_num = M // block_M
+    n_num = N // block_N
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((N, K), dtype) if transpose_B else T.Tensor((K, N), dtype),
+        BIAS: T.Tensor((1, N), bias_dtype or dtype),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(m_num * n_num, is_npu=True) as (cid, _):
+            bx = cid // n_num
+            by = cid % n_num
+
+            A_L1 = T.alloc_L1((block_M, K_L1), dtype)
+            B_L1 = T.alloc_L1((block_N, K_L1), dtype) if transpose_B else T.alloc_L1((K_L1, block_N), dtype)
+            BIAS_L1 = T.alloc_L1((1, block_N), bias_dtype or dtype)
+            C_L0 = T.alloc_L0C((block_M, block_N), "float32")
+
+            with T.Scope("C"):
+                loop_k = T.ceildiv(K, K_L1)
+                for k in T.serial(loop_k):
+                    T.copy(A[bx * block_M, k * K_L1], A_L1)
+                    if transpose_B:
+                        T.copy(B[by * block_N, k * K_L1], B_L1)
+                    else:
+                        T.copy(B[k * K_L1, by * block_N], B_L1)
+                    T.copy(BIAS[0, by * block_N], BIAS_L1)
+                    T.gemm_v0(A_L1, B_L1, C_L0, transpose_B=transpose_B, init=(k == 0), bias=BIAS_L1)
+
+                T.copy(C_L0, C[bx * block_M, by * block_N])
+
+    return main
+
+
+def _run_bias_case(transpose_B, block_N, K_L1):
+    # block_N=256 with kL0Size=128 forces nL0split=2 (two bias-table bands),
+    # exercising the per-band staging; block_N=128 stays single-band.
+    M, N, K = 256, 256, 256
+    block_M = 128
+
+    program = _gemm_v0_bias_kernel(M, N, K, block_M, block_N, K_L1, transpose_B=transpose_B)
+    kernel = _compile(program, "ascendc")
+
+    torch.manual_seed(0)
+    a = torch.randn(M, K, dtype=torch.float16, device="npu")
+    b = torch.randn(N, K, dtype=torch.float16, device="npu") if transpose_B else torch.randn(K, N, dtype=torch.float16, device="npu")
+    bias = torch.randn(1, N, dtype=torch.float16, device="npu")
+    c = torch.zeros(M, N, dtype=torch.float16, device="npu")
+
+    torch.npu.synchronize()
+    kernel(a, b, bias, c)
+    torch.npu.synchronize()
+
+    b_ref = b.cpu().T if transpose_B else b.cpu()
+    ref = (a.cpu().float() @ b_ref.float() + bias.cpu().float()).to(torch.float16)
+    torch.testing.assert_close(c.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch, "npu") and torch.npu.is_available()),
+    reason="gemm_v0 correctness requires an Ascend NPU runtime",
+)
+@pytest.mark.parametrize("transpose_B", [False, True])
+@pytest.mark.parametrize("block_N,K_L1", [(256, 128), (128, 128), (128, 64)])
+def test_gemm_v0_bias_precision(transpose_B, block_N, K_L1):
+    _run_bias_case(transpose_B, block_N, K_L1)
+
+
+def test_gemm_v0_bias_rejects_wrong_dtype(capfd):
+    # The C2 bias table is staged at the input dtype granularity; a float
+    # bias on an fp16 gemm must be rejected at the Python layer. The script
+    # tracer renders the raise through the TVM diagnostic machinery, so
+    # assert on the captured stderr.
+    with pytest.raises(Exception, match="diagnostic"):
+        _gemm_v0_bias_kernel(256, 256, 256, 128, 128, 128, dtype="float16", bias_dtype="float32")
+    assert "bias dtype" in capfd.readouterr().err
+
+
+def test_gemm_v0_bias_rejects_wrong_length(capfd):
+    # bias must be a per-column vector of length block_N (the gemm tile's N).
+    def build_short_bias():
+        @T.prim_func
+        def main(
+            A: T.Tensor((64, 64), "float16"),
+            B: T.Tensor((64, 128), "float16"),
+            BIAS: T.Tensor((1, 64), "float16"),
+            C: T.Tensor((64, 128), "float16"),
+        ):
+            with T.Kernel(1, is_npu=True) as (cid, _):
+                A_L1 = T.alloc_L1((64, 64), "float16")
+                B_L1 = T.alloc_L1((64, 128), "float16")
+                BIAS_L1 = T.alloc_L1((1, 64), "float16")
+                C_L0 = T.alloc_L0C((64, 128), "float32")
+                with T.Scope("C"):
+                    T.copy(A[0, 0], A_L1)
+                    T.copy(B[0, 0], B_L1)
+                    T.copy(BIAS[0, 0], BIAS_L1)
+                    T.gemm_v0(A_L1, B_L1, C_L0, init=True, bias=BIAS_L1)
+
+        return main
+
+    with pytest.raises(Exception, match="diagnostic"):
+        build_short_bias()
+    assert "per-column vector" in capfd.readouterr().err
+
+
+# ============================================================
 # Supplementary dtype coverage tests
 # ============================================================
 

@@ -378,6 +378,7 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     bool gm2ub = false;
     bool ub2gm = false;
     bool ub2ub = false;
+    bool gm2l1_vector = false;
   } config;
 
   std::stringstream ss;
@@ -385,8 +386,25 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   PrimExpr strideN;
 
   if (src.scope() == "global" && dst.scope() == "shared.l1") {
-    ss << "copy_gm_to_l1";
+    // A (1,N) (or 1D) L1 destination is a row vector -- bias / dequant-scale
+    // staging. Route it through the linear copy: the zN-fractal arrangement
+    // copy_gm_to_l1 produces is meaningless for a 1-row tile and breaks the
+    // linear C2 bias-table read.
+    bool vector_dst = false;
+    if (dst->shape.size() == 1) {
+      vector_dst = true;
+    } else if (dst->shape.size() == 2) {
+      if (const auto *leading = dst->shape[0].as<IntImmNode>()) {
+        vector_dst = leading->value == 1;
+      }
+    }
+    if (vector_dst) {
+      ss << "copy_gm_to_l1_linear";
+    } else {
+      ss << "copy_gm_to_l1";
+    }
     config.gm2l1 = true;
+    config.gm2l1_vector = vector_dst;
   } else if (src.scope() == "shared.l1" && dst.scope() == "wmma.matrix_a") {
     ss << "copy_l1_to_l0a";
     // config.print_src_layout = true;
@@ -577,7 +595,12 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       }
       ss << ">";
     } else if (src.scope() == "global") {
-      ss << dst->shape[dst_ndim - 2] << ", " << dst->shape[dst_ndim - 1] << ">";
+      if (config.gm2l1_vector) {
+        ss << dst->shape[dst_ndim - 1] << ">";
+      } else {
+        ss << dst->shape[dst_ndim - 2] << ", " << dst->shape[dst_ndim - 1]
+           << ">";
+      }
     } else {
       ss << src->shape[src_ndim - 2] << ", " << src->shape[src_ndim - 1];
       if (config.l12l0) {
