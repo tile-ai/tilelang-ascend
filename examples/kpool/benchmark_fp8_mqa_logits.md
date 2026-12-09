@@ -125,6 +125,22 @@ serialization.
   build was 330 us and the current build is 211.7 us. Larger batches are
   capped by the cross-core flag counter (16 pages hang, 8 are safe).
 
+### 5.1 Position against the roofline
+
+The algorithmic lower bound of this kernel (unique input reads, one 64x32x128
+GEMM per page, the int16 decode and the post-processing at their peak rates)
+is about 40 us for R=4 / 32,768: read 14.4 us, cube 3.4 us, vector decode 32.8
+us, post-processing 5.5 us, i.e. vector bound. It excludes the ~100 MB
+workspace round-trip that A2 cannot avoid (Vector cannot write L1, so the
+decoded keys and the scores travel through GM). The current 211.7 us is about
+5.3x that bound, with an effective HBM bandwidth of ~560 GB/s (47% of peak)
+and an AIV that is instruction-issue bound (scalar ~64%, vector ~40%) rather
+than bandwidth or GEMM bound. The kernel is therefore optimized to the
+structural limit of this data flow, not to the roofline; the remaining gap is
+architectural. Two follow-up directions were measured to have no headroom:
+decode double buffering (+7% on device, reverted) and removing the per-page
+page-table scalar reads (<2%, closed).
+
 ## 6. End-to-end (host adapter included, wall clock)
 
 | R (rows) | max_num_pools | E2E (us) |
