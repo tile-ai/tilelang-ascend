@@ -144,7 +144,7 @@ def determine_platform(platform: str = "auto") -> str:
 
     if "910B" in name:
         return "A2"
-    elif "310B1" in name:
+    elif "310B" in name:  # Covers Ascend310B1/B2/B3/B4 (all dav-m300)
         return "M300"
     elif "910_93" in name or "910C" in name:
         return "A3"

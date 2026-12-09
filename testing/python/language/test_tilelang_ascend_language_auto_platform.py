@@ -44,8 +44,9 @@ def test_determine_platform_auto_910B(monkeypatch):
 
 
 def test_determine_platform_auto_310B(monkeypatch):
-    _mock_acl(monkeypatch, soc_name="Ascend310B1")
-    assert determine_platform("auto") == "M300"
+    for soc in ("Ascend310B1", "Ascend310B2", "Ascend310B3", "Ascend310B4"):
+        _mock_acl(monkeypatch, soc_name=soc)
+        assert determine_platform("auto") == "M300"
 
 
 def test_determine_platform_auto_910C(monkeypatch):
@@ -60,8 +61,6 @@ def test_determine_platform_auto_950D(monkeypatch):
 
 def test_determine_platform_auto_unknown_device(monkeypatch):
     _mock_acl(monkeypatch, soc_name="AscendUnknown")
-    assert determine_platform("auto") == "A3"
-    _mock_acl(monkeypatch, soc_name="Ascend310B4")
     assert determine_platform("auto") == "A3"
 
 
