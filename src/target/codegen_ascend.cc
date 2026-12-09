@@ -16,6 +16,7 @@
 #include <tvm/tir/stmt_functor.h>
 
 #include <cmath>
+#include <cstdio>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -2837,6 +2838,29 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
     if (op_name.find("copy_l0c_to_gm") != std::string::npos &&
         static_cast<int>(op->args.size()) >= kL0cToGmArgc) {
       this->stream << ", " << PrintExpr(op->args[kL0cToGmArgc - 1]);
+    }
+    // copy_l0c_to_gm_quant carries the scale behind unitFlag.
+    constexpr int kL0cToGmQuantArgc = 11;
+    if (op_name.find("copy_l0c_to_gm_quant") != std::string::npos &&
+        static_cast<int>(op->args.size()) >= kL0cToGmQuantArgc) {
+      // PrintExpr's default precision cannot round-trip an fp32 literal, and
+      // a lost mantissa bit moves the value across fixpipe rounding
+      // boundaries. Emit with 9 significant digits, which always round-trips.
+      const auto *scale_imm =
+          op->args[kL0cToGmQuantArgc - 1].as<FloatImmNode>();
+      ICHECK(scale_imm != nullptr)
+          << "copy_l0c_to_gm_quant expects a constant scale";
+      ICHECK(std::isfinite(scale_imm->value)) << "copy scale must be finite";
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%.9g", scale_imm->value);
+      std::string literal(buf);
+      // %.9g drops the decimal point for integral values; "1f" is not a
+      // valid C++ float literal, so restore it.
+      if (literal.find('.') == std::string::npos &&
+          literal.find('e') == std::string::npos) {
+        literal += ".0";
+      }
+      this->stream << ", " << literal << "f";
     }
 
     this->stream << ");\n";

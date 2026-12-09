@@ -53,6 +53,9 @@ private:
   // shorter mma addresses the wrong K-blocks. Applies to matrix_b only, since
   // matrix_a is [M, K] and has no N.
   PrimExpr realN;
+  // L0C->GM per-tensor dequant scale (undefined = plain copy). Switches the
+  // lowering to copy_l0c_to_gm_quant; rejected on any other scope pair.
+  PrimExpr deqScale;
 };
 
 class AscendAtomicAdd : public Operator {

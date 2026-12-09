@@ -332,6 +332,196 @@ def test_gemm_v0_int8_kl0split_eq1(transpose_A, transpose_B):
 
 
 # ============================================================
+# Quantized epilogue (T.copy scale) tests
+# ============================================================
+
+
+def _gemm_v0_quant_kernel(M, N, K, block_M, block_N, K_L1, in_dtype="int8", acc_dtype="int32", out_dtype="int8", scale=0.25 / 127.0):
+    m_num = M // block_M
+    n_num = N // block_N
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), in_dtype),
+        B: T.Tensor((K, N), in_dtype),
+        C: T.Tensor((M, N), out_dtype),
+    ):
+        with T.Kernel(m_num * n_num, is_npu=True) as (cid, _):
+            bx = cid // n_num
+            by = cid % n_num
+
+            A_L1 = T.alloc_L1((block_M, K_L1), in_dtype)
+            B_L1 = T.alloc_L1((K_L1, block_N), in_dtype)
+            C_L0 = T.alloc_L0C((block_M, block_N), acc_dtype)
+
+            with T.Scope("C"):
+                loop_k = T.ceildiv(K, K_L1)
+                for k in T.serial(loop_k):
+                    T.copy(A[bx * block_M, k * K_L1], A_L1)
+                    T.copy(B[k * K_L1, by * block_N], B_L1)
+                    T.gemm_v0(A_L1, B_L1, C_L0, init=(k == 0))
+
+                T.copy(C_L0, C[bx * block_M, by * block_N], scale=scale)
+
+    return main
+
+
+def _deq_scale_reg(scale):
+    # The deq scale register keeps the fp32 exponent and rounds the mantissa
+    # to 11 significant bits (round-to-nearest); it is not an fp16 conversion.
+    bits = torch.tensor(scale, dtype=torch.float32).view(torch.int32).to(torch.int64)
+    rounded = bits + 0xFFF + ((bits >> 13) & 1)
+    reg = (rounded & ~0x1FFF).to(torch.int32)
+    return reg.view(torch.float32).item()
+
+
+def _quant_ref(acc_f32, scale, out_dtype):
+    # A2 fixpipe contract: 8-bit outputs unsigned-saturate, int32 -> half
+    # dequantizes signed, and the scale rides the register format above
+    # (see T.copy docstring).
+    x = acc_f32 * _deq_scale_reg(scale)
+    if out_dtype in (torch.int8, torch.uint8):
+        return torch.round(x).clamp(0, 255).to(torch.uint8).to(out_dtype)
+    return x.to(torch.float16)
+
+
+def _run_quant_case(in_dtype, acc_dtype, out_dtype, scale):
+    M, N, K = 256, 256, 256
+    block_M, block_N, K_L1 = 128, 128, 128
+
+    program = _gemm_v0_quant_kernel(M, N, K, block_M, block_N, K_L1, in_dtype, acc_dtype, out_dtype, scale)
+    kernel = _compile(program, "ascendc")
+
+    torch.manual_seed(42)
+    if in_dtype == "int8":
+        a = torch.randint(-128, 128, (M, K), dtype=torch.int8, device="npu")
+        b = torch.randint(-128, 128, (K, N), dtype=torch.int8, device="npu")
+    else:
+        a = torch.randn(M, K, dtype=torch.float16, device="npu")
+        b = torch.randn(K, N, dtype=torch.float16, device="npu")
+    torch_dt = {"int8": torch.int8, "uint8": torch.uint8, "float16": torch.float16}[out_dtype]
+    c = torch.zeros(M, N, dtype=torch_dt, device="npu")
+
+    torch.npu.synchronize()
+    kernel(a, b, c)
+    torch.npu.synchronize()
+
+    # The 8-bit reference matmul is computed on CPU like the int8 tests above.
+    acc = a.cpu().to(torch.float32) @ b.cpu().to(torch.float32)
+    ref = _quant_ref(acc, scale, torch_dt)
+
+    if torch_dt in (torch.int8, torch.uint8):
+        # +/-1 tolerance for the deq pipeline's rounding-boundary behaviour.
+        diff = (c.cpu().to(torch.int32) - ref.to(torch.int32)).abs()
+        assert diff.max().item() <= 1, f"quantized epilogue max diff {diff.max().item()} > 1"
+    else:
+        torch.testing.assert_close(c.cpu(), ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch, "npu") and torch.npu.is_available()),
+    reason="gemm_v0 correctness requires an Ascend NPU runtime",
+)
+@pytest.mark.parametrize(
+    "in_dtype,acc_dtype,out_dtype,scale",
+    [
+        ("int8", "int32", "int8", 0.25 / 127.0),  # W8A8 quantize, REQ8
+        ("int8", "int32", "uint8", 0.5 / 127.0),  # unsigned quantize
+        ("int8", "int32", "int8", 1.5),  # saturation: products beyond 255
+        ("int8", "int32", "uint8", 1.0),  # integral scale: locks the literal emission
+        ("int8", "int32", "float16", 1.0 / 127.0),  # DEQF16 dequantize, signed
+        ("float16", "float32", "int8", 0.25 / 127.0),  # QF322B8_PRE quantize
+        ("float16", "float32", "uint8", 0.5 / 127.0),  # QF322B8_PRE unsigned
+    ],
+)
+def test_gemm_v0_quant_epilogue(in_dtype, acc_dtype, out_dtype, scale):
+    _run_quant_case(in_dtype, acc_dtype, out_dtype, scale)
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch, "npu") and torch.npu.is_available()),
+    reason="gemm_v0 correctness requires an Ascend NPU runtime",
+)
+def test_copy_scale_rejects_unsupported_dtype_pair(capfd):
+    # The F322F16 cast path's scale semantics are unverified, so float32 acc
+    # -> float16 out is not opened for scale; the Python layer rejects it up
+    # front. The script tracer renders the raise through the TVM diagnostic
+    # machinery (real text on stderr), so assert on captured stderr.
+    with pytest.raises(Exception, match="diagnostic"):
+        _gemm_v0_quant_kernel(256, 256, 256, 128, 128, 128, "float16", "float32", "float16", 0.5)
+    assert "dtype pairs" in capfd.readouterr().err
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch, "npu") and torch.npu.is_available()),
+    reason="gemm_v0 correctness requires an Ascend NPU runtime",
+)
+def test_copy_scale_rejects_non_l0c_scope():
+    # A GM->UB copy must refuse the scale at lowering. The (int32, int8)
+    # dtype pair passes the Python-layer check to reach the C++ scope guard.
+    @T.prim_func
+    def main(A: T.Tensor((64, 64), "int32"), C: T.Tensor((64, 64), "int8")):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            A_ub = T.alloc_ub((64, 64), "int8")
+            with T.Scope("V"):
+                T.copy(A[cid * 64, 0], A_ub, scale=0.5)
+
+    with pytest.raises(Exception, match="scale is only supported"):
+        _compile(main, "ascendc")
+
+
+def test_gemm_v0_quant_register_scale_format():
+    # Locks the deq scale register format: the fp32 exponent is preserved and
+    # the mantissa rounds to 11 significant bits. An IEEE fp16 conversion
+    # would flush 2**-26 to zero and quantize everything to 0.
+    M = N = K = 128
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), "float16"),
+        B: T.Tensor((K, N), "float16"),
+        C: T.Tensor((M, N), "uint8"),
+    ):
+        with T.Kernel(1, is_npu=True) as (cid, _):
+            A_L1 = T.alloc_L1((M, K), "float16")
+            B_L1 = T.alloc_L1((K, N), "float16")
+            C_L0 = T.alloc_L0C((M, N), "float32")
+            with T.Scope("C"):
+                T.copy(A[0, 0], A_L1)
+                T.copy(B[0, 0], B_L1)
+                T.gemm_v0(A_L1, B_L1, C_L0, init=True)
+                T.copy(C_L0, C[0, 0], scale=2.0**-26)
+
+    kernel = _compile(main, "ascendc")
+    a = torch.zeros(M, K, dtype=torch.float16, device="npu")
+    b = torch.zeros(K, N, dtype=torch.float16, device="npu")
+    for i, n in enumerate([1, 2, 4]):
+        a[i, :n] = 16384.0
+        b[:n, i] = 16384.0  # acc[i, i] = 2**28 * n
+    c = torch.zeros(M, N, dtype=torch.uint8, device="npu")
+    kernel(a, b, c)
+    torch.npu.synchronize()
+    got = [c.cpu()[i, i].item() for i in range(3)]
+    assert got == [4, 8, 16], f"expected [4, 8, 16] (fp32-exponent register), got {got}"
+
+
+def test_copy_scale_rejects_negative(capfd):
+    # The deq register packs the fp32 bits via sign-extension; a negative
+    # scale would smear 1s into the control bits. The frontend rejects it.
+    with pytest.raises(Exception, match="diagnostic"):
+        _gemm_v0_quant_kernel(256, 256, 256, 128, 128, 128, "int8", "int32", "int8", -0.5)
+    assert ">= 0" in capfd.readouterr().err
+
+
+def test_gemm_v0_quant_rejected_on_pto():
+    # The pto codegen prefix-matches copy_l0c_to_gm_quant as a plain store
+    # and would silently drop the scale; it must fail loudly instead.
+    program = _gemm_v0_quant_kernel(256, 256, 256, 128, 128, 128, "int8", "int32", "int8", 0.5)
+    with pytest.raises(Exception, match="pto target"):
+        _compile(program, "pto")
+
+
+# ============================================================
 # Supplementary dtype coverage tests
 # ============================================================
 
