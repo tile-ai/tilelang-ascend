@@ -108,6 +108,11 @@ def determine_target(target: str | Target | Literal["auto"] = "auto", return_obj
     return return_var
 
 
+def platform_cache_key(platform: str) -> str:
+    """Keep M300 binaries built with the old DMA and dtype rules out of both caches."""
+    return "M300-v2" if platform == "M300" else platform
+
+
 def determine_platform(platform: str = "auto") -> str:
     """
     Determine the appropriate platform for compilation (e.g., "A3", "A2", "A5", "M300").

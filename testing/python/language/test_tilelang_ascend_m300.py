@@ -8,6 +8,7 @@ import pytest
 
 import tilelang
 import tilelang.language as T
+from tilelang import tvm
 from tilelang.jit.adapter.libgen import LibraryGenerator
 
 libgen_mod = importlib.import_module("tilelang.jit.adapter.libgen")
@@ -196,3 +197,97 @@ def test_m300_lowers_tall_dma():
     tall_src = tilelang.lower(tall_copy, target="ascendc", platform="M300").kernel_source
     assert "copy_gm_to_ub<float, 8, 4097>" in tall_src
     assert "copy_ub_to_gm<float, 8, 4097>" in tall_src
+
+
+def _make_bf16_copy(rows):
+    @T.prim_func
+    def bf16_copy(A: T.Tensor((rows, 16), "bfloat16"), B: T.Tensor((16, 16), "bfloat16")):
+        with T.Kernel(1, threads=1, is_npu=True):
+            ub = T.alloc_ub((16, 16), "bfloat16")
+            with T.Scope("V"):
+                T.copy(A[0, 0], ub)
+                T.copy(ub, B[0:16, 0:16])
+
+    return bf16_copy
+
+
+@pytest.mark.parametrize("rows", [15, 16])
+@pytest.mark.parametrize("target", ["ascendc", "auto"])
+def test_m300_rejects_bf16_copy(rows, target):
+    with pytest.raises(ValueError, match="M300 AscendC backend does not support bfloat16"):
+        tilelang.lower(_make_bf16_copy(rows), target=target, platform="M300")
+
+
+def test_m300_rejects_local_bf16_cast():
+    scalar = tvm.tir.Var("x", "float32")
+    body = tvm.tir.Evaluate(tvm.tir.Cast("bfloat16", scalar))
+    func = tvm.tir.PrimFunc([scalar], body).with_attr("global_symbol", "main")
+    with pytest.raises(ValueError, match="M300 AscendC backend does not support bfloat16"):
+        tilelang.lower(func, target="ascendc", platform="M300")
+
+
+def test_a3_keeps_bf16_copy():
+    src = tilelang.lower(_make_bf16_copy(16), target="ascendc", platform="A3").kernel_source
+    assert "copy_gm_to_ub<bfloat16_t, 16, 16>" in src
+
+
+@pytest.mark.parametrize("platform", ["A3", "M300"])
+def test_cache_keys_invalidate_old_m300_binaries(monkeypatch, platform):
+    from tilelang.autotuner import param
+    from tilelang.cache import kernel_cache
+
+    func = _make_vec_1d_add(64)
+
+    def keys():
+        jit = kernel_cache.KernelCache()._generate_key(func, [2], [], [], args=(), platform=platform)
+        return jit, hash(param.CompileArgs(platform=platform))
+
+    current = keys()
+    # Previously the concrete platform itself was used as both cache keys' platform field.
+    monkeypatch.setattr(kernel_cache, "platform_cache_key", str)
+    monkeypatch.setattr(param, "platform_cache_key", str)
+    previous = keys()
+    assert (current[0] != previous[0]) == (platform == "M300")
+    assert (current[1] != previous[1]) == (platform == "M300")
+
+
+@pytest.mark.parametrize(("dtype", "c_type"), [("int8", "int8_t"), ("uint8", "uint8_t")])
+@pytest.mark.parametrize("capacity", [64, 128])
+def test_m300_allows_full_gm_to_ub_without_native_duplicate(dtype, c_type, capacity):
+    @T.prim_func
+    def copy_tile(A: T.Tensor((capacity,), dtype), B: T.Tensor((64,), dtype)):
+        with T.Kernel(1, threads=1, is_npu=True):
+            ub = T.alloc_ub((capacity,), dtype)
+            with T.Scope("V"):
+                T.copy(A[:64], ub[:64])
+                T.copy(ub[:64], B)
+
+    src = tilelang.lower(copy_tile, target="ascendc", platform="M300").kernel_source
+    assert f"copy_gm_to_ub<{c_type}, 64>" in src
+
+
+@pytest.mark.parametrize("dtype", ["int8", "uint8"])
+def test_m300_rejects_partial_gm_to_ub_without_native_duplicate(dtype):
+    @T.prim_func
+    def copy_tail(A: T.Tensor((96,), dtype), B: T.Tensor((64,), dtype)):
+        with T.Kernel(1, threads=1, is_npu=True):
+            ub = T.alloc_ub((64,), dtype)
+            with T.Scope("V"):
+                T.copy(A[64], ub, pad_value=7)
+                T.copy(ub, B)
+
+    with pytest.raises(Exception, match="M300 GM-to-UB copy with dtype.*requires a provably full tile"):
+        tilelang.lower(copy_tail, target="ascendc", platform="M300")
+
+
+def test_m300_rejects_unproven_dynamic_gm_to_ub_without_native_duplicate():
+    @T.prim_func
+    def copy_dynamic(A: T.Tensor((64,), "int8"), B: T.Tensor((64,), "int8"), n: T.int32):
+        with T.Kernel(1, threads=1, is_npu=True):
+            ub = T.alloc_ub((64,), "int8")
+            with T.Scope("V"):
+                T.copy(A[:n], ub[:n], pad_value=7)
+                T.copy(ub, B)
+
+    with pytest.raises(Exception, match="M300 GM-to-UB copy with dtype.*requires a provably full tile"):
+        tilelang.lower(copy_dynamic, target="ascendc", platform="M300")

@@ -23,12 +23,12 @@ namespace Catlass {}
 
 namespace tl::ascend {
 
+// Native Duplicate types from the dav-m300 CANN 8.3.RC1 implementation.
 template <typename T>
 constexpr bool IsDuplicateSupported_v =
     std::is_same_v<T, int16_t> || std::is_same_v<T, uint16_t> ||
-    std::is_same_v<T, half> || std::is_same_v<T, bfloat16_t> ||
-    std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t> ||
-    std::is_same_v<T, float>;
+    std::is_same_v<T, half> || std::is_same_v<T, int32_t> ||
+    std::is_same_v<T, uint32_t> || std::is_same_v<T, float>;
 
 // DataCopyPad accepts at most 4095 bursts. On 310B1 a single transfer with
 // 4096 or 4097 bursts moved zero rows or one row, respectively.
@@ -55,6 +55,7 @@ __aicore__ void copy_gm_to_ub(LocalTensor<T> dstTensor,
     rightPadding = 0;
   }
   if (maskShapeM != dstM || maskShapeN != dstN) {
+    // AscendCopy::Lower requires a full tile for other element types.
     if constexpr (IsDuplicateSupported_v<T>) {
       // A previous DMA may still be reading or writing this UB allocation.
       m300_event_barrier<HardEvent::MTE2_V>();

@@ -20,7 +20,7 @@ import logging
 
 from tilelang.env import TILELANG_CACHE_DIR, is_cache_enabled
 from tilelang.version import __version__
-from tilelang.utils.target import determine_platform
+from tilelang.utils.target import determine_platform, platform_cache_key
 from tilelang.utils.file import atomic_copy, error_reports_missing_path, is_file_missing
 
 KERNEL_PATH = "kernel.cu"
@@ -111,7 +111,7 @@ class KernelCache:
             "args_repr": tuple(repr(arg) for arg in args),  # Use repr to serialize arguments, may need more robust serialization
             "target": str(target),
             "target_host": str(target_host) if target_host else None,
-            "platform": str(platform),
+            "platform": platform_cache_key(str(platform)),
             "execution_backend": execution_backend,
             "pass_configs": pass_configs,
             "compile_flags": compile_flags,
