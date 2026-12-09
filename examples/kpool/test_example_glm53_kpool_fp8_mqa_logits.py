@@ -237,9 +237,9 @@ def test_glm53_kpool_logits_batched_pages_partial_tile() -> None:
     _assert_logits(actual, expected)
 
 
-def test_glm53_kpool_logits_sixteen_pages_two_post_batches() -> None:
-    """pages_per_block = 16: the post-processing runs two 8-page batches per block,
-    with a partial range and an invalid table entry inside the second batch."""
+def test_glm53_kpool_logits_sixteen_pages_multiple_post_batches() -> None:
+    """pages_per_block = 16: the post-processing runs several 2-page batches per
+    block, with a partial range and an invalid table entry inside a later batch."""
     example = _load_example()
     example.tilelang.disable_cache()
 
