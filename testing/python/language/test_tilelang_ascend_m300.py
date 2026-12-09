@@ -182,3 +182,17 @@ def test_m300_does_not_alter_a3_vector_codegen():
     assert "m300_common.h" not in src
     assert "AscendC::Add<float, false>(" in src
     assert "AscendC::GetBlockIdx()" in src
+
+
+def test_m300_lowers_tall_dma():
+    @T.prim_func
+    def tall_copy(A: T.Tensor((4097, 8), "float32"), B: T.Tensor((4097, 8), "float32")):
+        with T.Kernel(1, threads=1, is_npu=True):
+            ub = T.alloc_ub((4097, 8), "float32")
+            with T.Scope("V"):
+                T.copy(A[0:4097, 0:8], ub)
+                T.copy(ub, B[0:4097, 0:8])
+
+    tall_src = tilelang.lower(tall_copy, target="ascendc", platform="M300").kernel_source
+    assert "copy_gm_to_ub<float, 8, 4097>" in tall_src
+    assert "copy_ub_to_gm<float, 8, 4097>" in tall_src

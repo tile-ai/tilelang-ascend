@@ -30,6 +30,19 @@ constexpr bool IsDuplicateSupported_v =
     std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t> ||
     std::is_same_v<T, float>;
 
+// DataCopyPad accepts at most 4095 bursts. On 310B1 a single transfer with
+// 4096 or 4097 bursts moved zero rows or one row, respectively.
+constexpr uint32_t MAX_DMA_ROWS = 4095;
+
+template <AscendC::HardEvent event>
+__aicore__ inline void m300_event_barrier() {
+  auto *pipe = GetTPipePtr();
+  auto id = pipe->AllocEventID<event>();
+  AscendC::SetFlag<event>(id);
+  AscendC::WaitFlag<event>(id);
+  pipe->ReleaseEventID<event>(id);
+}
+
 template <typename T, uint32_t dstN, uint32_t dstM = 1>
 __aicore__ void copy_gm_to_ub(LocalTensor<T> dstTensor,
                               GlobalTensor<T> srcTensor, uint32_t realSrcN = 1,
@@ -43,20 +56,37 @@ __aicore__ void copy_gm_to_ub(LocalTensor<T> dstTensor,
   }
   if (maskShapeM != dstM || maskShapeN != dstN) {
     if constexpr (IsDuplicateSupported_v<T>) {
-      SetFlag<HardEvent::MTE2_V>(0);
-      WaitFlag<HardEvent::MTE2_V>(0);
-      SetFlag<HardEvent::MTE3_V>(0);
-      WaitFlag<HardEvent::MTE3_V>(0);
+      // A previous DMA may still be reading or writing this UB allocation.
+      m300_event_barrier<HardEvent::MTE2_V>();
+      m300_event_barrier<HardEvent::MTE3_V>();
       AscendC::Duplicate<T>(dstTensor, padValue, dstM * dstN);
-      SetFlag<HardEvent::V_MTE2>(0);
-      WaitFlag<HardEvent::V_MTE2>(0);
+      m300_event_barrier<HardEvent::V_MTE2>();
     }
   }
-  AscendC::DataCopyExtParams dataCopyParams(
-      maskShapeM, maskShapeN * sizeof(T), (realSrcN - maskShapeN) * sizeof(T),
-      (dstN - maskShapeN) * sizeof(T) / 32, 0);
+  if (maskShapeM == 0 || maskShapeN == 0) {
+    return;
+  }
   AscendC::DataCopyPadExtParams<T> padParams(isPad, 0, rightPadding, padValue);
-  AscendC::DataCopyPad(dstTensor, srcTensor, dataCopyParams, padParams);
+  const uint32_t blockLen = maskShapeN * sizeof(T);
+  const uint32_t dstStride = (dstN - maskShapeN) * sizeof(T) / 32;
+  // MTE2 places each UB row in whole 32B blocks; advance UB batch offset by
+  // physical 32B row pitch so subsequent batches land on exact row boundaries.
+  const uint64_t dstRowElements =
+      ((static_cast<uint64_t>(blockLen) + 31) / 32 + dstStride) *
+      (32 / sizeof(T));
+  uint32_t remaining = maskShapeM;
+  uint64_t dstOffset = 0;
+  uint64_t srcOffset = 0;
+  while (remaining > 0) {
+    uint32_t rows = remaining > MAX_DMA_ROWS ? MAX_DMA_ROWS : remaining;
+    AscendC::DataCopyExtParams dataCopyParams(
+        rows, blockLen, (realSrcN - maskShapeN) * sizeof(T), dstStride, 0);
+    AscendC::DataCopyPad(dstTensor[dstOffset], srcTensor[srcOffset],
+                         dataCopyParams, padParams);
+    dstOffset += static_cast<uint64_t>(rows) * dstRowElements;
+    srcOffset += static_cast<uint64_t>(rows) * realSrcN;
+    remaining -= rows;
+  }
 }
 
 template <typename T, uint32_t srcN, uint32_t srcM = 1>
@@ -74,19 +104,39 @@ __aicore__ void copy_ub_to_gm(GlobalTensor<T> dstTensor,
   const bool packed = srcN == maskShapeN && realdstN == maskShapeN;
   const uint64_t total = static_cast<uint64_t>(maskShapeM) * blockLen;
   const bool flat = packed && total <= 65535;
-  uint32_t blockCount = maskShapeM;
-  uint32_t burstLen = blockLen;
-  uint32_t srcStride = (srcPitch - blockLen) / kBlockBytes;
-  uint32_t dstStride = dstPitch - blockLen;
-  if (flat) {
-    blockCount = 1;
-    burstLen = static_cast<uint32_t>(total);
-    srcStride = 0;
-    dstStride = 0;
+  uint32_t remaining = maskShapeM;
+  uint32_t srcOffset = 0;
+  uint64_t dstOffset = 0;
+  while (remaining > 0) {
+    uint32_t rows;
+    uint32_t blockCount;
+    uint32_t burstLen;
+    uint32_t srcStride;
+    uint32_t dstStride;
+    if (flat) {
+      rows = maskShapeM;
+      blockCount = 1;
+      burstLen = static_cast<uint32_t>(total);
+      srcStride = 0;
+      dstStride = 0;
+    } else {
+      rows = remaining > MAX_DMA_ROWS ? MAX_DMA_ROWS : remaining;
+      blockCount = rows;
+      burstLen = blockLen;
+      srcStride = (srcPitch - blockLen) / kBlockBytes;
+      dstStride = dstPitch - blockLen;
+    }
+    AscendC::DataCopyExtParams dataCopyParams(blockCount, burstLen, srcStride,
+                                              dstStride, 0);
+    AscendC::DataCopyPad(dstTensor[dstOffset], srcTensor[srcOffset],
+                         dataCopyParams);
+    const uint32_t srcRowElements =
+        ((blockLen + kBlockBytes - 1) / kBlockBytes + srcStride) *
+        (kBlockBytes / sizeof(T));
+    srcOffset += rows * srcRowElements;
+    dstOffset += static_cast<uint64_t>(rows) * realdstN;
+    remaining -= rows;
   }
-  AscendC::DataCopyExtParams dataCopyParams(blockCount, burstLen, srcStride,
-                                            dstStride, 0);
-  AscendC::DataCopyPad(dstTensor, srcTensor, dataCopyParams);
 }
 
 template <typename T1, typename T2, uint32_t len>
