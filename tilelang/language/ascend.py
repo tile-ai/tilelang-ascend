@@ -538,6 +538,7 @@ def gemm_v0(A, B, C, transpose_A=False, transpose_B=False, init=False, kL0Size=1
     # Fused-bias argument validation and pointer. The bias vector rides the
     # call as an extra argument; the template string selects the TBias path.
     if bias is not None:
+        assert not use_hf32, "gemm_v0 bias + use_hf32 is not supported (the bias path has no HF32 mode)"
         bias_shape = _retrieve_shape(bias)
         assert len(bias_shape) in (1, 2) and bias_shape[-1] == N, (
             f"T.gemm_v0 bias must be a per-column vector of length {N}, shaped (N,) or (1, N), but got {tuple(bias_shape)}"
@@ -554,7 +555,10 @@ def gemm_v0(A, B, C, transpose_A=False, transpose_B=False, init=False, kL0Size=1
             f"{str(transpose_A).lower()}, {str(transpose_B).lower()}, {kL0Size}>"
         )
     else:
-        template = f"gemm_v0<{_dtype(A)}, {_dtype(C)}, {M}, {N}, {K}, {str(transpose_A).lower()}, {str(transpose_B).lower()}, {kL0Size}>"
+        template = (
+            f"gemm_v0<{_dtype(A)}, {_dtype(C)}, {M}, {N}, {K}, {str(transpose_A).lower()}, "
+            f"{str(transpose_B).lower()}, {kL0Size}, {str(use_hf32).lower()}>"
+        )
     args = [Aptr, Bptr, Cptr, init, n_actual]
     if bias is not None:
         args.append(_retrieve_ptr(bias, "r"))
