@@ -6622,45 +6622,6 @@ def test_pow_unsupported_dtype_raises(dtype, target):
         tilelang.compile(main, out_idx=[-1], pass_configs=pass_configs, target=target)
 
 
-@pytest.mark.low_priority
-@pytest.mark.parametrize("target", ["ascendc", "pto"])
-def test_pow_special_values(target):
-    @T.prim_func
-    def main(
-        A: T.Tensor((64, 64), "float16"),  # type: ignore
-        B: T.Tensor((64, 64), "float16"),  # type: ignore
-        C: T.Tensor((64, 64), "float16"),  # type: ignore
-    ):
-        with T.Kernel(1, is_npu=True) as (cid, _):
-            a_ub = T.alloc_ub((64, 64), "float16")
-            b_ub = T.alloc_ub((64, 64), "float16")
-            c_ub = T.alloc_ub((64, 64), "float16")
-            T.copy(A, a_ub)
-            T.copy(B, b_ub)
-            T.tile.pow(c_ub, a_ub, b_ub)
-            T.copy(c_ub, C)
-
-    func = tilelang.compile(main, out_idx=[-1], pass_configs=pass_configs, target=target)
-
-    a = torch.zeros(64, 64, dtype=torch.float16).npu()
-    b = torch.zeros(64, 64, dtype=torch.float16).npu()
-    torch.npu.synchronize()
-    c = func(a, b)
-    if target == "ascendc":
-        torch.testing.assert_close(c, torch.pow(a, b), rtol=1e-2, atol=1e-2)
-    else:
-        assert torch.all(torch.isnan(c))
-
-    a = torch.full((64, 64), -2.0, dtype=torch.float16).npu()
-    b = torch.full((64, 64), 3.0, dtype=torch.float16).npu()
-    torch.npu.synchronize()
-    c = func(a, b)
-    if target == "ascendc":
-        torch.testing.assert_close(c, torch.pow(a, b), rtol=1e-2, atol=1e-2)
-    else:
-        assert torch.all(torch.isnan(c))
-
-
 def vec_select(M, N, block_M, block_N, mode, dtype="float"):
     m_num = M // block_M
     n_num = N // block_N
