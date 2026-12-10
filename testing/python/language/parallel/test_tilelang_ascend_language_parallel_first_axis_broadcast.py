@@ -1,20 +1,22 @@
 """T.Parallel first-axis (row) broadcast regression tests.
 
-A 1D UB operand indexed by the first (outer) T.Parallel axis used to be lowered
-to a direct VEC operand whose UB address advances at element granularity
-(sub-32B for fp32) between rows. AscendC vector instructions require 32B-aligned
-UB addresses, so such a kernel trapped at first launch with a VEC UB alignment
-aicore exception.
+A row-constant UB operand (indices independent of the inner vector axis, e.g.
+``v[j]``, ``v[j + 1]`` or ``a[j, 0]``) used to be lowered to a direct VEC
+operand whose UB address advances at element granularity (sub-32B for fp32)
+between rows. AscendC vector instructions require 32B-aligned UB addresses, so
+such a kernel trapped at first launch with a VEC UB alignment aicore exception.
 
 The failing family reduces to a first-Parallel-axis broadcast contraction
 ``dk_i = sum_j v[j] * A[j, i]`` regardless of how the broadcast is expressed
 (bare Parallel loop, serial-row accumulation) and of the reduce direction.
-The lowering now routes the row-broadcast 1D operand through a scalar read
+The lowering now routes the row-constant operand through a scalar read
 (GetValue) + Muls/Addss (or falls back to a scalar serial loop for
 non-commutative ops), which has no block-alignment requirement.
 
 NOTE: these kernels target Ascend NPU and must be run on NPU hardware.
 """
+
+import re
 
 import pytest
 import tilelang
@@ -210,6 +212,81 @@ def first_axis_bcast_mul_imm_nested(DV: int, DK: int, dtype="float"):
     return main
 
 
+# ---------------------------------------------------------------------------
+# Same family with an affine row index (``v[j + 1]``): the load is still a
+# scalar per row, but the index is an expression rather than a bare variable.
+# ---------------------------------------------------------------------------
+@tilelang.jit(out_idx=[-1], pass_configs=pass_configs)
+def first_axis_bcast_mul_affine_index(DV: int, DK: int, dtype="float"):
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((DV, DK), dtype),
+        V: T.Tensor((DV + 1,), dtype),
+        DK_OUT: T.Tensor((DK,), dtype),
+    ):
+        with T.Kernel(1, threads=1, is_npu=True):
+            a_ub = T.alloc_ub((DV, DK), dtype)
+            v_ub = T.alloc_ub((DV + 1,), dtype)
+            buf2_ub = T.alloc_ub((DV, DK), dtype)
+            dk_ub = T.alloc_ub((DK,), dtype)
+            T.copy(A[0, 0], a_ub)
+            T.copy(V[0], v_ub)
+            for j, i in T.Parallel(DV, DK):
+                buf2_ub[j, i] = v_ub[j + 1] * a_ub[j, i]
+            T.reduce_sum(buf2_ub, dk_ub, dim=0)
+            T.copy(dk_ub, DK_OUT[0])
+
+    return main
+
+
+# ---------------------------------------------------------------------------
+# Row-constant 2D operand on the left (``a[j, 0]``): a scalar per row that lives
+# in a 2D buffer, so a 1D-only guard misses it and the whole row is read as a
+# vector (silently computing a[j, i] * a[j, i]).
+# ---------------------------------------------------------------------------
+@tilelang.jit(out_idx=[-1], pass_configs=pass_configs)
+def first_axis_bcast_row_const_2d(DV: int, DK: int, dtype="float"):
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((DV, DK), dtype),
+        DK_OUT: T.Tensor((DK,), dtype),
+    ):
+        with T.Kernel(1, threads=1, is_npu=True):
+            a_ub = T.alloc_ub((DV, DK), dtype)
+            buf2_ub = T.alloc_ub((DV, DK), dtype)
+            dk_ub = T.alloc_ub((DK,), dtype)
+            T.copy(A[0, 0], a_ub)
+            for j, i in T.Parallel(DV, DK):
+                buf2_ub[j, i] = a_ub[j, 0] * a_ub[j, i]
+            T.reduce_sum(buf2_ub, dk_ub, dim=0)
+            T.copy(dk_ub, DK_OUT[0])
+
+    return main
+
+
+@tilelang.jit(out_idx=[-1], pass_configs=pass_configs)
+def first_axis_bcast_row_const_2d_sub(DV: int, DK: int, dtype="float"):
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((DV, DK), dtype),
+        DK_OUT: T.Tensor((DK,), dtype),
+    ):
+        with T.Kernel(1, threads=1, is_npu=True):
+            a_ub = T.alloc_ub((DV, DK), dtype)
+            buf2_ub = T.alloc_ub((DV, DK), dtype)
+            dk_ub = T.alloc_ub((DK,), dtype)
+            T.copy(A[0, 0], a_ub)
+            for j, i in T.Parallel(DV, DK):
+                buf2_ub[j, i] = a_ub[j, 0] - a_ub[j, i]
+            T.reduce_sum(buf2_ub, dk_ub, dim=0)
+            T.copy(dk_ub, DK_OUT[0])
+
+    return main
+
+
 def _make_inputs(DV, DK, dtype):
     torch_dtype = torch.float16 if dtype == "float16" else torch.float32
     a = torch.randn(DV, DK).to(torch_dtype).npu()
@@ -231,6 +308,30 @@ def _ref_mul_reduce1(a, v):
 
 def _ref_sub_reduce0(a, v):
     return (v.unsqueeze(-1).float() - a.float()).sum(0)
+
+
+def _make_inputs_affine(DV, DK, dtype):
+    torch_dtype = torch.float16 if dtype == "float16" else torch.float32
+    a = torch.randn(DV, DK).to(torch_dtype).npu()
+    v = torch.randn(DV + 1).to(torch_dtype).npu()
+    return a, v
+
+
+def _ref_mul_affine_reduce0(a, v):
+    return (v[1:].unsqueeze(-1).float() * a.float()).sum(0)
+
+
+def _ref_row_const_2d_mul(a):
+    return (a.float()[:, 0:1] * a.float()).sum(0)
+
+
+def _ref_row_const_2d_sub(a):
+    return (a.float()[:, 0:1] - a.float()).sum(0)
+
+
+def _vector_op_repeats(src, op_name):
+    pattern = r"AscendC::" + op_name + r"<[^>]*>\(.*?MASK_PLACEHOLDER,\s*(\d+),"
+    return [int(value) for value in re.findall(pattern, src)]
 
 
 @pytest.mark.parametrize("dtype", ["float", "float16"])
@@ -264,6 +365,14 @@ def test_parallel_first_axis_bcast_serial_accum(setup_random_seed, dtype):
     out = func(a, v)
     ref = _ref_mul_reduce0(a, v)
     _assert_close(out, ref)
+    # The retained serial loop must only vectorize one inner row (DK elements)
+    # per iteration; the serial x parallel product would emit repeat > 1 and
+    # read/write past the per-row buffers.
+    src = func.get_kernel_source()
+    muls_repeats = _vector_op_repeats(src, "Muls")
+    add_repeats = _vector_op_repeats(src, "Add")
+    assert muls_repeats and all(repeat == 1 for repeat in muls_repeats)
+    assert add_repeats and all(repeat == 1 for repeat in add_repeats)
 
 
 @pytest.mark.parametrize("dtype", ["float", "float16"])
@@ -310,3 +419,42 @@ def test_parallel_first_axis_bcast_mul_imm_nested(setup_random_seed, dtype):
     out = func(a, v)
     ref = (a.cpu().float() + (v.cpu() * 2.0).unsqueeze(-1)).sum(0)
     torch.testing.assert_close(out.cpu().float(), ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", ["float", "float16"])
+def test_parallel_first_axis_bcast_mul_affine_index(setup_random_seed, dtype):
+    DV, DK = 16, 32
+    func = first_axis_bcast_mul_affine_index(DV, DK, dtype)
+    a, v = _make_inputs_affine(DV, DK, dtype)
+    torch.npu.synchronize()
+    out = func(a, v)
+    ref = _ref_mul_affine_reduce0(a, v)
+    _assert_close(out, ref)
+
+
+@pytest.mark.parametrize("dtype", ["float", "float16"])
+def test_parallel_first_axis_bcast_row_const_2d(setup_random_seed, dtype):
+    DV, DK = 16, 32
+    func = first_axis_bcast_row_const_2d(DV, DK, dtype)
+    a, _ = _make_inputs(DV, DK, dtype)
+    torch.npu.synchronize()
+    out = func(a)
+    ref = _ref_row_const_2d_mul(a)
+    _assert_close(out, ref)
+
+
+@pytest.mark.parametrize("dtype", ["float", "float16"])
+def test_parallel_first_axis_bcast_row_const_2d_sub(setup_random_seed, dtype):
+    if dtype == "float16":
+        pytest.skip(
+            "fp16 Sub with a row-constant 2D operand takes the scalar serial "
+            "fallback, and bisheng rejects scalar half arithmetic in aicore "
+            "functions ('half precision operation is not allowed')"
+        )
+    DV, DK = 16, 32
+    func = first_axis_bcast_row_const_2d_sub(DV, DK, dtype)
+    a, _ = _make_inputs(DV, DK, dtype)
+    torch.npu.synchronize()
+    out = func(a)
+    ref = _ref_row_const_2d_sub(a)
+    _assert_close(out, ref)
