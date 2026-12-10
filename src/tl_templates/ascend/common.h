@@ -91,7 +91,7 @@ CATLASS_DEVICE void disable_dma_atomic_compat() {
 
 // Linear GM->L1 staging for row vectors ((1,N) bias / dequant-scale class):
 // keeps the L1 content in the linear arrangement that the C2 bias-table
-// staging (CopyL1ToBT) and gemm_v0_bias expect. copy_gm_to_l1 would store the
+// staging (CopyL1ToBT) and matmul_bias expect. copy_gm_to_l1 would store the
 // row as a zN fractal, which the linear C2 read then misinterprets.
 template <typename T, uint32_t dstN>
 CATLASS_DEVICE void
@@ -1674,7 +1674,7 @@ CATLASS_DEVICE void tail_reduce_min(LocalTensor<T> out, LocalTensor<T> src,
 }
 
 static constexpr uint32_t L0AB_EVENT = 0;
-// Dedicated event id for the gemm_v0_bias L1->C2 staging, kept outside the
+// Dedicated event id for the matmul_bias L1->C2 staging, kept outside the
 // L0AB_EVENT 0/1 ping-pong slots the A/B pipeline owns.
 static constexpr uint32_t BIAS_EVENT = 2;
 
@@ -1888,7 +1888,7 @@ gemm_v0(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
   WaitFlag<HardEvent::M_FIX>(L0AB_EVENT);
 }
 
-// gemm_v0_bias: gemm_v0 with an optional per-column fused bias. The bias
+// matmul_bias: gemm_v0 with an optional per-column fused bias. The bias
 // vector (L1, length = N, dtype = accumulator dtype) is staged into the
 // caller-held C2 bias table on the accumulating first tile of each N-band;
 // Mmad's bias-table source path (cmatrixSource=1) adds it in that first
@@ -1898,7 +1898,7 @@ gemm_v0(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
 template <typename T1, typename T2, typename TBias, uint32_t M, uint32_t N,
           uint32_t K, bool transpose_A, bool transpose_B, uint32_t kL0Size>
 CATLASS_DEVICE void
-gemm_v0_bias(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
+matmul_bias(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
              LocalTensor<T2> const &C,
              AscendC::TBuf<AscendC::TPosition::A2> &l0a_,
              AscendC::TBuf<AscendC::TPosition::B2> &l0b_, bool clear,
@@ -1915,7 +1915,7 @@ gemm_v0_bias(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
   // ---- mirrors gemm_v0's pipeline (kept in textual sync with it) ----
   static_assert(kL0Size % 16 == 0, "kL0Size must be a multiple of 16");
   if constexpr (std::is_same_v<T1, int4b_t>) {
-    static_assert(K % 64 == 0, "gemm_v0_bias int4 unsupported");
+    static_assert(K % 64 == 0, "matmul_bias int4 unsupported");
   }
   constexpr uint32_t ELE_NUM_PER_C0 = EleNumPerC0<T1>();
   constexpr uint32_t kL0split = (K + kL0Size - 1) / kL0Size;
@@ -1923,7 +1923,7 @@ gemm_v0_bias(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
   auto l0b = l0b_.Get<T1>();
   constexpr uint32_t kL0Tail = K - (kL0split - 1) * kL0Size;
   static_assert(((M * kL0Size * sizeof(T1)) <= (32u * 1024u)) && (M % 16 == 0),
-                "gemm_v0_bias: (M x kL0Size) A tile does not fit L0A slot");
+                "matmul_bias: (M x kL0Size) A tile does not fit L0A slot");
   constexpr uint32_t nMaxByL0B =
       (32u * 1024u * 8 / ElementSizeBits<T1>()) / kL0Size;
   constexpr uint32_t nTile = (transpose_B || N <= nMaxByL0B) ? N : nMaxByL0B;

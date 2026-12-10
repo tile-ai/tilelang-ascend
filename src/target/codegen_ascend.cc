@@ -909,14 +909,65 @@ void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
   stream << "AscendC::TBuf<AscendC::TPosition::B2> ascend_l0b;\n";
   this->PrintIndent();
   stream << "pipe.InitBuffer(ascend_l0b, " << l0b_size << ");\n";
-  // C2 bias table for the optional gemm_v0 fused-bias path. Resident in the
-  // kernel scope (same lifetime contract as l0a/l0b); sized for the largest
-  // fp32 per-column vector the L0C N extent can need -- unused by kernels that
-  // never pass bias.
-  this->PrintIndent();
-  stream << "AscendC::TBuf<AscendC::TPosition::C2> ascend_bias_table;\n";
-  this->PrintIndent();
-  stream << "pipe.InitBuffer(ascend_bias_table, 256 * 4);\n";
+  // C2 bias table for the optional matmul_bias fused-bias path, emitted only
+  // when the body actually calls it (non-bias kernels pay nothing). Resident
+  // in the kernel scope (same lifetime contract as l0a/l0b). The table holds
+  // one L0B band of the accumulator-dtype bias vector, so size it from the
+  // largest nTile across the body's matmul_bias calls.
+  uint32_t bias_table_bytes = 0;
+  PostOrderVisit(f->body, [&](const ObjectRef &node) {
+    // Match both TIR forms: the tl.ascend_gemm_v0 op call (args[0] is the
+    // template string) and the call_extern form.
+    const auto *call = node.as<CallNode>();
+    if (call == nullptr || call->args.empty()) {
+      return;
+    }
+    const auto *name = call->args[0].as<StringImmNode>();
+    if (name == nullptr) {
+      return;
+    }
+    std::string tmpl(name->value);
+    if (tmpl.find("matmul_bias<") == std::string::npos) {
+      return;
+    }
+    // Template: matmul_bias<T1, T2, TBias, M, N, K, transpose_A, transpose_B,
+    // kL0Size>
+    std::stringstream ss(tmpl.substr(tmpl.find('<') + 1));
+    std::string t1, t2, tbias, m_tok, n_tok, k_tok, ta, tb, kl0;
+    if (std::getline(ss, t1, ',') && std::getline(ss, t2, ',') &&
+        std::getline(ss, tbias, ',') && std::getline(ss, m_tok, ',') &&
+        std::getline(ss, n_tok, ',') && std::getline(ss, k_tok, ',') &&
+        std::getline(ss, ta, ',') && std::getline(ss, tb, ',') &&
+        std::getline(ss, kl0, '>')) {
+      auto dtype_size = [](const std::string &t) -> uint32_t {
+        if (t == "float" || t == "int" || t == "int32_t")
+          return 4;
+        if (t == "half" || t == "bfloat16_t" || t == "short")
+          return 2;
+        return 4; // conservative
+      };
+      uint32_t n = static_cast<uint32_t>(std::atoll(n_tok.c_str()));
+      uint32_t k_l0 = static_cast<uint32_t>(std::atoll(kl0.c_str()));
+      uint32_t t1_bits =
+          t1 == "half" || t1 == "bfloat16_t" ? 16 : (t1 == "int8_t" ? 8 : 32);
+      // Mirror gemm_v0's band split: nTile = transpose_B || N <= nMaxByL0B ? N
+      // : nMaxByL0B, nMaxByL0B = (32KB * 8 / bits(T1)) / kL0Size.
+      uint32_t n_max_by_l0b =
+          (32u * 1024u * 8u / t1_bits) / (k_l0 > 0 ? k_l0 : 1);
+      uint32_t n_tile = (tb == "true" || n <= n_max_by_l0b) ? n : n_max_by_l0b;
+      uint32_t elem = std::max(dtype_size(t2), dtype_size(tbias));
+      bias_table_bytes = std::max(bias_table_bytes, n_tile * elem);
+    }
+  });
+  if (bias_table_bytes > 0) {
+    // Round to the C2 table's 64B block granularity.
+    bias_table_bytes = (bias_table_bytes + 63u) / 64u * 64u;
+    this->PrintIndent();
+    stream << "AscendC::TBuf<AscendC::TPosition::C2> ascend_bias_table;\n";
+    this->PrintIndent();
+    stream << "pipe.InitBuffer(ascend_bias_table, " << bias_table_bytes
+           << ");\n";
+  }
 
   this->PrintIndent();
   stream << "AscendC::TBuf<AscendC::TPosition::A1> ascend_l1; "

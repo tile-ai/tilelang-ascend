@@ -634,6 +634,14 @@ def test_gemm_v0_bias_rejects_wrong_length(capfd):
     assert "per-column vector" in capfd.readouterr().err
 
 
+def test_gemm_v0_bias_rejected_on_pto():
+    # The pto gemm path has no C2 bias-table implementation and would
+    # silently misinterpret the call; it must fail loudly instead.
+    program = _gemm_v0_bias_kernel(256, 256, 256, 128, 128, 128)
+    with pytest.raises(Exception, match="pto target"):
+        _compile(program, "pto")
+
+
 # ============================================================
 # Supplementary dtype coverage tests
 # ============================================================

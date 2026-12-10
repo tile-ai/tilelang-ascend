@@ -549,9 +549,9 @@ def gemm_v0(A, B, C, transpose_A=False, transpose_B=False, init=False, kL0Size=1
             f"Mmad converts on read (catlass 20_matmul_bias semantics), but got {_dtype(bias)}"
         )
     if bias is not None:
-        # C++ helper: gemm_v0_bias<T1, T2, TBias, M, N, K, transpose_A, transpose_B, kL0Size>
+        # C++ helper: matmul_bias<T1, T2, TBias, M, N, K, transpose_A, transpose_B, kL0Size>
         template = (
-            f"gemm_v0_bias<{_dtype(A)}, {_dtype(C)}, {_dtype(bias)}, {M}, {N}, {K}, "
+            f"matmul_bias<{_dtype(A)}, {_dtype(C)}, {_dtype(bias)}, {M}, {N}, {K}, "
             f"{str(transpose_A).lower()}, {str(transpose_B).lower()}, {kL0Size}>"
         )
     else:
