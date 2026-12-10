@@ -11,7 +11,6 @@
 #include "catlass/gemm/tile/atlasa2/copy_l1_to_l0a.hpp"
 #include "catlass/gemm/tile/atlasa2/copy_l1_to_l0b.hpp"
 #include "catlass/gemm/tile/atlasa2/copy_ub_to_gm.hpp"
-#include "catlass/gemm/tile/copy_l1_to_fp.hpp"
 #include "catlass/layout/layout.hpp"
 #include "copy_gm_to_l1_faq.h"
 
@@ -384,53 +383,72 @@ copy_l0c_to_gm(GlobalTensor<T2> dstTensor, LocalTensor<T1> srcTensor,
   tileCopier(dst, src, unitFlag);
 }
 
-// Explicit Fixpipe path used by the aligned A3 INT8 matmul example.
-// The caller validates the positive power-of-two scale and FP16 range.
+// Quantized L0C->GM epilogue: the Fixpipe applies deqScale while writing out
+// (PER_TENSOR granularity; acc/out pairs follow the catlass A2 quant-mode
+// matrix -- float -> int8/uint8, int32 -> int8/uint8, int32 -> half).
+template <typename T1, typename T2, typename LayoutGM, uint32_t srcM,
+          uint32_t srcN, bool enRelu = false>
+CATLASS_DEVICE void
+copy_l0c_to_gm_quant(GlobalTensor<T2> dstTensor, LocalTensor<T1> srcTensor,
+                     uint32_t realDstN = 1, uint32_t realTailM = 0,
+                     uint32_t realTailN = 0, uint8_t unitFlag = 0,
+                     float deqScale = 1.0f) {
+  static_assert(
+      std::is_same_v<LayoutGM, layout::RowMajor>,
+      "copy_l0c_to_gm_quant only supports RowMajor GM output: the catlass "
+      "quantized CopyL0CToGm specializations are RowMajor-only");
+  uint32_t tailM = realTailM == 0 ? srcM : realTailM;
+  uint32_t tailN = realTailN == 0 ? srcN : realTailN;
+  auto srcLayout =
+      Catlass::layout::zN::MakeLayoutInL0C(Catlass::MatrixCoord(srcM, srcN));
+  auto dstLayout =
+      Catlass::layout::RowMajor(tailM, tailN, static_cast<int64_t>(realDstN));
+  using QuantCopier =
+      CopyL0CToGm<ArchTag, T1, Gemm::GemmType<T2, Catlass::layout::RowMajor>,
+                  ScaleGranularity::PER_TENSOR, enRelu>;
+  QuantCopier tileCopier{typename QuantCopier::Params{deqScale}};
+  tileCopier(dstTensor, srcTensor, dstLayout, srcLayout, unitFlag);
+}
+
 template <uint32_t M, uint32_t N>
 CATLASS_DEVICE void
 copy_l0c_to_gm_per_tensor_fp16(GlobalTensor<half> dst, LocalTensor<int32_t> src,
                                uint32_t dst_pitch, float scale) {
-  using Copier = Catlass::Gemm::Tile::CopyL0CToGm<
-      ArchTag, int32_t, Catlass::Gemm::GemmType<half, layout::RowMajor>,
-      Catlass::Gemm::Tile::ScaleGranularity::PER_TENSOR>;
-  const auto src_layout = layout::zN::MakeLayoutInL0C(MatrixCoord(M, N));
-  const layout::RowMajor dst_layout(M, N, dst_pitch);
-  Copier copier(typename Copier::Params{scale});
-  copier(dst, src, dst_layout, src_layout);
+  copy_l0c_to_gm_quant<int32_t, half, LayoutGM, M, N>(dst, src, dst_pitch, 0, 0,
+                                                      0, scale);
 }
 
-// One explicit A3 epilogue per cube. The GM tensor contains prevalidated
-// uint64 scale words. L1 staging is a separate allocation from the operands.
+// The staging tile contains one prepacked uint64 scale per output column.
 template <uint32_t M, uint32_t N>
-CATLASS_DEVICE void copy_l0c_to_gm_per_channel_fp16(
-    GlobalTensor<half> dst, LocalTensor<int32_t> src, uint32_t dst_pitch,
-    GlobalTensor<uint64_t> scale_gm, LocalTensor<uint32_t> scale_storage) {
+CATLASS_DEVICE void copy_fixpipe_scale_to_l1(LocalTensor<uint32_t> storage,
+                                             GlobalTensor<uint64_t> scales) {
+  static_assert(N > 0 && N % (BYTE_PER_BLK_FP / sizeof(uint64_t)) == 0,
+                "Fixpipe scale tile must cover whole 128-byte blocks");
   using Vector = layout::VectorLayout;
-  using ScaleGM =
-      Catlass::Gemm::GemmType<uint64_t, Vector, AscendC::TPosition::GM>;
-  using ScaleL1 =
-      Catlass::Gemm::GemmType<uint64_t, Vector, AscendC::TPosition::A1>;
-  using ScaleFP =
-      Catlass::Gemm::GemmType<uint64_t, Vector, AscendC::TPosition::C2PIPE2GM>;
-  using Copier = Catlass::Gemm::Tile::CopyL0CToGm<
-      ArchTag, int32_t, Catlass::Gemm::GemmType<half, layout::RowMajor>,
-      Catlass::Gemm::Tile::ScaleGranularity::PER_CHANNEL>;
-
-  // This opt-in epilogue owns the FP buffer at byte offset zero.
-  const LocalTensor<uint64_t> scale_fp(AscendC::TPosition::C2PIPE2GM, 0, N);
-  const auto scale_l1 = scale_storage.template ReinterpretCast<uint64_t>();
+  using ScaleGM = Gemm::GemmType<uint64_t, Vector, TPosition::GM>;
+  using ScaleL1 = Gemm::GemmType<uint64_t, Vector, TPosition::A1>;
   const Vector scale_layout(N);
-  Catlass::Gemm::Tile::CopyGmToL1<ArchTag, ScaleGM, ScaleL1>{}(
-      scale_l1, scale_gm, scale_layout, scale_layout);
-  AscendC::SetFlag<AscendC::HardEvent::MTE2_FIX>(7);
-  AscendC::WaitFlag<AscendC::HardEvent::MTE2_FIX>(7);
-  Catlass::Gemm::Tile::CopyL1ToFP<ArchTag, ScaleL1, ScaleFP>{}(
-      scale_fp, scale_l1, scale_layout, scale_layout);
-  AscendC::PipeBarrier<PIPE_FIX>();
+  CopyGmToL1<ArchTag, ScaleGM, ScaleL1>{}(
+      storage.template ReinterpretCast<uint64_t>(), scales, scale_layout,
+      scale_layout);
+}
 
+template <uint32_t M, uint32_t N>
+CATLASS_DEVICE void
+copy_l0c_to_gm_per_channel_fp16(GlobalTensor<half> dst,
+                                LocalTensor<int32_t> src, uint32_t dst_pitch,
+                                LocalTensor<uint32_t> scale_storage) {
   const auto src_layout = layout::zN::MakeLayoutInL0C(MatrixCoord(M, N));
-  const layout::RowMajor dst_layout(M, N, dst_pitch);
-  Copier{}(dst, src, scale_fp, dst_layout, src_layout, 0);
+  AscendC::FixpipeParamsV220 params{};
+  params.mSize = M;
+  params.nSize = N;
+  params.srcStride = src_layout.stride(3) / src_layout.stride(0);
+  params.dstStride = dst_pitch;
+  params.quantPre = QuantMode_t::VDEQF16;
+  // The L1-workspace overload tiles scales to fit the quantization region
+  // of FIXBUF, including when N exceeds its 256 scale words on A2/A3.
+  AscendC::Fixpipe<half, int32_t, AscendC::CFG_ROW_MAJOR>(
+      dst, src, scale_storage.template ReinterpretCast<uint64_t>(), params);
 }
 
 template <uint32_t M, uint32_t N, uint32_t K, uint32_t block_M,

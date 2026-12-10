@@ -16,6 +16,7 @@
 #include <tvm/tir/stmt_functor.h>
 
 #include <cmath>
+#include <cstdio>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -1306,6 +1307,41 @@ CodeGenTileLangAscend::PrintBufferOffset(const CallNode *call_arg_node,
   return _var_name;
 }
 
+std::string
+CodeGenTileLangAscend::PrintScalarBufferIndex(const CallNode *access_ptr,
+                                              const PrimExpr &dense_offset) {
+  // The scalar index carried by a buffer operand is the dense logical offset
+  // computed by the frontend. The physical position depends on the FINAL
+  // storage scope, which is only known here, after AscendInferBufferScope and
+  // Flatten2DBuffer: shared.ub rows are padded to a 32-byte boundary
+  // (kLogicBufferShapes records {M, N_aligned, valid_M, valid_N}), so rows
+  // beyond the first live at row * N_aligned. Upgrade against that layout
+  // here -- the same address rule the write side (DataCopyPad's 32-byte row
+  // granularity) applies. Other scopes keep the dense offset.
+  PrimExpr index = dense_offset;
+  Var buffer_var = Downcast<Var>(access_ptr->args[1]);
+  if (GetPtrStorageScope(buffer_var) == "shared.ub" &&
+      buffer_shapes_.count(buffer_var)) {
+    Array<PrimExpr> shape = buffer_shapes_.at(buffer_var);
+    if (shape.size() == 4) {
+      const auto *valid_n = shape[3].as<IntImmNode>();
+      const auto *aligned_n = shape[1].as<IntImmNode>();
+      if (valid_n != nullptr && aligned_n != nullptr &&
+          aligned_n->value != valid_n->value) {
+        if (const auto *dense = dense_offset.as<IntImmNode>()) {
+          int64_t row = dense->value / valid_n->value;
+          index = Integer(static_cast<int64_t>(
+              dense->value + row * (aligned_n->value - valid_n->value)));
+        } else {
+          index = dense_offset +
+                  truncdiv(dense_offset, shape[3]) * (shape[1] - shape[3]);
+        }
+      }
+    }
+  }
+  return PrintExpr(index);
+}
+
 void CodeGenTileLangAscend::AddDeclStream(std::ostringstream &ss,
                                           const std::string &str) {
   std::string content = ss.str();
@@ -1760,7 +1796,10 @@ void CodeGenTileLangAscend::CompareScalarCodegen(const CallNode *op,
     this->stream << "AscendC::PipeBarrier<PIPE_ALL>();\n";
     this->PrintIndent();
     this->stream << "auto " << var_name << "_scalar = " << var_name
-                 << ".GetValue(" << PrintExpr(op->args[para_idx + 1]) << ");\n";
+                 << ".GetValue("
+                 << PrintScalarBufferIndex(op->args[para_idx].as<CallNode>(),
+                                           op->args[para_idx + 1])
+                 << ");\n";
     var_names.push_back(var_name + "_scalar");
     para_idx++;
   } else {
@@ -2680,14 +2719,16 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
 
   const bool channel_fixpipe =
       op_name.rfind("tl::ascend::copy_l0c_to_gm_per_channel_fp16<", 0) == 0;
+  const bool scalar_fixpipe =
+      op_name.rfind("tl::ascend::copy_l0c_to_gm_per_tensor_fp16<", 0) == 0;
 
   static const std::unordered_map<std::string, int> kCopyOpExtraArgs = {
-      {"copy_l0c_to_gm", 3},       {"copy_gm_to_l1", 3},
-      {"copy_l1_to_l0a", 2},       {"copy_l1_to_l0b", 2},
-      {"copy_gm_to_ub", 4},        {"copy_ub_to_gm", 3},
-      {"atomic_add_ub_to_gm", 3},  {"atomic_add_l0c_to_gm", 3},
-      {"copy_ub_to_ub", 6},        {"copy_ub_column_pack", 1},
-      {"copy_ub_column_unpack", 2}};
+      {"copy_l0c_to_gm", 3},        {"copy_gm_to_l1", 3},
+      {"copy_l1_to_l0a", 2},        {"copy_l1_to_l0b", 2},
+      {"copy_gm_to_ub", 4},         {"copy_ub_to_gm", 3},
+      {"atomic_add_ub_to_gm", 3},   {"atomic_add_l0c_to_gm", 3},
+      {"copy_ub_to_ub", 6},         {"copy_ub_column_pack", 1},
+      {"copy_ub_column_unpack", 2}, {"copy_fixpipe_scale_to_l1", 0}};
 
   bool found = false;
   int extra_args = 0;
@@ -2712,16 +2753,38 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
       extra_args = available;
     }
     if (channel_fixpipe) {
-      ICHECK_EQ(available, 3)
-          << "Channel Fixpipe expects a stride and two scale tensors";
+      ICHECK_EQ(available, 2)
+          << "Channel Fixpipe expects a stride and an L1 scale tile";
+    }
+    std::string scalar_literal;
+    if (scalar_fixpipe) {
+      // The optional final operand is the total reduction K, including all
+      // accumulated tiles. Legacy calls use the supported worst case K=1024.
+      ICHECK(available == 2 || available == 3);
+      const auto *k = available == 3 ? op->args[5].as<IntImmNode>() : nullptr;
+      ICHECK(available == 2 || (k && k->value > 0 && k->value <= 1024))
+          << "scalar Fixpipe requires a static reduction K in [1, 1024]";
+      const auto *scale = op->args[4].as<FloatImmNode>();
+      int exponent = 0;
+      ICHECK(scale && scale->value > 0 &&
+             scale->value == static_cast<float>(scale->value) &&
+             std::frexp(scale->value, &exponent) == 0.5)
+          << "scalar Fixpipe scale must be a static positive power of two "
+             "representable in FP32";
+      ICHECK_LE(16384.0 * (k ? k->value : 1024) * scale->value, 65504.0)
+          << "scalar Fixpipe result may exceed the FP16 range";
+      scalar_literal = "0x1p" + std::to_string(exponent - 1) + "f";
+      extra_args = 2;
     }
     std::vector<std::string> var_names;
     for (int i = 0; i < extra_args; ++i) {
       const auto &expr = op->args[3 + i];
-      if (channel_fixpipe && i > 0) {
+      if (scalar_fixpipe && i == 1) {
+        var_names.push_back(scalar_literal);
+      } else if (channel_fixpipe && i == 1) {
         const auto *access = expr.as<CallNode>();
         ICHECK(access && access->op.same_as(builtin::tvm_access_ptr()))
-            << "Channel Fixpipe scale arguments must be tensor access pointers";
+            << "Channel Fixpipe expects an L1 scale access pointer";
         var_names.push_back(PrintBufferOffset(access, true));
       } else {
         var_names.push_back(PrintExpr(expr));
@@ -2812,6 +2875,29 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
     if (op_name.find("copy_l0c_to_gm") != std::string::npos &&
         static_cast<int>(op->args.size()) >= kL0cToGmArgc) {
       this->stream << ", " << PrintExpr(op->args[kL0cToGmArgc - 1]);
+    }
+    // copy_l0c_to_gm_quant carries the scale behind unitFlag.
+    constexpr int kL0cToGmQuantArgc = 11;
+    if (op_name.find("copy_l0c_to_gm_quant") != std::string::npos &&
+        static_cast<int>(op->args.size()) >= kL0cToGmQuantArgc) {
+      // PrintExpr's default precision cannot round-trip an fp32 literal, and
+      // a lost mantissa bit moves the value across fixpipe rounding
+      // boundaries. Emit with 9 significant digits, which always round-trips.
+      const auto *scale_imm =
+          op->args[kL0cToGmQuantArgc - 1].as<FloatImmNode>();
+      ICHECK(scale_imm != nullptr)
+          << "copy_l0c_to_gm_quant expects a constant scale";
+      ICHECK(std::isfinite(scale_imm->value)) << "copy scale must be finite";
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%.9g", scale_imm->value);
+      std::string literal(buf);
+      // %.9g drops the decimal point for integral values; "1f" is not a
+      // valid C++ float literal, so restore it.
+      if (literal.find('.') == std::string::npos &&
+          literal.find('e') == std::string::npos) {
+        literal += ".0";
+      }
+      this->stream << ", " << literal << "f";
     }
 
     this->stream << ");\n";
@@ -3190,7 +3276,8 @@ void CodeGenTileLangAscend::EmitSelectedRawScalar(
     scalar = buffer + "_scalar";
     this->PrintIndent();
     this->stream << "auto " << scalar << " = " << buffer << ".GetValue("
-                 << PrintExpr(semantic_args[semantic_args.size() - 2])
+                 << PrintScalarBufferIndex(
+                        access, semantic_args[semantic_args.size() - 2])
                  << ");\n";
   } else if (transformed_scalar) {
     // Negate or take the reciprocal before converting the scalar's type.

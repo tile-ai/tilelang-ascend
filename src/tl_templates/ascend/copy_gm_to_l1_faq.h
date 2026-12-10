@@ -6,8 +6,7 @@
 namespace tl::ascend {
 
 // Copy a [Tokens, Heads, 128] FP16 GM slice into an aligned, full zN[128,128]
-// L1 tile. The consumer indexes row head * Tokens + token. The caller owns the
-// MTE2 synchronization.
+// L1 tile. The consumer indexes row head * Tokens + token.
 template <class T, uint32_t TileRows, uint32_t HeadWidth, uint32_t Tokens,
           uint32_t Heads, uint32_t TokenStride>
 CATLASS_DEVICE void copy_gm_to_l1_faq(AscendC::LocalTensor<T> dst,
