@@ -341,7 +341,10 @@ private:
       if (!inner_for || inner_for->kind != ForKind::kParallel) {
         return arith::IRMutatorWithAnalyzer::VisitStmt_(op);
       }
-      PrimExpr total_elements = inner_for->extent * op->extent;
+      // The caller keeps this serial loop, so each iteration only covers the
+      // inner parallel extent. Using the serial x parallel product here would
+      // make every vector op read/write past its row buffer.
+      PrimExpr total_elements = inner_for->extent;
       std::unordered_set<const VarNode *> parallel_vars = {
           inner_for->loop_var.get()};
 
@@ -901,6 +904,13 @@ private:
     if (auto load = expr.as<BufferLoadNode>()) {
       Buffer input_buffer = load->buffer;
 
+      // A row-constant UB load cannot be read as a direct vector operand
+      // (sub-32B row stride traps the VEC instruction). Bail so VisitStmt_
+      // falls back to a scalar serial loop.
+      if (IsRowConstantUBLoad(input_buffer, load->indices)) {
+        return false;
+      }
+
       // Compact->aligned UB->UB copy (different inner/row width) cannot be
       // lowered to copy_ub_to_ub safely: the strided variant needs 32B-aligned
       // per-row UB addresses (sub-32B compact rows trap the VEC instruction),
@@ -939,6 +949,15 @@ private:
 
     if (IsUnaryOp(expr, &unary_op_type, &unary_input_buffer,
                   &unary_input_offset, parallel_vars)) {
+      const BufferLoadNode *unary_input_load = GetUnaryInputLoad(expr);
+      if (unary_input_load != nullptr &&
+          IsRowConstantUBLoad(unary_input_load->buffer,
+                              unary_input_load->indices)) {
+        // A row-constant UB input cannot be read as a direct vector operand
+        // (sub-32B row stride traps the VEC instruction). Bail so VisitStmt_
+        // falls back to a scalar serial loop.
+        return false;
+      }
       auto stmt = GenerateUnaryVectorCall(
           unary_op_type, output_buffer, output_offset,
           unary_input_buffer.value(), unary_input_offset, element_count, is_2d);
@@ -1096,13 +1115,38 @@ private:
       return false;
     }
 
+    bool left_is_row_constant = IsRowConstantUBLoad(operands[0]);
+
     if (auto load = operands[1].as<BufferLoadNode>()) {
       if (IsScalarAccess(load->indices, parallel_vars)) {
+        if (left_is_row_constant) {
+          // Both operands are row-constant scalars: no vector operand remains
+          // for the scalar-variant op. Bail so VisitStmt_ falls back to a
+          // scalar serial loop.
+          return false;
+        }
         PrimExpr scalar_offset =
             CalculateBufferOffset(load->indices, load->buffer, parallel_vars);
         auto stmt = GenerateBufferScalarVectorCall(
             op_type, output_buffer, output_offset, left_buffer, left_offset,
             load->buffer, scalar_offset, element_count, is_2d);
+        statements->push_back(stmt);
+        return true;
+      } else if (left_is_row_constant) {
+        // The left operand is a row-constant UB load: its address advances
+        // sub-32B per row and cannot be emitted as a direct VEC operand. Swap
+        // it into the scalar slot when the op is commutative (GetValue does a
+        // scalar read, which has no block alignment requirement); otherwise
+        // bail to the scalar serial fallback because no reversed scalar op
+        // exists.
+        if (!IsCommutativeScalarSwapOp(op_type)) {
+          return false;
+        }
+        PrimExpr right_offset =
+            CalculateBufferOffset(load->indices, load->buffer, parallel_vars);
+        auto stmt = GenerateBufferScalarVectorCall(
+            op_type, output_buffer, output_offset, load->buffer, right_offset,
+            left_buffer, left_offset, element_count, is_2d);
         statements->push_back(stmt);
         return true;
       } else {
@@ -1116,6 +1160,13 @@ private:
       }
 
     } else if (IsScalar(operands[1])) {
+      if (left_is_row_constant) {
+        // A row-constant UB left operand with an immediate scalar right
+        // operand: no vector operand remains for the scalar-variant op, and
+        // the load must not be emitted as a direct VEC operand. Bail so
+        // VisitStmt_ falls back to a scalar serial loop.
+        return false;
+      }
       auto stmt = GenerateScalarVectorCall(
           op_type, output_buffer, output_offset, left_buffer, left_offset,
           operands[1], element_count, is_2d);
@@ -1143,6 +1194,16 @@ private:
       return false;
     }
 
+    // A row-constant UB left operand cannot be emitted as a direct VEC
+    // operand (sub-32B row stride traps the VEC instruction). Swap it into
+    // the scalar slot when the op is commutative; otherwise bail before
+    // creating any temp buffer so VisitStmt_ falls back to a scalar serial
+    // loop.
+    bool left_is_row_constant = IsRowConstantUBLoad(operands[0]);
+    if (left_is_row_constant && !IsCommutativeScalarSwapOp(op_type)) {
+      return false;
+    }
+
     Buffer tmp =
         CreateTempBufferLike(output_buffer, element_count, inner_vec_len);
     PrimExpr tmp_offset = IntImm(DataType::Int(32), 0);
@@ -1150,6 +1211,14 @@ private:
     if (!DecomposeExpression(operands[1], tmp, tmp_offset, element_count,
                              parallel_vars, statements, is_2d, inner_vec_len)) {
       return false;
+    }
+
+    if (left_is_row_constant) {
+      auto stmt = GenerateBufferScalarVectorCall(
+          op_type, output_buffer, output_offset, tmp, tmp_offset, left_buffer,
+          left_offset, element_count, is_2d);
+      statements->push_back(stmt);
+      return true;
     }
 
     auto stmt = GenerateBinaryVectorCall(op_type, output_buffer, output_offset,
@@ -1442,6 +1511,57 @@ private:
     }
 
     return false;
+  }
+
+  // True when the load is constant along the vectorized axis: it lives in UB
+  // and none of its indices depend on the vector dim var (e.g. v_ub[j],
+  // v_ub[j + 1], a_ub[j, 0]). Inside a row body such an operand is a scalar
+  // per row and must not be emitted as a direct VEC operand: its address would
+  // advance at element granularity (sub-32B for fp32) and AscendC vector
+  // instructions require 32B-aligned UB addresses. The check mirrors
+  // IsScalarAccess so multi-dim buffers and affine indices are covered too.
+  bool IsRowConstantUBLoad(const Buffer &buffer,
+                           const Array<PrimExpr> &indices) {
+    if (is_2d_vectorizing_) {
+      // In 2D-vectorized mode the [0, 0] loads produced by broadcast
+      // materialization are whole-buffer placeholders, not row scalars.
+      return false;
+    }
+    if (!IsUnifiedBuffer(buffer)) {
+      return false;
+    }
+    return IsScalarAccess(indices, {});
+  }
+
+  bool IsRowConstantUBLoad(const PrimExpr &operand) {
+    const auto *load = operand.as<BufferLoadNode>();
+    if (load == nullptr) {
+      return false;
+    }
+    return IsRowConstantUBLoad(load->buffer, load->indices);
+  }
+
+  // Extract the direct BufferLoad input of a unary expression matched by
+  // IsUnaryOp (a call argument or the non-zero side of a relu-style Max).
+  const BufferLoadNode *GetUnaryInputLoad(const PrimExpr &expr) {
+    if (auto call = expr.as<CallNode>()) {
+      return call->args[0].as<BufferLoadNode>();
+    }
+    if (auto max_node = expr.as<MaxNode>()) {
+      if (auto load = max_node->a.as<BufferLoadNode>()) {
+        return load;
+      }
+      return max_node->b.as<BufferLoadNode>();
+    }
+    return nullptr;
+  }
+
+  // Binary ops whose operands can be swapped without changing semantics, so a
+  // row-constant left operand can be moved into the scalar slot of the
+  // Muls/Addss-style lowering instead of a direct VEC operand.
+  bool IsCommutativeScalarSwapOp(const Op &op_type) {
+    return op_type.same_as(tl::ascend_add()) ||
+           op_type.same_as(tl::ascend_mul());
   }
 
   PrimExpr CreateAccessPtr(const Buffer &buffer, const DataType &dtype,
