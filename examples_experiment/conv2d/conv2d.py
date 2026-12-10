@@ -650,7 +650,13 @@ def _pre_weight_kernel(
                     co = cid * COB + ci
                     if co < Cout:
                         # wide 1D read; pad_value zero-fills [src_row, src_pad)
-                        T.copy(W[co, 0:src_row], a_in[0:src_pad], pad_value=0.0)
+                        if src_row == 1:
+                            # 1-wide GM row is a 1-element column for #2017;
+                            # load the element and zero the pad explicitly.
+                            T.tile.fill(a_in, 0.0)
+                            T.copy(W[co, 0:src_row], a_in[0:src_row])
+                        else:
+                            T.copy(W[co, 0:src_row], a_in[0:src_pad], pad_value=0.0)
                         if cast_mode == 1:
                             a32 = T.alloc_ub((src_pad,), "float32")
                             T.copy(a_in, a32)
@@ -808,7 +814,15 @@ def _pre_fused_plane_kernel(
                     for ci in T.serial(COB):
                         co = cid * COB + ci
                         if co < Cout:
-                            T.copy(Wt[co, 0:src_row], a_in[0:src_pad], pad_value=0.0)
+                            if src_row == 1:
+                                # A 1-wide GM row is a 1-element column to the
+                                # #2017 DMA check, which then rejects the padded
+                                # (src_pad-wide) 1-D UB destination. Load the
+                                # single element and zero the pad explicitly.
+                                T.tile.fill(a_in, 0.0)
+                                T.copy(Wt[co, 0:src_row], a_in[0:src_row])
+                            else:
+                                T.copy(Wt[co, 0:src_row], a_in[0:src_pad], pad_value=0.0)
                             if cast_mode == 1:
                                 a32 = T.alloc_ub((src_pad,), "float32")
                                 T.copy(a_in, a32)
@@ -980,7 +994,13 @@ def _pre_weight_split_kernel(Cout, Cin, TAPS, Cin_pad, Kpad, bias_col, bias_len,
                     for ci in T.serial(COB):
                         co = cid * COB + ci
                         if co < Cout:
-                            T.copy(W[co, 0:src_row], w32[0:src_pad], pad_value=0.0)
+                            if src_row == 1:
+                                # 1-wide GM row is a 1-element column for #2017;
+                                # load the element and zero the pad explicitly.
+                                T.tile.fill(w32, 0.0)
+                                T.copy(W[co, 0:src_row], w32[0:src_row])
+                            else:
+                                T.copy(W[co, 0:src_row], w32[0:src_pad], pad_value=0.0)
                             T.tile.mul(w32, w32, swa2[0])
                             T.copy(w32, hi16)
                             if has_bias:
