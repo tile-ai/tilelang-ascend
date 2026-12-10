@@ -46,7 +46,7 @@ logits[r,p] = sum_h relu( dot(q[r,h,:], decode(k_cache[blk, off, :])) * scale_ca
 
 | Component | Choice | Reason |
 |-----------|--------|--------|
-| Main kernel | one block owns `pages_per_block` consecutive 64-pool pages of one row; each of the two AIVs owns `pages_per_block // 2` whole pages: clamped page-table lookup, one bulk 8KB page gather, one whole-page E4M3 decode, then its own contiguous pool range of the score post-processing; the Cube consumes two pages per iteration (one 128x128 key load, one 128x32 GEMM, one fixpipe) | whole pages halve the per-page copy/barrier/cross-core statements and the Cube iterations; the 128x32 GEMM fits the L0 budget (32KB L0A, 16KB L0C) |
+| Main kernel | one block owns `pages_per_block` consecutive 64-pool pages of one row; each of the two AIVs owns `pages_per_block // 2` whole pages and decodes them in pairs: page A's copies are issued first, page B's copies in the middle of page A's decode chain, and the Cube / post-processing use the same pair granularity (two 128x128 key loads, two 128x32 GEMMs, two fixpipes, two score copies) | pairs halve the per-page statements and let page B's MTE2 run under page A's decode; the 128x32 GEMM fits the L0 budget (32KB L0A, 16KB L0C) |
 | Page batching | `pages_per_block` defaults to enough pages to cover the device's AI Cores once per row, capped at 8 (the host rounds an odd value up to even) | the 8-pages/block optimum measured on the earlier build still sets the default; the auto cross-core sync now emits one flag pair per two-page iteration, and the flag counter saturates above 16 pages |
 | Validity mask | built in-kernel (0 inside the range with a valid page, -inf otherwise) and added after the head reduce; invalid pages are marked while their keys are decoded, and a batch that is not fully covered by the range evaluates the range mask on 256B-aligned 1D vectors; fully covered batches skip it | removes a separate mask kernel (previously ~25% of device time); the fast path keeps the common full-range case free of mask work |
 | CV exchange | explicit `workspace_keys` / `workspace_scores` GM buffers, one producer/consumer pair each; auto cross-core sync | the `threads=2` vid-reduction path mis-splits this kernel's sub-region copies and small compare/broadcast/index ops (confirmed with probes) |
@@ -60,42 +60,42 @@ page table backing every page (the pattern used by the upstream tests).
 
 | R (rows) | max_num_pools | grid (blocks) | pages/block | kernel-only (us) | ns / pool-row |
 |----------|---------------|---------------|-------------|------------------|---------------|
-| 2 | 128 | 2 | 2 | 9.3 | 36.3 |
-| 8 | 1,024 | 16 | 8 | 20.3 | 2.48 |
-| 4 | 32,768 | 256 | 8 | 170.4 | 1.30 |
-| 32 | 32,768 | 2,048 | 8 | 1,288.2 | 1.23 |
+| 2 | 128 | 2 | 4 | 11.9 | 46.5 |
+| 8 | 1,024 | 16 | 8 | 18.5 | 2.26 |
+| 4 | 32,768 | 256 | 8 | 153.5 | 1.17 |
+| 32 | 32,768 | 2,048 | 8 | 1,145.8 | 1.09 |
 
 All four rows are the current build, which includes the fast-path mask,
-bit-sign decode, int16-lane decode, batched post-processing and whole-page
-ownership (§8). The R=2 shape launches only 2 blocks (2 of 20 AI Cores, 10%
-occupancy; the host rounds its 1 page/block up to 2) and is bound by the
-launch/prologue, which is why its ns/pool-row is ~28x the large shapes'.
-Against the previous build, measured interleaved on the same device
-(211.1 / 1,635.1 us), the whole-page form is 19.3% (R=4) and 21.2% (R=32)
-faster with bit-identical outputs; against this PR's first version
-(664.9 / 4,978.9 us) it is 3.90x / 3.87x, and against the 8-pages/block
-pre-optimization baseline (330.5 / 2,557.5 us) 48.4% / 49.6%. Run-to-run
+bit-sign decode, int16-lane decode, batched post-processing, whole-page
+ownership and the pair prefetch (§8). The R=2 shape launches only 2 blocks
+(2 of 20 AI Cores, 10% occupancy; the host rounds its 1 page/block up to 4)
+and is bound by the launch/prologue, which is why its ns/pool-row is ~43x the
+large shapes'. Against the previous build, measured interleaved on the same
+device (172.0 / 1,286.7 us), the pair prefetch is 10.8% (R=4) and 10.9%
+(R=32) faster with bit-identical outputs; against this PR's first version
+(664.9 / 4,978.9 us) it is 4.33x / 4.35x, and against the 8-pages/block
+pre-optimization baseline (330.5 / 2,557.5 us) 53.6% / 55.2%. Run-to-run
 variance is below 2%.
 
 ## 5. Performance Analysis
 
 msprof (`op`, R=4 / 32,768 pools, 512 AIVs, one launch, mean per AIV block):
 
-| Pipe (AIV) | first version (int32 decode) | int16 decode | batched post-processing | whole pages | whole pages vs batched post |
-|------------|------------------------------|--------------|-------------------------|-------------|-----------------------------|
-| Task Duration | 284.9 us | 252.4 us | 221.8 us | 176.4 us | −20.5% |
-| AIV block time | 20.94 us | 18.38 us | 16.02 us | 12.65 us | −21.0% |
-| vector | 10.66 us (51.0%) | 7.51 us (41.3%) | 6.35 us (39.8%) | 6.41 us (50.7%) | +0.9% |
-| scalar | 16.36 us (78.1%) | 13.64 us (74.0%) | 10.21 us (63.7%) | 8.63 us (68.2%) | −15.5% |
-| MTE2 | 4.29 us (20.5%) | 4.37 us (23.8%) | 4.46 us (27.8%) | 2.73 us (21.6%) | −38.8% |
-| MTE3 | 2.21 us (10.6%) | 2.22 us (12.2%) | 2.50 us (15.7%) | 1.03 us (8.1%) | −58.8% |
+| Pipe (AIV) | first version (int32 decode) | int16 decode | batched post-processing | whole pages | pair prefetch |
+|------------|------------------------------|--------------|-------------------------|-------------|---------------|
+| Task Duration | 284.9 us | 252.4 us | 221.8 us | 176.4 us | 159.7 us |
+| AIV block time | 20.94 us | 18.38 us | 16.02 us | 12.65 us | 11.36 us |
+| vector | 10.66 us (51.0%) | 7.51 us (41.3%) | 6.35 us (39.8%) | 6.41 us (50.7%) | 6.35 us (55.9%) |
+| scalar | 16.36 us (78.1%) | 13.64 us (74.0%) | 10.21 us (63.7%) | 8.63 us (68.2%) | 8.56 us (75.4%) |
+| MTE2 | 4.29 us (20.5%) | 4.37 us (23.8%) | 4.46 us (27.8%) | 2.73 us (21.6%) | 2.66 us (23.4%) |
+| MTE3 | 2.21 us (10.6%) | 2.22 us (12.2%) | 2.50 us (15.7%) | 1.03 us (8.1%) | 1.03 us (9.1%) |
 | other (sync waits, scalar-only) | 3.78 us (18.1%) | 4.28 us (23.3%) | 2.53 us (15.8%) | — | — |
 | AIV MTE2 + MTE3 instructions | 51 | 51 | 43 | — | — |
-| AIC block time | 16.52 us | 13.78 us | 13.42 us | 11.02 us | −17.9% |
-| AIC cube | 0.48 us (2.9%) | 0.48 us (3.5%) | 0.48 us (3.6%) | 0.38 us (3.5%) | −20.8% |
+| AIC block time | 16.52 us | 13.78 us | 13.42 us | 11.02 us | 10.05 us |
+| AIC cube | 0.48 us (2.9%) | 0.48 us (3.5%) | 0.48 us (3.6%) | 0.38 us (3.5%) | 0.38 us (3.8%) |
 
 The Task Duration row is one profiled launch; the graph-replay numbers in §4
-are ~3% lower (170.4 us) because the profiled launch includes the msprof
+are ~4% lower (153.5 us) because the profiled launch includes the msprof
 serialization.
 
 - The int16 decode moved exactly the vector lane: −3.15 us per AIV block
@@ -115,21 +115,25 @@ serialization.
   element work is unchanged — the earlier per-instruction fixed-overhead model
   does not extrapolate to this chain. The kernel-only numbers are −19.3%
   (R=4) and −21.2% (R=32), with bit-identical outputs.
-- The kernel is still latency/issue bound, not bandwidth bound: at 170.4 us the
-  effective bandwidth is ~120 MB / 170.4 us ~ 704 GB/s, about 59% of the
+- The pair prefetch moves the MTE2 lane by overlapping: AIV block
+  12.65 → 11.36 us (−10.2%) while every pipe's busy time is essentially
+  unchanged (vector 6.41 → 6.35, MTE2 2.73 → 2.66, MTE3 1.03, scalar
+  8.63 → 8.56), so the gain is the overlap itself, not less work. The AIC
+  block follows (11.02 → 10.05 us). The kernel-only numbers are −10.8%
+  (R=4) and −10.9% (R=32), again bit-identical.
+- The kernel is still latency/issue bound, not bandwidth bound: at 153.5 us the
+  effective bandwidth is ~120 MB / 153.5 us ~ 777 GB/s, about 65% of the
   1.2 TB/s HBM peak (an upper bound: the L2 serves most of the workspace
   traffic).
-- After all three steps, MTE2 + MTE3 are 3.76 us (30% of the AIV block) and
-  vector is 6.41 us (51%); the moves are now issued as 8 KB / 16 KB
-  transactions but still do not overlap the vector work. The simulator smoke
-  timeline (older build) shows the VECTOR x MTE2 overlap at 13-27% of MTE2, and
-  MTE3 never overlaps. Hiding MTE3 behind the decode (double buffering) was
-  implemented and measured a device regression (+7%, reverted), so the moves
-  stay exposed. The Cube stays nearly idle (3.5% of the AIC time) because one
+- After the prefetch, MTE2 + MTE3 are 3.69 us (32% of the AIV block);
+  vector is 6.35 us (56%) and scalar 8.56 us (75%). One page's MTE2 per pair
+  now runs under the other page's decode; MTE3 still does not overlap (a
+  double-buffered variant measured a device regression earlier, +7%,
+  reverted). The Cube stays nearly idle (3.8% of the AIC time) because one
   128x32 GEMM per two pages is tiny.
 - Batching pages is what removed the per-block overhead: at one page per block
   the original kernel takes 543 us; at 8 pages per block the pre-optimization
-  build was 330 us and the current build is 170.4 us (graph replay). Larger
+  build was 330 us and the current build is 153.5 us (graph replay). Larger
   batches are capped by the cross-core flag counter (16 pages hang, 8 are
   safe).
 
@@ -140,16 +144,18 @@ GEMM per page, the int16 decode and the post-processing at their peak rates)
 is about 40 us for R=4 / 32,768: read 14.4 us, cube 3.4 us, vector decode 32.8
 us, post-processing 5.5 us, i.e. vector bound. It excludes the ~100 MB
 workspace round-trip that A2 cannot avoid (Vector cannot write L1, so the
-decoded keys and the scores travel through GM). The current 170.4 us is about
-4.3x that bound, with an effective HBM bandwidth of ~704 GB/s (59% of peak; an
+decoded keys and the scores travel through GM). The current 153.5 us is about
+4.0x that bound, with an effective HBM bandwidth of ~777 GB/s (65% of peak; an
 upper bound, as the L2 serves most of the workspace traffic) and an AIV block
-dominated by the scalar issue pipe (68%) and the vector pipe (51%) rather than
+dominated by the scalar issue pipe (75%) and the vector pipe (56%) rather than
 bandwidth or GEMM. The remaining gap is architectural: the CV exchange through
 GM and the per-element vector work are the largest terms. This is not
 roofline-level performance. Directions measured to have no headroom: decode
 double buffering (+7% on device, reverted) and removing the per-page
 page-table scalar reads (<2%, closed); the whole-page step came from halving
-the per-page statements and the Cube chain, not from fewer vector element ops.
+the per-page statements and the Cube chain, the pair prefetch from overlapping
+one page's MTE2 with the other page's decode, not from fewer vector element
+ops.
 
 ## 6. End-to-end (host adapter included, wall clock)
 
@@ -160,14 +166,14 @@ the per-page statements and the Cube chain, not from fewer vector element ops.
 | 4 | 32,768 | 354 |
 | 32 | 32,768 | 2,565 |
 
-For the small shapes E2E is host-bound: the kernel itself is 9.3-20.3 us and
+For the small shapes E2E is host-bound: the kernel itself is 11.9-18.5 us and
 one call costs ~350-400 us on this stack (validation + JIT dispatch + workspace
 allocation + launch).  The host adapter performs metadata-only validation (no
 device reads), so the wall clock contains no D2H round-trip beyond the launch
 path itself.  This table is the baseline host measurement; it is host-bound and
 not re-benchmarked per kernel change, so the kernel-only rows above are the
 performance gate.  The R=32 row still embeds the previous 1,645.8 us kernel;
-the current kernel is 1,288.2 us.
+the current kernel is 1,145.8 us.
 
 ## 7. Accuracy
 
@@ -226,17 +232,34 @@ documented tolerance regime.
   between them. Measured for the step-2 batched form: 243.1 -> 211.7 us (R=4)
   and 1,868.7 -> 1,645.8 us (R=32); the whole-page form then took it to 170.4 /
   1,288.2 us.
-- Whole-page ownership (current build): each AIV owns `pages_per_block // 2`
-  whole pages instead of a 32-pool half of every page. The int16 decode runs
-  once per 64x128 page (20 vector ops), the Cube does one 128x32 GEMM per two
-  pages, and the post-processing batches two whole pages (128 lanes). The
-  decode chain drops all three constant-mask buffers: the sign is peeled off
-  with shift/subtract pairs, the mantissa with shift pairs, and the subnormal
+- Whole-page ownership: each AIV owns `pages_per_block // 2` whole pages
+  instead of a 32-pool half of every page. The int16 decode runs once per
+  64x128 page (20 vector ops), the Cube does one 128x32 GEMM per two pages, and
+  the post-processing batches two whole pages (128 lanes). The decode chain
+  drops all three constant-mask buffers: the sign is peeled off with
+  shift/subtract pairs, the mantissa with shift pairs, and the subnormal
   magnitude is staged in `key_ub` itself, which keeps the 64-pool decode inside
-  the UB budget. Odd `pages_per_block` values are rounded up to even by the
-  host. Measured: 211.1 -> 170.4 us (R=4, -19.3%) and 1,635.1 -> 1,288.2 us
-  (R=32, -21.2%), bit-identical outputs; MTE2 -38.8%, MTE3 -58.8%, scalar
-  -15.5%, AIC -17.9% with vector flat.
+  the UB budget. Measured: 211.1 -> 170.4 us (R=4, -19.3%) and
+  1,635.1 -> 1,288.2 us (R=32, -21.2%), bit-identical outputs; MTE2 -38.8%,
+  MTE3 -58.8%, scalar -15.5%, AIC -17.9% with vector flat.
+- Pair prefetch (current build): each AIV decodes its whole pages in pairs.
+  Page A's key/scale copies are issued first and page B's copies are placed in
+  the middle of page A's 20-op decode chain, so the auto sync puts the
+  MTE2 -> V flag right after A's copies (A's decode only waits for A) and B's
+  MTE2 runs under the rest of A's decode. The Cube and the post-processing use
+  the same pair granularity, so each workspace still has exactly two
+  producer/consumer copies per iteration. `pages_per_block` is rounded up to a
+  multiple of 4 so the pair loop is symmetric. Measured: 172.0 -> 153.5 us
+  (R=4, -10.8%) and 1,286.7 -> 1,145.8 us (R=32, -10.9%), bit-identical
+  outputs; AIV block 12.65 -> 11.36 us with every pipe's busy time unchanged.
+- The range mask applies its two conditions with two in-place
+  `Select(logits_v, m1, logits_v, -inf)` calls instead of an additive mask
+  buffer. The earlier additive form left the vector unit in counter mode after
+  the compare/select and the following repeat-2 add then over-read the
+  neighbouring buffers; the whole-page layout happened to absorb that, but the
+  pair layout did not (one deterministic NaN case at `pages_per_block = 16`
+  with a partial range). The page-invalid marks are added before the range
+  mask (both add `-inf`, so the order is free).
 - Decode double buffering via `T.Pipelined`: the earlier redefinition failure
   came from the `T.reinterpretcast` locals inside the pipelined body.  With the
   aliases hoisted out of the loop, a 4-page `T.Pipelined(num_stages=2)` probe
