@@ -72,6 +72,9 @@ private:
   std::string PrintBufferOffset(const CallNode *call_arg,
                                 bool has_offset = true);
 
+  std::string PrintScalarBufferIndex(const CallNode *access_ptr,
+                                     const PrimExpr &dense_offset);
+
   // Disambiguates the float32 widening views when one kernel holds several
   // half reduce_sum calls sharing a merged workspace.
   int reduce_widen_counter_{0};
@@ -118,6 +121,8 @@ private:
   void EmitSelectedRawExpExperiment(const tl::SelectedCallView &view);
   void MaskSetterCodegen(const CallNode *op);
 
+  void TensorBitwiseLShiftCodegen(const CallNode *op);
+
   void TrigOpCodegen(const CallNode *op, const std::string &op_name);
 
   void TransposeCodegen(const CallNode *op, const std::string &op_name);
@@ -143,6 +148,9 @@ private:
   void IfThenElseCodegen(const CallNode *op, std::ostream &os);
 
   void MulAddDstCodegen(const CallNode *op);
+
+  void ClampMaxMinCodegen(const CallNode *op);
+  void ClampCodegen(const CallNode *op);
 
   void InitSortBufCodegen(const CallNode *op);
 

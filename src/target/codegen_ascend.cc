@@ -16,6 +16,7 @@
 #include <tvm/tir/stmt_functor.h>
 
 #include <cmath>
+#include <cstdio>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -546,6 +547,8 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
                   "explicit T.Scope(\"V\"); enable "
                   "tl.ascend_auto_cv_combine or scope it explicitly: "
                << GetRef<Call>(op);
+  } else if (op->op.same_as(tl::ascend_bitwise_lshift())) {
+    TensorBitwiseLShiftCodegen(op);
   } else if (op->op.same_as(builtin::call_extern())) {
     std::string op_name = Downcast<StringImm>(op->args[0])->value;
     if (op_name.find("tl::ascend::copy") != std::string::npos ||
@@ -609,6 +612,12 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     MmaCodegen(op);
   } else if (op->op.same_as(tl::ascend_reinterpretcast())) {
     ReinterpretCastCodegen(op);
+  } else if (op->op.same_as(tl::ascend_clamp_max())) {
+    ClampMaxMinCodegen(op);
+  } else if (op->op.same_as(tl::ascend_clamp_min())) {
+    ClampMaxMinCodegen(op);
+  } else if (op->op.same_as(tl::ascend_clamp())) {
+    ClampCodegen(op);
   } else if (op->op.same_as(builtin::if_then_else())) {
     IfThenElseCodegen(op, os);
   } else {
@@ -1298,6 +1307,41 @@ CodeGenTileLangAscend::PrintBufferOffset(const CallNode *call_arg_node,
   return _var_name;
 }
 
+std::string
+CodeGenTileLangAscend::PrintScalarBufferIndex(const CallNode *access_ptr,
+                                              const PrimExpr &dense_offset) {
+  // The scalar index carried by a buffer operand is the dense logical offset
+  // computed by the frontend. The physical position depends on the FINAL
+  // storage scope, which is only known here, after AscendInferBufferScope and
+  // Flatten2DBuffer: shared.ub rows are padded to a 32-byte boundary
+  // (kLogicBufferShapes records {M, N_aligned, valid_M, valid_N}), so rows
+  // beyond the first live at row * N_aligned. Upgrade against that layout
+  // here -- the same address rule the write side (DataCopyPad's 32-byte row
+  // granularity) applies. Other scopes keep the dense offset.
+  PrimExpr index = dense_offset;
+  Var buffer_var = Downcast<Var>(access_ptr->args[1]);
+  if (GetPtrStorageScope(buffer_var) == "shared.ub" &&
+      buffer_shapes_.count(buffer_var)) {
+    Array<PrimExpr> shape = buffer_shapes_.at(buffer_var);
+    if (shape.size() == 4) {
+      const auto *valid_n = shape[3].as<IntImmNode>();
+      const auto *aligned_n = shape[1].as<IntImmNode>();
+      if (valid_n != nullptr && aligned_n != nullptr &&
+          aligned_n->value != valid_n->value) {
+        if (const auto *dense = dense_offset.as<IntImmNode>()) {
+          int64_t row = dense->value / valid_n->value;
+          index = Integer(static_cast<int64_t>(
+              dense->value + row * (aligned_n->value - valid_n->value)));
+        } else {
+          index = dense_offset +
+                  truncdiv(dense_offset, shape[3]) * (shape[1] - shape[3]);
+        }
+      }
+    }
+  }
+  return PrintExpr(index);
+}
+
 void CodeGenTileLangAscend::AddDeclStream(std::ostringstream &ss,
                                           const std::string &str) {
   std::string content = ss.str();
@@ -1490,6 +1534,64 @@ void CodeGenTileLangAscend::TrigOpCodegen(const CallNode *op,
                                           const std::string &op_name) {
   int len = op->args.size();
   PrintOpCall(op, op_name, {0, len - 1}, {len - 1, len});
+}
+
+void CodeGenTileLangAscend::TensorBitwiseLShiftCodegen(const CallNode *op) {
+  // args: dst(0) src0(1) shift(2) size(3). A2/A3 has no native tensor
+  // AscendC::ShiftLeft, so emit a per-element scalar loop over the valid
+  // region, addressing each UB tile with its physical row stride.
+  DataType dtype = GetAccessPtrDtype(op->args[1].as<CallNode>());
+  std::string type_str = getType(dtype);
+
+  auto get_stride_and_cols = [&](const CallNode *access) {
+    Var var = Downcast<Var>(access->args[1]);
+    int32_t stride = 0;
+    int32_t cols = 0;
+    ICHECK(buffer_shapes_.count(var))
+        << "Buffer shape not found: " << var->name_hint;
+    const Array<PrimExpr> &shape = buffer_shapes_.at(var);
+    // Flattened UB shape is {M, N_aligned, valid_M, valid_N}.
+    ICHECK_GE(shape.size(), 4U);
+    ICHECK(shape[1]->IsInstance<IntImmNode>());
+    ICHECK(shape[3]->IsInstance<IntImmNode>());
+    stride = static_cast<int32_t>(shape[1].as<IntImmNode>()->value);
+    cols = static_cast<int32_t>(shape[3].as<IntImmNode>()->value);
+    ICHECK_GT(stride, 0) << "physical row stride must be positive";
+    ICHECK_GT(cols, 0) << "valid column count must be positive";
+    return std::make_pair(stride, cols);
+  };
+
+  auto dst_info = get_stride_and_cols(op->args[0].as<CallNode>());
+  auto src0_info = get_stride_and_cols(op->args[1].as<CallNode>());
+  auto shift_info = get_stride_and_cols(op->args[2].as<CallNode>());
+
+  int32_t extent = 0;
+  if (const auto *extent_imm = op->args[3].as<IntImmNode>()) {
+    extent = static_cast<int32_t>(extent_imm->value);
+  } else {
+    ICHECK(false) << "T.tile.bitwise_lshift tensor form requires a static "
+                     "element count";
+  }
+  const int32_t valid_col = dst_info.second;
+  ICHECK_GT(extent, 0) << "tensor bitwise_lshift extent must be positive";
+  // Contiguous BufferRegions reach here as whole rows, a single row, or a 1D
+  // slice, so the valid shape is recovered from extent and valid_col.
+  int32_t rows = extent > valid_col ? extent / valid_col : 1;
+  int32_t cols = extent > valid_col ? valid_col : extent;
+
+  std::string dst_name = PrintBufferOffset(op->args[0].as<CallNode>(), true);
+  std::string src0_name = PrintBufferOffset(op->args[1].as<CallNode>(), true);
+  std::string shift_name = PrintBufferOffset(op->args[2].as<CallNode>(), true);
+
+  this->PrintIndent();
+  this->stream << "AscendC::PipeBarrier<PIPE_ALL>();\n";
+  this->PrintIndent();
+  this->stream << "tl::ascend::tile_bitwise_lshift_tensor<" << type_str << ">("
+               << dst_name << ", " << src0_name << ", " << shift_name << ", "
+               << rows << ", " << cols << ", " << dst_info.first << ", "
+               << src0_info.first << ", " << shift_info.first << ");\n";
+  this->PrintIndent();
+  this->stream << "AscendC::PipeBarrier<PIPE_ALL>();\n";
 }
 
 void CodeGenTileLangAscend::TransposeCodegen(const CallNode *op,
@@ -1694,7 +1796,10 @@ void CodeGenTileLangAscend::CompareScalarCodegen(const CallNode *op,
     this->stream << "AscendC::PipeBarrier<PIPE_ALL>();\n";
     this->PrintIndent();
     this->stream << "auto " << var_name << "_scalar = " << var_name
-                 << ".GetValue(" << PrintExpr(op->args[para_idx + 1]) << ");\n";
+                 << ".GetValue("
+                 << PrintScalarBufferIndex(op->args[para_idx].as<CallNode>(),
+                                           op->args[para_idx + 1])
+                 << ");\n";
     var_names.push_back(var_name + "_scalar");
     para_idx++;
   } else {
@@ -2613,11 +2718,12 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
   auto dst_offset = PrintExpr(dst_offset_expr);
 
   static const std::unordered_map<std::string, int> kCopyOpExtraArgs = {
-      {"copy_l0c_to_gm", 3},      {"copy_gm_to_l1", 3},
-      {"copy_l1_to_l0a", 2},      {"copy_l1_to_l0b", 2},
-      {"copy_gm_to_ub", 4},       {"copy_ub_to_gm", 3},
-      {"atomic_add_ub_to_gm", 3}, {"atomic_add_l0c_to_gm", 3},
-      {"copy_ub_to_ub", 6}};
+      {"copy_l0c_to_gm", 3},       {"copy_gm_to_l1", 3},
+      {"copy_l1_to_l0a", 2},       {"copy_l1_to_l0b", 2},
+      {"copy_gm_to_ub", 4},        {"copy_ub_to_gm", 3},
+      {"atomic_add_ub_to_gm", 3},  {"atomic_add_l0c_to_gm", 3},
+      {"copy_ub_to_ub", 6},        {"copy_ub_column_pack", 1},
+      {"copy_ub_column_unpack", 2}};
 
   bool found = false;
   int extra_args = 0;
@@ -2733,6 +2839,29 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
         static_cast<int>(op->args.size()) >= kL0cToGmArgc) {
       this->stream << ", " << PrintExpr(op->args[kL0cToGmArgc - 1]);
     }
+    // copy_l0c_to_gm_quant carries the scale behind unitFlag.
+    constexpr int kL0cToGmQuantArgc = 11;
+    if (op_name.find("copy_l0c_to_gm_quant") != std::string::npos &&
+        static_cast<int>(op->args.size()) >= kL0cToGmQuantArgc) {
+      // PrintExpr's default precision cannot round-trip an fp32 literal, and
+      // a lost mantissa bit moves the value across fixpipe rounding
+      // boundaries. Emit with 9 significant digits, which always round-trips.
+      const auto *scale_imm =
+          op->args[kL0cToGmQuantArgc - 1].as<FloatImmNode>();
+      ICHECK(scale_imm != nullptr)
+          << "copy_l0c_to_gm_quant expects a constant scale";
+      ICHECK(std::isfinite(scale_imm->value)) << "copy scale must be finite";
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%.9g", scale_imm->value);
+      std::string literal(buf);
+      // %.9g drops the decimal point for integral values; "1f" is not a
+      // valid C++ float literal, so restore it.
+      if (literal.find('.') == std::string::npos &&
+          literal.find('e') == std::string::npos) {
+        literal += ".0";
+      }
+      this->stream << ", " << literal << "f";
+    }
 
     this->stream << ");\n";
   } else {
@@ -2786,6 +2915,64 @@ void CodeGenTileLangAscend::MulAddDstCodegen(const CallNode *op) {
   this->PrintIndent();
   this->stream << "AscendC::MulAddDst(" << dst << ", " << src0 << ", " << src1
                << ", " << count << ");\n";
+}
+
+void CodeGenTileLangAscend::ClampMaxMinCodegen(const CallNode *op) {
+  ICHECK_EQ(op->args.size(), 5U);
+  const std::string kind = Downcast<StringImm>(op->args[0])->value;
+  const DataType dst_dtype = GetAccessPtrDtype(op->args[1].as<CallNode>());
+  const DataType src_dtype = GetAccessPtrDtype(op->args[2].as<CallNode>());
+  ICHECK_EQ(dst_dtype, src_dtype)
+      << "Clamp operand dtype mismatch: " << dst_dtype << " vs " << src_dtype;
+  this->PrintIndent();
+  auto var_name_1 = PrintBufferOffset(op->args[1].as<CallNode>());
+  auto var_name_2 = PrintBufferOffset(op->args[2].as<CallNode>());
+  const std::string op_name = kind.find("ClampMax") != std::string::npos
+                                  ? "AscendC::Mins"
+                                  : "AscendC::Maxs";
+  this->stream << op_name << "<" << getType(src_dtype) << ">(" << var_name_1
+               << ", " << var_name_2 << ", " << PrintExpr(op->args[3]) << ", "
+               << PrintExpr(op->args[4]) << ");\n";
+}
+
+void CodeGenTileLangAscend::ClampCodegen(const CallNode *op) {
+  ICHECK_EQ(op->args.size(), 6U);
+  const DataType dst_dtype = GetAccessPtrDtype(op->args[1].as<CallNode>());
+  const DataType src_dtype = GetAccessPtrDtype(op->args[2].as<CallNode>());
+  ICHECK_EQ(dst_dtype, src_dtype)
+      << "Clamp operand dtype mismatch: " << dst_dtype << " vs " << src_dtype;
+  const std::string type = getType(src_dtype);
+  auto var_name_1 = PrintBufferOffset(op->args[1].as<CallNode>());
+  auto var_name_2 = PrintBufferOffset(op->args[2].as<CallNode>());
+
+  const bool min_is_tensor = op->args[3].as<CallNode>() != nullptr;
+  const bool max_is_tensor = op->args[4].as<CallNode>() != nullptr;
+
+  if (min_is_tensor) {
+    auto min_tile = PrintBufferOffset(op->args[3].as<CallNode>());
+    this->PrintIndent();
+    this->stream << "AscendC::Max<" << type << ">(" << var_name_1 << ", "
+                 << var_name_2 << ", " << min_tile << ", "
+                 << PrintExpr(op->args[5]) << ");\n";
+  } else {
+    this->PrintIndent();
+    this->stream << "AscendC::Maxs<" << type << ">(" << var_name_1 << ", "
+                 << var_name_2 << ", " << PrintExpr(op->args[3]) << ", "
+                 << PrintExpr(op->args[5]) << ");\n";
+  }
+
+  if (max_is_tensor) {
+    auto max_tile = PrintBufferOffset(op->args[4].as<CallNode>());
+    this->PrintIndent();
+    this->stream << "AscendC::Min<" << type << ">(" << var_name_1 << ", "
+                 << var_name_1 << ", " << max_tile << ", "
+                 << PrintExpr(op->args[5]) << ");\n";
+  } else {
+    this->PrintIndent();
+    this->stream << "AscendC::Mins<" << type << ">(" << var_name_1 << ", "
+                 << var_name_1 << ", " << PrintExpr(op->args[4]) << ", "
+                 << PrintExpr(op->args[5]) << ");\n";
+  }
 }
 
 void CodeGenTileLangAscend::ReinterpretCastCodegen(const CallNode *op) {
@@ -3052,7 +3239,8 @@ void CodeGenTileLangAscend::EmitSelectedRawScalar(
     scalar = buffer + "_scalar";
     this->PrintIndent();
     this->stream << "auto " << scalar << " = " << buffer << ".GetValue("
-                 << PrintExpr(semantic_args[semantic_args.size() - 2])
+                 << PrintScalarBufferIndex(
+                        access, semantic_args[semantic_args.size() - 2])
                  << ");\n";
   } else if (transformed_scalar) {
     // Negate or take the reciprocal before converting the scalar's type.
@@ -3245,6 +3433,36 @@ void CodeGenTileLangAscend::EmitSelectedRawClamp(
   std::string type = getType(dtype);
   std::string dst = PrintBufferOffset(args[1].as<CallNode>());
   std::string src = PrintBufferOffset(args[2].as<CallNode>());
+
+  // Tensor bounds: emit tile-to-tile Max/Min (from PR #1620).
+  // Scalar bounds continue to the mask-managed scalar path below.
+  const bool min_is_tensor = args[3].as<CallNode>() != nullptr;
+  const bool max_is_tensor = args[4].as<CallNode>() != nullptr;
+  if (min_is_tensor || max_is_tensor) {
+    std::string count = (args.size() > 5) ? PrintExpr(args[5]) : "";
+    if (min_is_tensor) {
+      std::string min_tile = PrintBufferOffset(args[3].as<CallNode>());
+      this->PrintIndent();
+      this->stream << "AscendC::Max<" << type << ">(" << dst << ", " << src
+                   << ", " << min_tile << ", " << count << ");\n";
+    } else {
+      this->PrintIndent();
+      this->stream << "AscendC::Maxs<" << type << ">(" << dst << ", " << src
+                   << ", " << PrintExpr(args[3]) << ", " << count << ");\n";
+    }
+    if (max_is_tensor) {
+      std::string max_tile = PrintBufferOffset(args[4].as<CallNode>());
+      this->PrintIndent();
+      this->stream << "AscendC::Min<" << type << ">(" << dst << ", " << dst
+                   << ", " << max_tile << ", " << count << ");\n";
+    } else {
+      this->PrintIndent();
+      this->stream << "AscendC::Mins<" << type << ">(" << dst << ", " << dst
+                   << ", " << PrintExpr(args[4]) << ", " << count << ");\n";
+    }
+    return;
+  }
+
   auto emit = [&](const std::string &api, const std::string &input,
                   const PrimExpr &scalar) {
     std::vector<std::string> args{dst,
