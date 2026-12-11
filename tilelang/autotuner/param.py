@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tilelang.jit import JITKernel
-from tilelang.utils.target import determine_platform
+from tilelang.utils.target import determine_platform, platform_cache_key
 from tilelang.utils.file import atomic_copy, error_reports_missing_path, is_file_missing
 import cloudpickle
 import os
@@ -75,7 +75,7 @@ class CompileArgs:
             "target_host": str(self.target_host) if self.target_host else None,
             # Resolve "auto" so the key is partitioned by concrete platform
             # (A2/A3/A5), matching KernelCache and respecting TL_PLATFORM.
-            "platform": determine_platform(self.platform),
+            "platform": platform_cache_key(determine_platform(self.platform)),
             "verbose": self.verbose,
             "pass_configs": json.dumps(self.pass_configs, sort_keys=True) if self.pass_configs else None,
             "compile_flags": json.dumps(self.compile_flags, sort_keys=True) if self.compile_flags else None,

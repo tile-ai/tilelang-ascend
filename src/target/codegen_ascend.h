@@ -296,6 +296,22 @@ private:
 
   std::string platform_;
 
+  // dav-m300 (Ascend 310B1) aggregated on-chip buffer capacities.
+  // Kept at conservative A2/A3 bounds until verified hardware capacity
+  // probing lands; never derived from aic_num/aiv_num.
+  struct M300Limits {
+    int l0a = 0, l0b = 0, l1 = 0, l0c = 0, ub = 0;
+  };
+  M300Limits M300LimitsFor310B1() const;
+
+  // dav-m300: element count captured from tl.ascend_set_mask_payload;
+  // used to emit calCount overloads instead of mask overloads.
+  std::string m300_calcount_;
+  // dav-m300 mask bookkeeping: -1 unknown, 0 normal, 1 counter.
+  int m300_mask_mode_{-1};
+  bool m300_normal_full_{false};
+  bool m300_normal_hi_all_ones_{false};
+
   Map<Var, Array<PrimExpr>> buffer_shapes_;
 
   std::unordered_map<const VarNode *, DataType> buffer_dtypes_;

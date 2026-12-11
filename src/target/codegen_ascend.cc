@@ -105,7 +105,11 @@ void CodeGenTileLangAscend::PrintFuncPrefix(std::ostream &os) {
 }
 
 std::string CodeGenTileLangAscend::Finish() {
-  decl_stream << "#include \"tl_templates/ascend/common.h\"\n";
+  if (platform_ == "M300") {
+    decl_stream << "#include \"tl_templates/ascend/m300_common.h\"\n";
+  } else {
+    decl_stream << "#include \"tl_templates/ascend/common.h\"\n";
+  }
   decl_stream << "#include \"acl/acl.h\"\n";
   decl_stream << "#include <runtime/rt_ffts.h>\n";
   if (enable_exception_dump_) {
@@ -522,21 +526,21 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK(current_resource_scope_ == 1)
         << "Compiler-managed Vector-mask setter appeared outside an explicit "
            "AIV resource scope";
-    ICHECK(platform_ == "A2" || platform_ == "A3")
-        << "Compiler-managed Vector-mask setters are only valid for the A2/A3 "
-           "AscendC path";
+    ICHECK(platform_ == "A2" || platform_ == "A3" || platform_ == "M300")
+        << "Compiler-managed Vector-mask setters are only valid for the "
+           "A2/A3/M300 AscendC path";
     MaskSetterCodegen(op);
   } else if (tl::IsSelectedVectorTerminal(GetRef<Call>(op))) {
     ICHECK(current_resource_scope_ == 1)
         << "Selected Vector terminal appeared outside an explicit AIV "
            "legalization scope: "
         << GetRef<Call>(op);
-    ICHECK(platform_ == "A2" || platform_ == "A3")
-        << "Selected Vector terminals are only valid for the A2/A3 AscendC "
-           "path";
+    ICHECK(platform_ == "A2" || platform_ == "A3" || platform_ == "M300")
+        << "Selected Vector terminals are only valid for the A2/A3/M300 "
+           "AscendC path";
     Call selected = GetRef<Call>(op);
     EmitSelectedVectorTerminal(tl::SelectedCallView(selected));
-  } else if ((platform_ == "A2" || platform_ == "A3") &&
+  } else if ((platform_ == "A2" || platform_ == "A3" || platform_ == "M300") &&
              tl::RequiresSelectedVectorTerminal(GetRef<Call>(op))) {
     if (current_resource_scope_ == 1) {
       LOG(FATAL) << "Unselected compiler-managed Vector operation reached "
@@ -627,6 +631,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenTileLangAscend::VisitStmt_(const AttrStmtNode *op) {
+  bool m300_vid_loop = false;
   if (op->attr_key == "threadblock_swizzle_pattern") {
     this->PrintIndent();
     const StringImmNode *pattern = op->value.as<StringImmNode>();
@@ -643,6 +648,19 @@ void CodeGenTileLangAscend::VisitStmt_(const AttrStmtNode *op) {
       auto current_block_id = this->block_id_;
       if (this->use_swizzle_) {
         current_block_id = current_block_id + "_";
+      }
+      if (platform_ == "M300") {
+        // dav-m300: launch a single block (blockDim = 1) and iterate the
+        // virtual grid inside the kernel.
+        this->core_num_ = PrintExpr(op->value);
+        this->stream << "for (int " << current_block_id << " = 0; "
+                     << current_block_id << " < " << this->core_num_ << "; ++"
+                     << current_block_id << ") {\n";
+        this->VisitStmt(op->body);
+        this->PrintIndent();
+        this->stream << "}\n";
+        this->core_num_ = "1";
+        return;
       }
       this->stream << "auto " << current_block_id
                    << " = AscendC::GetBlockIdx();\n";
@@ -661,19 +679,47 @@ void CodeGenTileLangAscend::VisitStmt_(const AttrStmtNode *op) {
     } else if (iv->thread_tag == "blockIdx.y" && iv->var->name_hint != "_") {
       auto vec_id_ = AllocVarID(iv->var.get());
       this->PrintIndent();
-      this->stream << "auto " << vec_id_ << " = AscendC::GetSubBlockIdx();\n";
+      if (platform_ == "M300") {
+        // dav-m300 exposes a single AIV: iterate the virtual sub-blocks.
+        this->stream << "for (int " << vec_id_ << " = 0; " << vec_id_ << " < "
+                     << PrintExpr(op->value) << "; ++" << vec_id_ << ") {\n";
+        m300_vid_loop = true;
+      } else {
+        this->stream << "auto " << vec_id_ << " = AscendC::GetSubBlockIdx();\n";
+      }
     } else if (iv->thread_tag == "threadIdx.x") {
       auto vec_id_ = AllocVarID(iv->var.get());
       this->PrintIndent();
-      this->stream << "auto " << vec_id_ << " = AscendC::GetSubBlockIdx();\n";
+      if (platform_ == "M300") {
+        this->stream << "for (int " << vec_id_ << " = 0; " << vec_id_ << " < "
+                     << PrintExpr(op->value) << "; ++" << vec_id_ << ") {\n";
+        m300_vid_loop = true;
+      } else {
+        this->stream << "auto " << vec_id_ << " = AscendC::GetSubBlockIdx();\n";
+      }
     }
     this->VisitStmt(op->body);
+    if (m300_vid_loop) {
+      this->PrintIndent();
+      this->stream << "}\n";
+    }
     return;
   } else if (op->attr_key == "resource_scope") {
     auto resource_id = Downcast<IntImm>(op->value)->value;
     auto resource_name = resource_id == 0 ? "AIC" : "AIV";
     int saved_resource_scope = current_resource_scope_;
     current_resource_scope_ = static_cast<int>(resource_id);
+
+    if (platform_ == "M300") {
+      // dav-m300 is a coupled MIX core (g_coreType == MIX): neither
+      // ASCEND_IS_AIC nor ASCEND_IS_AIV is taken at runtime, so emit
+      // resource_scope bodies straight-line.
+      int func_scope = this->BeginScope();
+      this->VisitStmt(op->body);
+      this->EndScope(func_scope);
+      current_resource_scope_ = saved_resource_scope;
+      return;
+    }
 
     this->PrintIndent();
     stream << "if ASCEND_IS_" << resource_name << " {\n";
@@ -860,10 +906,22 @@ void CodeGenTileLangAscend::VisitExpr_(const MulNode *op,
   CodeGenC::VisitExpr_(op, os);
 }
 
+CodeGenTileLangAscend::M300Limits
+CodeGenTileLangAscend::M300LimitsFor310B1() const {
+  // Conservative A2/A3 baseline bounds; never derived from aic_num/aiv_num.
+  M300Limits m;
+  m.l0a = ASCEND_A2A3_L0A_SIZE;
+  m.l0b = ASCEND_A2A3_L0B_SIZE;
+  m.l1 = ASCEND_A2A3_L1_SIZE;
+  m.l0c = ASCEND_A2A3_L0C_SIZE;
+  m.ub = ASCEND_A2A3_UB_SIZE;
+  return m;
+}
+
 void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
   int func_scope = this->BeginScope();
   this->PrintIndent();
-  if (cv_ratio_ == cv_1_1) {
+  if (cv_ratio_ == cv_1_1 || platform_ == "M300") {
     stream << "KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);\n";
   } else {
     stream << "KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);\n";
@@ -886,7 +944,14 @@ void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
 
   int l0a_size = 0, l0b_size = 0, l1_size = 0, l0c_size = 0, ub_size = 0;
 
-  if (this->platform_ == "A5") {
+  if (this->platform_ == "M300") {
+    M300Limits m300 = M300LimitsFor310B1();
+    l0a_size = m300.l0a;
+    l0b_size = m300.l0b;
+    l1_size = m300.l1;
+    l0c_size = m300.l0c;
+    ub_size = m300.ub;
+  } else if (this->platform_ == "A5") {
     l0a_size = ASCEND_A5_L0A_SIZE;
     l0b_size = ASCEND_A5_L0B_SIZE;
     l1_size = ASCEND_A5_L1_SIZE;
@@ -1421,11 +1486,105 @@ std::string CodeGenTileLangAscend::CoerceScalarArg(const PrimExpr &arg,
 
 void CodeGenTileLangAscend::EmitVectorCall(
     const std::string &op_name, const std::vector<std::string> &args) {
+  std::vector<std::string> emit_args = args;
+  std::string emit_name = op_name;
+  if (platform_ == "M300" && emit_args.size() >= 3) {
+    const size_t n = emit_args.size();
+    const bool mask_triple =
+        emit_args[n - 3] == "AscendC::MASK_PLACEHOLDER" &&
+        emit_args[n - 1].find("RepeatParams(") != std::string::npos;
+    if (mask_triple) {
+      const std::string &params = emit_args[n - 1];
+      ICHECK(params == "AscendC::BinaryRepeatParams()" ||
+             params == "AscendC::UnaryRepeatParams()")
+          << "dav-m300: custom repeat params are not supported (got '" << params
+          << "'); the calCount overload cannot carry strides";
+      int dtype_bytes = 0;
+      if (emit_name.find("<float") != std::string::npos) {
+        dtype_bytes = 4;
+      } else if (emit_name.find("<half") != std::string::npos ||
+                 emit_name.find("<bfloat16") != std::string::npos) {
+        dtype_bytes = 2;
+      } else if (emit_name.find("<int32") != std::string::npos ||
+                 emit_name.find("<uint32") != std::string::npos) {
+        dtype_bytes = 4;
+      } else if (emit_name.find("<int16") != std::string::npos ||
+                 emit_name.find("<uint16") != std::string::npos) {
+        dtype_bytes = 2;
+      } else if (emit_name.find("<int8") != std::string::npos ||
+                 emit_name.find("<uint8") != std::string::npos) {
+        dtype_bytes = 1;
+      } else if (emit_name.find("<int") != std::string::npos ||
+                 emit_name.find("<uint") != std::string::npos) {
+        dtype_bytes = 4;
+      }
+      ICHECK(dtype_bytes != 0)
+          << "dav-m300: cannot infer the element size from '" << emit_name
+          << "'";
+      auto parse_count = [](const std::string &text) -> long {
+        size_t hex = text.find("0x");
+        if (hex != std::string::npos) {
+          size_t b = hex + 2;
+          size_t e = text.find_first_not_of("0123456789abcdefABCDEF", b);
+          if (e == std::string::npos) {
+            e = text.size();
+          }
+          ICHECK(e > b) << "dav-m300: cannot parse a hex count from '" << text
+                        << "'";
+          return std::stol(text.substr(b, e - b), nullptr, 16);
+        }
+        size_t start = 0;
+        size_t paren = text.rfind(')');
+        if (paren != std::string::npos) {
+          start = paren + 1;
+        }
+        size_t b = text.find_first_of("0123456789", start);
+        ICHECK(b != std::string::npos)
+            << "dav-m300: cannot parse a count from '" << text << "'";
+        size_t e = text.find_first_not_of("0123456789", b);
+        if (e == std::string::npos) {
+          e = text.size();
+        }
+        return std::stol(text.substr(b, e - b));
+      };
+      long count = 0;
+      if (m300_mask_mode_ == 1) {
+        ICHECK(!m300_calcount_.empty())
+            << "dav-m300: counter-mode Vector call without a mask payload";
+        count = parse_count(m300_calcount_);
+        m300_calcount_.clear();
+      } else if (m300_mask_mode_ == 0) {
+        ICHECK(m300_normal_full_)
+            << "dav-m300: NORMAL-mode Vector call without a full mask";
+        ICHECK(dtype_bytes >= 2 &&
+               (dtype_bytes == 4 || m300_normal_hi_all_ones_))
+            << "dav-m300: partial NORMAL vector mask is not representable as a "
+               "single calCount for "
+            << dtype_bytes << "-byte elements";
+        count = parse_count(emit_args[n - 2]) * (256 / dtype_bytes);
+      } else {
+        LOG(FATAL) << "dav-m300: Vector call without a mask mode";
+      }
+      ICHECK(count > 0 && (count * dtype_bytes) % 256 == 0)
+          << "dav-m300: calCount " << count << " x " << dtype_bytes
+          << " bytes is not a multiple of 256 bytes";
+      emit_args.pop_back();
+      emit_args.pop_back();
+      emit_args.pop_back();
+      emit_args.push_back(std::to_string(count));
+      const std::string suffix = ", false>";
+      if (emit_name.size() >= suffix.size() &&
+          emit_name.compare(emit_name.size() - suffix.size(), suffix.size(),
+                            suffix) == 0) {
+        emit_name = emit_name.substr(0, emit_name.size() - suffix.size()) + ">";
+      }
+    }
+  }
   this->PrintIndent();
-  this->stream << op_name << "(";
-  for (size_t i = 0; i < args.size(); ++i) {
-    this->stream << args[i];
-    if (i + 1 != args.size()) {
+  this->stream << emit_name << "(";
+  for (size_t i = 0; i < emit_args.size(); ++i) {
+    this->stream << emit_args[i];
+    if (i + 1 != emit_args.size()) {
       this->stream << ", ";
     }
   }
@@ -3482,6 +3641,43 @@ void CodeGenTileLangAscend::EmitSelectedRawClamp(
 }
 
 void CodeGenTileLangAscend::MaskSetterCodegen(const CallNode *op) {
+  if (platform_ == "M300") {
+    if (op->op.same_as(tl::ascend_set_mask_mode())) {
+      const auto *mode = op->args[0].as<IntImmNode>();
+      ICHECK(mode) << "dav-m300: mask mode must be a constant";
+      m300_mask_mode_ = static_cast<int>(mode->value);
+      m300_calcount_.clear();
+      m300_normal_full_ = false;
+      m300_normal_hi_all_ones_ = false;
+      return;
+    }
+    ICHECK(op->op.same_as(tl::ascend_set_mask_payload()));
+    std::string lo = PrintExpr(op->args[0]);
+    std::string hi = op->args.size() > 1 ? PrintExpr(op->args[1]) : "0";
+    const std::string kAllOnes = "0xffffffffffffffffULL";
+    if (m300_mask_mode_ == 1) {
+      ICHECK(m300_calcount_.empty())
+          << "dav-m300: two counter payloads before a Vector call; "
+             "the count for the next call is ambiguous";
+      PrimExpr payload = op->args[0];
+      while (const auto *cast = payload.as<CastNode>()) {
+        payload = cast->value;
+      }
+      m300_calcount_ = PrintExpr(payload);
+    } else if (m300_mask_mode_ == 0) {
+      const bool hi_ok = hi == kAllOnes || hi == "(uint64_t)0" || hi == "0" ||
+                         hi == "0ULL" || hi == "(uint64_t)0ULL";
+      ICHECK(lo == kAllOnes && hi_ok)
+          << "dav-m300: partial NORMAL vector mask is not representable as a "
+             "single calCount (lo="
+          << lo << ", hi=" << hi << ")";
+      m300_normal_full_ = true;
+      m300_normal_hi_all_ones_ = (hi == kAllOnes);
+    } else {
+      LOG(FATAL) << "dav-m300: mask payload without a preceding mask mode";
+    }
+    return;
+  }
   if (op->op.same_as(tl::ascend_set_mask_mode())) {
     ICHECK_EQ(op->args.size(), 1U);
     const auto *mode = op->args[0].as<IntImmNode>();

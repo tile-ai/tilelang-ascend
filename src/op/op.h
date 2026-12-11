@@ -56,6 +56,7 @@ struct LowerArgs {
   bool disable_tma_lower;
   int resource_scope;
   FreshBufferNameCallback FreshBufferName;
+  String npu_platform;
 };
 
 struct LayoutInferArgs {

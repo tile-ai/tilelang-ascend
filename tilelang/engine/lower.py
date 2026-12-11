@@ -157,13 +157,15 @@ def host_codegen(host_mod: tvm.IRModule, target_host: Target) -> tvm.IRModule:
 
 
 def device_codegen(device_mod: tvm.IRModule, target: Target, platform: str) -> tvm.IRModule:
-    managed_vector_mask = target.model in {"ascendc", "auto"} and platform in {"A2", "A3"}
+    managed_vector_mask = target.model in {"ascendc", "auto"} and platform in {"A2", "A3", "M300"}
     if not managed_vector_mask:
         device_mod = tir.transform.Simplify()(device_mod)
 
     if target.model == "ascendc" or target.model == "auto":
         device_mod = tvm._ffi.get_global_func("target.build.tilelang_ascend")(device_mod, target, platform)
     elif target.model == "pto":
+        if platform == "M300":
+            raise ValueError("Target 'pto' is not supported for platform 'M300' (Ascend 310B); use target='ascendc'.")
         device_mod = tvm._ffi.get_global_func("target.build.tilelang_ascend_pto")(device_mod, target, platform)
     else:
         print(target.kind.name)
@@ -190,6 +192,37 @@ def device_codegen_without_compile(device_mod: tvm.IRModule, target: Target) -> 
         raise ValueError(f"Target {target.kind.name} is not supported")
 
     return device_mod
+
+
+def _validate_m300_dtypes(func: tir.PrimFunc) -> None:
+    """Reject BF16 before lowering can erase the original element type."""
+
+    def check_dtype(dtype):
+        if str(dtype).partition("x")[0] == "bfloat16":
+            raise ValueError("The M300 AscendC backend does not support bfloat16 in this release.")
+
+    def visit(node):
+        if isinstance(node, (tir.PrimExpr, tir.Allocate, tir.AllocateConst)):
+            check_dtype(node.dtype)
+        if isinstance(node, tir.Var) and isinstance(node.type_annotation, tvm.ir.PointerType):
+            element = node.type_annotation.element_type
+            if isinstance(element, tvm.ir.PrimType):
+                check_dtype(element.dtype)
+        if isinstance(node, (tir.BufferLoad, tir.BufferStore, tir.DeclBuffer, tir.BufferRealize)):
+            check_dtype(node.buffer.dtype)
+        if isinstance(node, tir.Block):
+            for buf in node.alloc_buffers:
+                check_dtype(buf.dtype)
+            for match in node.match_buffers:
+                check_dtype(match.buffer.dtype)
+
+    for buf in func.buffer_map.values():
+        check_dtype(buf.dtype)
+    for param in func.params:
+        visit(param)
+    if isinstance(func.ret_type, tvm.ir.PrimType):
+        check_dtype(func.ret_type.dtype)
+    tir.stmt_functor.post_order_visit(func.body, visit)
 
 
 def _validate_bitwise_xor_dtypes(mod: tvm.IRModule, model: str, platform: str) -> None:
@@ -270,6 +303,13 @@ def lower(
         mod[gvar] = f.with_attr("npu_platform", platform)
 
     target = tvm.target.Target({"kind": "llvm", "model": target})
+
+    if platform == "M300" and target.model == "pto":
+        raise ValueError("Target 'pto' is not supported for platform 'M300' (Ascend 310B); use target='ascendc'.")
+
+    if platform == "M300" and target.model in {"ascendc", "auto"}:
+        for _, func in mod.functions_items():
+            _validate_m300_dtypes(func)
 
     # Target-aware dtype validation must run before OptimizeForTarget, where
     # unsupported combinations could otherwise reach the backend compile path.

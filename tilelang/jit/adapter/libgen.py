@@ -3,10 +3,11 @@
 from __future__ import annotations
 from tilelang import tvm as tvm
 import ctypes
-import os
-import tempfile
-import subprocess
 import logging
+import os
+import platform as sys_platform
+import subprocess
+import tempfile
 from pathlib import Path
 from tilelang.env import TILELANG_TEMPLATE_PATH, TILELANG_PACKAGE_PATH
 
@@ -49,11 +50,27 @@ def _get_ascend_home_path() -> str:
     return ascend_home
 
 
+def _get_tikcfw_dir(ascend_home: str) -> str:
+    """Resolve the CANN tikcpp/tikcfw include root for the host architecture."""
+    host_arch = sys_platform.machine() or "aarch64"
+    candidates = [
+        f"{ascend_home}/{host_arch}-linux/tikcpp/tikcfw",
+        f"{ascend_home}/tikcpp/tikcfw",
+        f"{ascend_home}/aarch64-linux/tikcpp/tikcfw",
+    ]
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            return candidate
+    return candidates[0]
+
+
 def _get_simulator_lib_path(ascend_home: str, platform: str) -> str:
     """Get the camodel simulator library path for the given platform.
 
     Returns the directory containing libruntime_camodel.so.
     """
+    if platform == "M300":
+        raise ValueError("Simulator mode (TL_RUN_MODE=sim) is not supported for platform 'M300' (Ascend 310B).")
     sim_base = os.path.join(ascend_home, "tools", "simulator")
     if not os.path.isdir(sim_base):
         sim_base = os.path.join(ascend_home, "simulator")
@@ -150,38 +167,74 @@ class LibraryGenerator:
         if compile_flags is None:
             compile_flags = resolve_compile_flags(self.target)
         if self.target == "ascendc" or self.target == "auto":
-            command = [
-                "bisheng",
-                "--npu-arch=dav-2201",
-                "-std=c++17",
-                "-xasc",
-                f"-I{ASCEND_HOME_PATH}/include",
-                f"-I{ASCEND_HOME_PATH}/include/experiment/msprof",
-                f"-I{ASCEND_HOME_PATH}/include/experiment/runtime",
-                f"-I{ASCEND_HOME_PATH}/pkg_inc",
-                f"-I{ASCEND_HOME_PATH}/pkg_inc/runtime",
-                f"-I{ASCEND_HOME_PATH}/pkg_inc/profiling",
-                f"-I{TL_ROOT}/3rdparty/catlass/include",
-                f"-I{TL_ROOT}/3rdparty/shmem/include",
-                f"-I{TL_ROOT}/3rdparty/shmem/src/device",
-                "-DBACKEND_HYBM",
-                "-I" + TILELANG_TEMPLATE_PATH,
-                f"-L{ASCEND_HOME_PATH}/lib64",
-                "-Wno-macro-redefined",
-                "-Wno-ignored-attributes",
-                "-Wno-non-c-typedef-for-linkage",
-                "-lruntime",
-                "-lascendcl",
-                "-lm",
-                "-ltiling_api",
-                "-lplatform",
-                "-lc_sec",
-                "-ldl",
-                "-fPIC",
-                "--shared",
-                src.name,
-            ]
+            if self.platform == "M300":
+                tikcfw_dir = _get_tikcfw_dir(ASCEND_HOME_PATH)
+                command = [
+                    "bisheng",
+                    "--cce-aicore-arch=dav-m300",
+                    "-std=c++17",
+                    "-xcce",
+                    f"-I{ASCEND_HOME_PATH}/include",
+                    f"-I{tikcfw_dir}",
+                    f"-I{tikcfw_dir}/interface",
+                    f"-I{tikcfw_dir}/impl",
+                    f"-I{tikcfw_dir}/lib",
+                    f"-I{ASCEND_HOME_PATH}/include/experiment/msprof",
+                    f"-I{ASCEND_HOME_PATH}/include/experiment/runtime",
+                    f"-I{ASCEND_HOME_PATH}/pkg_inc",
+                    f"-I{ASCEND_HOME_PATH}/pkg_inc/runtime",
+                    f"-I{ASCEND_HOME_PATH}/pkg_inc/profiling",
+                    "-I" + TILELANG_TEMPLATE_PATH,
+                    f"-L{ASCEND_HOME_PATH}/lib64",
+                    "-Wno-macro-redefined",
+                    "-Wno-ignored-attributes",
+                    "-Wno-non-c-typedef-for-linkage",
+                    "-lruntime",
+                    "-lascendcl",
+                    "-lm",
+                    "-ltiling_api",
+                    "-lplatform",
+                    "-lc_sec",
+                    "-ldl",
+                    "-fPIC",
+                    "--shared",
+                    src.name,
+                ]
+            else:
+                command = [
+                    "bisheng",
+                    "--npu-arch=dav-2201",
+                    "-std=c++17",
+                    "-xasc",
+                    f"-I{ASCEND_HOME_PATH}/include",
+                    f"-I{ASCEND_HOME_PATH}/include/experiment/msprof",
+                    f"-I{ASCEND_HOME_PATH}/include/experiment/runtime",
+                    f"-I{ASCEND_HOME_PATH}/pkg_inc",
+                    f"-I{ASCEND_HOME_PATH}/pkg_inc/runtime",
+                    f"-I{ASCEND_HOME_PATH}/pkg_inc/profiling",
+                    f"-I{TL_ROOT}/3rdparty/catlass/include",
+                    f"-I{TL_ROOT}/3rdparty/shmem/include",
+                    f"-I{TL_ROOT}/3rdparty/shmem/src/device",
+                    "-DBACKEND_HYBM",
+                    "-I" + TILELANG_TEMPLATE_PATH,
+                    f"-L{ASCEND_HOME_PATH}/lib64",
+                    "-Wno-macro-redefined",
+                    "-Wno-ignored-attributes",
+                    "-Wno-non-c-typedef-for-linkage",
+                    "-lruntime",
+                    "-lascendcl",
+                    "-lm",
+                    "-ltiling_api",
+                    "-lplatform",
+                    "-lc_sec",
+                    "-ldl",
+                    "-fPIC",
+                    "--shared",
+                    src.name,
+                ]
         elif self.target == "pto":
+            if self.platform == "M300":
+                raise ValueError("Target 'pto' is not supported for platform 'M300' (Ascend 310B); use target='ascendc'.")
             ccec = "dav-c310" if self.platform == "A5" else "dav-c220"
             memory = "REGISTER_BASE" if self.platform == "A5" else "MEMORY_BASE"
             command = [
