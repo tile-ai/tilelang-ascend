@@ -234,6 +234,9 @@ mappings:
   examples/xllm_kernels/rope.py: examples/xllm_kernels/test_rope_xllm_kernels.py
   examples/xllm_kernels/split_qkv_rmsnorm_mrope.py: examples/xllm_kernels/test_split_qkv_rmsnorm_mrope.py
 
+  # examples_experiment/conv2d
+  examples_experiment/conv2d/conv2d.py: examples_experiment/conv2d/test_conv2d.py
+
   # examples_experiment/blocksparse_gemm
   examples_experiment/blocksparse_gemm/example_blocksparse_gemm.py: examples_experiment/blocksparse_gemm/test_example_blocksparse_gemm.py
 
