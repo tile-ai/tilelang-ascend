@@ -1875,6 +1875,13 @@ void CodeGenTileLangAscendPto::CallExternCodegen(const CallNode *op) {
     GMCopyCall(op, "copy_gm_to_ub");
   } else if (op_name.find("tl::ascend::copy_ub_to_gm") != std::string::npos) {
     GMCopyCall(op, "copy_ub_to_gm");
+  } else if (op_name.rfind("tl::ascend::copy_gm_to_l1_faq<", 0) == 0 ||
+             op_name.rfind("tl::ascend::copy_fixpipe_scale_to_l1<", 0) == 0 ||
+             op_name.rfind("tl::ascend::copy_l0c_to_gm_per_tensor_fp16<", 0) ==
+                 0 ||
+             op_name.rfind("tl::ascend::copy_l0c_to_gm_per_channel_fp16<", 0) ==
+                 0) {
+    LOG(FATAL) << op_name << " requires the AscendC backend";
   } else if (op_name.find("tl::ascend::copy_gm_to_l1") != std::string::npos) {
     GMCopyCall(op, "copy_gm_to_l1");
   } else if (op_name.find("tl::ascend::copy_l0c_to_gm_quant") !=

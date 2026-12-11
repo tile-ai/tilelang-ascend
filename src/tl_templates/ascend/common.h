@@ -12,6 +12,7 @@
 #include "catlass/gemm/tile/atlasa2/copy_l1_to_l0b.hpp"
 #include "catlass/gemm/tile/atlasa2/copy_ub_to_gm.hpp"
 #include "catlass/layout/layout.hpp"
+#include "copy_gm_to_l1_faq.h"
 
 #if defined(__has_include)
 #if __has_include("version/cann_version.h")
@@ -163,6 +164,25 @@ copy_gm_to_l1(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
     }
     return;
   }
+#if !defined(TILELANG_ASCEND_DISABLE_GM_TO_L1_C0_COPY)
+  if constexpr (std::is_same_v<T, half> && dstN == ELE_PER_C0 &&
+                dstM >= C0_PER_FRACTAL) {
+    // A single C0 column block is contiguous in both RowMajor and zN.
+    // Keep the padded destination layout and the original padding clear above.
+    if (realSrcN == ELE_PER_C0 && tailN == ELE_PER_C0 &&
+        tailM >= C0_PER_FRACTAL && tailM <= dstM &&
+        EleNumToBytes<T>(fractalExtent) <= ArchTag::L1_SIZE &&
+        (uint64_t)srcTensor.GetPhyAddr() % BYTE_PER_C0 == 0 &&
+        (uint64_t)dstTensor.GetPhyAddr() % BYTE_PER_C0 == 0) {
+      const auto dst_layout = LayoutL1::MakeLayout<T>(dstM, dstN);
+      const LayoutGM src_layout(tailM, tailN, realSrcN);
+      using GmType = Catlass::Gemm::GemmType<T, LayoutGM>;
+      CopyGmToL1GMMPTD<ArchTag, GmType>{}(dstTensor, srcTensor, dst_layout,
+                                          src_layout);
+      return;
+    }
+  }
+#endif
   auto src_full_layout = tla::MakeLayout<T, LayoutGM>(tailM, realSrcN);
   auto src_full =
       tla::MakeTensor(srcTensor, src_full_layout, Arch::PositionGM{});
@@ -388,6 +408,47 @@ copy_l0c_to_gm_quant(GlobalTensor<T2> dstTensor, LocalTensor<T1> srcTensor,
                   ScaleGranularity::PER_TENSOR, enRelu>;
   QuantCopier tileCopier{typename QuantCopier::Params{deqScale}};
   tileCopier(dstTensor, srcTensor, dstLayout, srcLayout, unitFlag);
+}
+
+template <uint32_t M, uint32_t N>
+CATLASS_DEVICE void
+copy_l0c_to_gm_per_tensor_fp16(GlobalTensor<half> dst, LocalTensor<int32_t> src,
+                               uint32_t dst_pitch, float scale) {
+  copy_l0c_to_gm_quant<int32_t, half, LayoutGM, M, N>(dst, src, dst_pitch, 0, 0,
+                                                      0, scale);
+}
+
+// The staging tile contains one prepacked uint64 scale per output column.
+template <uint32_t M, uint32_t N>
+CATLASS_DEVICE void copy_fixpipe_scale_to_l1(LocalTensor<uint32_t> storage,
+                                             GlobalTensor<uint64_t> scales) {
+  static_assert(N > 0 && N % (BYTE_PER_BLK_FP / sizeof(uint64_t)) == 0,
+                "Fixpipe scale tile must cover whole 128-byte blocks");
+  using Vector = layout::VectorLayout;
+  using ScaleGM = Gemm::GemmType<uint64_t, Vector, TPosition::GM>;
+  using ScaleL1 = Gemm::GemmType<uint64_t, Vector, TPosition::A1>;
+  const Vector scale_layout(N);
+  CopyGmToL1<ArchTag, ScaleGM, ScaleL1>{}(
+      storage.template ReinterpretCast<uint64_t>(), scales, scale_layout,
+      scale_layout);
+}
+
+template <uint32_t M, uint32_t N>
+CATLASS_DEVICE void
+copy_l0c_to_gm_per_channel_fp16(GlobalTensor<half> dst,
+                                LocalTensor<int32_t> src, uint32_t dst_pitch,
+                                LocalTensor<uint32_t> scale_storage) {
+  const auto src_layout = layout::zN::MakeLayoutInL0C(MatrixCoord(M, N));
+  AscendC::FixpipeParamsV220 params{};
+  params.mSize = M;
+  params.nSize = N;
+  params.srcStride = src_layout.stride(3) / src_layout.stride(0);
+  params.dstStride = dst_pitch;
+  params.quantPre = QuantMode_t::VDEQF16;
+  // The L1-workspace overload tiles scales to fit the quantization region
+  // of FIXBUF, including when N exceeds its 256 scale words on A2/A3.
+  AscendC::Fixpipe<half, int32_t, AscendC::CFG_ROW_MAJOR>(
+      dst, src, scale_storage.template ReinterpretCast<uint64_t>(), params);
 }
 
 template <uint32_t M, uint32_t N, uint32_t K, uint32_t block_M,
