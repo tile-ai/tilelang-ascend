@@ -634,7 +634,7 @@ jobs:
           A3_MULTICARD=0
           A3_DEVICE_LIST=""
 
-          if [[ "${RUNNER_NAME:-}" == "ascend_cicd_a3" ]]; then
+          if [[ "${RUNNER_NAME:-}" == "ascend_cicd_a3" || "${RUNNER_NAME:-}" == "ascend_cicd_a3_2" ]]; then
             A3_DEVICE_LIST="${A3_CI_DEVICE_LIST:-${A3_CI_DEVICE_LIST_REPO:-0}}"
             if [[ ! "${A3_DEVICE_LIST}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
               echo "::error::A3_CI_DEVICE_LIST must be a comma-separated list of non-negative integers (e.g. '0,1,2,3')."
