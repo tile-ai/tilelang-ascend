@@ -7,6 +7,8 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <bitset>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -14,6 +16,7 @@
 #include <stack>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "arith/ir_mutator_with_analyzer.h"
@@ -45,6 +48,8 @@ using namespace tir;
 using namespace tir::transform;
 
 static constexpr const char *kAscendAutoSync = "tl.ascend_auto_sync";
+static constexpr int kVectorScope = 1;
+static constexpr int kNumEventIds = 8;
 
 TVM_REGISTER_PASS_CONFIG_OPTION(kAscendAutoSync, Bool);
 
@@ -71,6 +76,8 @@ public:
       return f;
     }
 
+    syncInserter.CollectGMArguments(f);
+    syncInserter.ReserveManualMTE3ToMTE2Events(f->body);
     auto preprocessed = syncInserter.PreprocessUnrollForLoops(f->body);
 
     Stmt processed_body = syncInserter(preprocessed.first);
@@ -88,6 +95,50 @@ public:
 
 private:
   using arith::IRMutatorWithAnalyzer::IRMutatorWithAnalyzer;
+
+  void CollectGMArguments(const PrimFunc &f) {
+    if (f->HasNonzeroAttr(tir::attr::kNoAlias)) {
+      return;
+    }
+    std::unordered_set<int64_t> auto_gm_indices;
+    for (const auto &index :
+         f->GetAttr<Array<IntImm>>("auto_gm_indices").value_or(Array<IntImm>())) {
+      auto_gm_indices.insert(index->value);
+    }
+    for (size_t i = 0; i < f->params.size(); ++i) {
+      if (auto_gm_indices.count(i)) {
+        continue;
+      }
+      auto it = f->buffer_map.find(f->params[i]);
+      if (it != f->buffer_map.end()) {
+        const Buffer &buffer = (*it).second;
+        if (buffer.scope() == "global") {
+          gm_arguments_.insert(buffer->data.get());
+        }
+      }
+    }
+  }
+
+  void ReserveManualMTE3ToMTE2Events(const Stmt &body) {
+    PostOrderVisit(body, [this](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (!call || (!call->op.same_as(tl::ascend_set_flag()) &&
+                    !call->op.same_as(tl::ascend_wait_flag()))) {
+        return;
+      }
+      const auto *src = call->args[0].as<StringImmNode>();
+      const auto *dst = call->args[1].as<StringImmNode>();
+      if (!src || !dst || src->value != "MTE3" || dst->value != "MTE2") {
+        return;
+      }
+      const auto *id = call->args[2].as<IntImmNode>();
+      if (id && id->value >= 0 && id->value < kNumEventIds) {
+        manual_mte3_mte2_events_.set(id->value);
+      } else {
+        manual_mte3_mte2_events_.set();
+      }
+    });
+  }
 
   struct LoopInfo {
     Var loop_var;
@@ -210,23 +261,14 @@ private:
 
   Stmt VisitStmt_(const AttrStmtNode *op) override {
     if (op->attr_key == "resource_scope") {
-      const int resource_scope =
-          static_cast<int>(Downcast<IntImm>(op->value)->value);
-      if (resource_scope == current_resource_scope_) {
-        // Explicit blocks within the same execution unit share outstanding
-        // accesses. Keep their lexical scopes without resetting dependencies.
-        Stmt new_body = VisitStmt(op->body);
-        return AttrStmt(op->node, op->attr_key, op->value, new_body);
-      }
+      const auto resource_scope = Downcast<IntImm>(op->value)->value;
+      ICHECK(resource_scope == 0 || resource_scope == kVectorScope)
+          << "Invalid resource_scope: " << resource_scope;
       const int saved_resource_scope = current_resource_scope_;
       current_resource_scope_ = resource_scope;
-      auto saved_access_history = current_access_history_;
-
-      current_access_history_.clear();
-
+      // A lexical scope chooses an execution unit. Its outstanding accesses
+      // also apply to the next scope executed by that unit.
       Stmt new_body = VisitStmt(op->body);
-
-      current_access_history_ = saved_access_history;
       current_resource_scope_ = saved_resource_scope;
 
       return AttrStmt(op->node, op->attr_key, op->value, new_body);
@@ -237,10 +279,10 @@ private:
         return Evaluate(0);
       }
       const bool may_be_empty = !analyzer_->CanProve(extent > 0);
-      auto entry_history =
-          may_be_empty ? current_access_history_ : AccessHistory{};
+      auto entry_histories =
+          may_be_empty ? access_histories_ : ResourceAccessHistories{};
       const std::string loop_id = Downcast<StringImm>(op->value)->value;
-      loop_exit_states_.push_back({loop_id, AccessHistory{}, false});
+      loop_exit_states_.push_back({loop_id, ResourceAccessHistories{}, false});
       Stmt new_body = VisitStmt(op->body);
       ICHECK(loop_exit_states_.back().first_iteration_seen)
           << "Missing first iteration exit for " << loop_id;
@@ -248,18 +290,21 @@ private:
       // additional completion facts need not hold when the real loop executes
       // only once. The first exit is the conservative invariant for all
       // positive trip counts; rebuilding must preserve both bodies' handoffs.
-      current_access_history_ =
-          std::move(loop_exit_states_.back().first_iteration_history);
+      access_histories_ =
+          std::move(loop_exit_states_.back().first_iteration_histories);
       loop_exit_states_.pop_back();
       if (may_be_empty) {
-        JoinAccessHistories(entry_history);
+        for (size_t i = 0; i < access_histories_.size(); ++i) {
+          access_histories_[i] =
+              JoinAccessHistories(entry_histories[i], access_histories_[i]);
+        }
       }
       return AttrStmt(op->node, op->attr_key, op->value, new_body);
     } else if (op->attr_key == "iteration_end") {
       ICHECK(!loop_exit_states_.empty());
       auto &loop = loop_exit_states_.back();
       if (Downcast<StringImm>(op->value)->value == loop.loop_id + "_iter1") {
-        loop.first_iteration_history = current_access_history_;
+        loop.first_iteration_histories = access_histories_;
         loop.first_iteration_seen = true;
       }
       return GetRef<Stmt>(op);
@@ -307,19 +352,19 @@ private:
     std::vector<Stmt> stmts;
     InsertSynchronization("PipeBarrier_ALL", stmts);
 
-    current_access_history_.clear();
+    ClearAccessHistories();
     Stmt then_case = VisitStmt(op->then_case);
 
     Optional<Stmt> else_case;
     if (op->else_case.defined()) {
-      current_access_history_.clear();
+      ClearAccessHistories();
       else_case = VisitStmt(op->else_case.value());
     }
 
     stmts.push_back(IfThenElse(op->condition, then_case, else_case));
 
     InsertSynchronization("PipeBarrier_ALL", stmts);
-    current_access_history_.clear();
+    ClearAccessHistories();
     return SeqStmt(stmts);
   }
 
@@ -1128,6 +1173,7 @@ private:
     std::set<std::string> pipe_barriers;
     int64_t physical_address;
     bool is_sliced; // 新增：切片操作标记
+    const VarNode *gm_argument = nullptr;
 
     std::string toString() const {
       std::ostringstream oss;
@@ -1155,10 +1201,12 @@ private:
 
   using AccessHistory =
       std::unordered_map<std::string, std::vector<BufferAccess>>;
+  // Slots for unscoped code, Cube and Vector.
+  using ResourceAccessHistories = std::array<AccessHistory, 3>;
 
   struct LoopExitState {
     std::string loop_id;
-    AccessHistory first_iteration_history;
+    ResourceAccessHistories first_iteration_histories;
     bool first_iteration_seen;
   };
 
@@ -1181,6 +1229,7 @@ private:
     bool is_read;
     bool is_write;
     bool is_sliced;
+    const VarNode *gm_argument = nullptr;
 
     std::string toString() const {
       std::ostringstream oss;
@@ -1355,6 +1404,7 @@ private:
                     access.pipeline = config.default_pipeline;
                     access.operation = normalized_name;
                     access.is_sliced = buffer_info.is_sliced;
+                    access.gm_argument = buffer_info.gm_argument;
 
                     buffer_access_map[buffer_info.buffer_name] = access;
                   }
@@ -1410,6 +1460,7 @@ private:
                       access.pipeline = config.default_pipeline;
                       access.operation = normalized_name;
                       access.is_sliced = buffer_info.is_sliced;
+                      access.gm_argument = buffer_info.gm_argument;
 
                       buffer_access_map[buffer_info.buffer_name] = access;
                     }
@@ -1452,6 +1503,9 @@ private:
         if (call->args.size() >= 5) {
           if (auto var = call->args[1].as<VarNode>()) {
             info.buffer_name = var->name_hint;
+            if (gm_arguments_.count(var)) {
+              info.gm_argument = var;
+            }
           }
 
           ExprAccessAnalyzer analyzer;
@@ -1510,10 +1564,25 @@ private:
     return false;
   }
 
+  AccessHistory &CurrentAccessHistory() {
+    return access_histories_[current_resource_scope_ + 1];
+  }
+
+  void ClearAccessHistories() {
+    if (current_resource_scope_ < 0) {
+      // Unscoped control flow can enclose both Cube and Vector scopes.
+      for (auto &history : access_histories_) {
+        history.clear();
+      }
+    } else {
+      CurrentAccessHistory().clear();
+    }
+  }
+
   void
   UpdateLatestAccessHistory(const std::vector<BufferAccess> &current_accesses) {
     for (const auto &access : current_accesses) {
-      auto &history = current_access_history_[access.buffer_name];
+      auto &history = CurrentAccessHistory()[access.buffer_name];
       if (access.is_write) {
         // The dependency checks ordered this write after the old accesses.
         // Future users must wait for this new writer instead.
@@ -1533,7 +1602,8 @@ private:
     }
   }
 
-  void JoinAccessHistories(const AccessHistory &entry_history) {
+  static AccessHistory JoinAccessHistories(const AccessHistory &entry_history,
+                                          const AccessHistory &exit_history) {
     AccessHistory joined;
     auto merge_path = [&](const AccessHistory &path) {
       for (const auto &pair : path) {
@@ -1567,24 +1637,49 @@ private:
     // on both paths for a shared access class. Joining by pipe and read/write
     // kind bounds the state even across consecutive or nested optional loops.
     merge_path(entry_history);
-    merge_path(current_access_history_);
-    current_access_history_ = std::move(joined);
+    merge_path(exit_history);
+    return joined;
   }
 
   std::vector<SyncRequirement>
   CollectSyncRequirements(const std::vector<BufferAccess> &accesses) {
     std::vector<SyncRequirement> requirements;
+    const auto &history = CurrentAccessHistory();
     for (const auto &access : accesses) {
       if (access.is_sliced) {
         requirements.push_back({"PipeBarrier_ALL", access.buffer_name});
       }
       for (const auto &name : FindRelatedBuffers(access.buffer_name)) {
-        auto it = current_access_history_.find(name);
-        if (it == current_access_history_.end()) {
+        auto it = history.find(name);
+        if (it == history.end()) {
           continue;
         }
         for (const auto &previous : it->second) {
           if (HasDataDependency(previous, access)) {
+            auto sync = GetRequiredSyncType(previous, access);
+            if (!sync.empty()) {
+              requirements.push_back({sync, access.buffer_name});
+            }
+          }
+        }
+      }
+      if (current_resource_scope_ != kVectorScope || !access.gm_argument ||
+          access.is_write || access.pipeline != "PIPE_MTE2") {
+        continue;
+      }
+      // Distinct GM formals may refer to overlapping views at launch. Keep
+      // their histories separate and check the outstanding stores here.
+      for (const auto *argument : gm_arguments_) {
+        if (argument == access.gm_argument) {
+          continue;
+        }
+        auto it = history.find(argument->name_hint);
+        if (it == history.end()) {
+          continue;
+        }
+        for (const auto &previous : it->second) {
+          if (previous.gm_argument == argument && previous.is_write &&
+              previous.pipeline == "PIPE_MTE3") {
             auto sync = GetRequiredSyncType(previous, access);
             if (!sync.empty()) {
               requirements.push_back({sync, access.buffer_name});
@@ -1729,7 +1824,7 @@ private:
   void
   UpdateSyncStatesAfterSync(const std::vector<std::string> &inserted_syncs) {
     for (const auto &sync_type : inserted_syncs) {
-      for (auto &pair : current_access_history_) {
+      for (auto &pair : CurrentAccessHistory()) {
         for (BufferAccess &access : pair.second) {
           if (sync_type.find("EventPair_") == 0) {
             const auto event = sync_type.substr(10);
@@ -1766,15 +1861,26 @@ private:
       stmts.push_back(CreatePipeBarrier(pipeline));
     } else if (sync_type.find("EventPair_") == 0) {
       std::string event_type = sync_type.substr(10);
-      int event_id = AllocateEventId();
+      int event_id = AllocateEventId(event_type);
+      if (event_id < 0) {
+        stmts.push_back(CreatePipeBarrier("PIPE_ALL"));
+        return;
+      }
       stmts.push_back(CreateSetFlag(event_type, event_id));
       stmts.push_back(CreateWaitFlag(event_type, event_id));
     }
   }
 
-  int AllocateEventId() {
-    event_id_counter_ = (event_id_counter_ + 1) % 8;
-    return event_id_counter_;
+  int AllocateEventId(const std::string &event_type) {
+    for (int i = 0; i < kNumEventIds; ++i) {
+      event_id_counter_ = (event_id_counter_ + 1) % kNumEventIds;
+      if (event_type != "MTE3_MTE2" ||
+          !manual_mte3_mte2_events_.test(event_id_counter_)) {
+        return event_id_counter_;
+      }
+    }
+    // A full barrier can supply the dependency without consuming an event ID.
+    return -1;
   }
 
   Stmt CreatePipeBarrier(const std::string &pipeline) {
@@ -1800,12 +1906,14 @@ private:
 private:
   int event_id_counter_ = 0;
   int current_resource_scope_ = -1;
+  std::unordered_set<const VarNode *> gm_arguments_;
+  std::bitset<kNumEventIds> manual_mte3_mte2_events_;
   std::unordered_map<std::string, std::string> event_mapping_;
   std::unordered_map<std::string, OperationConfig> operation_config_;
   // Normally one last writer plus the latest reader on each pipe. An optional
   // loop can retain alternative writers, bounded to one per pipe as well.
   // Physical aliases are joined by FindRelatedBuffers at each access.
-  AccessHistory current_access_history_;
+  ResourceAccessHistories access_histories_;
   std::vector<LoopExitState> loop_exit_states_;
   Map<Var, PrimExpr> address_map_;
   Map<Var, PrimExpr> size_map_;
