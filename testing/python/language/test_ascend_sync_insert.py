@@ -3,6 +3,7 @@
 import pytest
 
 import tilelang
+import tilelang.language as T
 from tilelang import tvm
 
 tir = tvm.tir
@@ -30,13 +31,34 @@ def _fill(dst):
     return tir.Evaluate(tir.call_extern("handle", "AscendC::Duplicate", dst.access_ptr("w")))
 
 
-def _run(buffers, statements, b_offset=0, scalars=()):
+def _scope(unit, body):
+    return tir.AttrStmt(tir.const(0), "resource_scope", unit, body)
+
+
+def _cube_load(source):
+    l1 = tir.decl_buffer((64,), "float32", name="cube_l1", scope="shared.l1")
+    load = _copy("copy_gm_to_l1", source, l1)
+    return _scope(0, tir.Allocate(l1.data, l1.dtype, [64], tir.const(True, "bool"), load))
+
+
+def _run(
+    buffers,
+    statements,
+    b_offset=0,
+    scalars=(),
+    *,
+    vector_scope=False,
+    attrs=None,
+    gm_formals=("input", "output"),
+):
     body = statements[0] if len(statements) == 1 else tir.SeqStmt(statements)
+    if vector_scope:
+        body = _scope(1, body)
     offsets = {"a": 0, "b": b_offset, "tmp": 4096, "other": 8192}
     for name in offsets:
         buffer = buffers[name]
         body = tir.Allocate(buffer.data, buffer.dtype, [64], tir.const(True, "bool"), body)
-    inputs = [buffers["input"], buffers["output"]]
+    inputs = [buffers[name] for name in gm_formals]
     function = tir.PrimFunc(
         [buffer.data for buffer in inputs] + list(scalars),
         body,
@@ -44,6 +66,8 @@ def _run(buffers, statements, b_offset=0, scalars=()):
     )
     function = function.with_attr("address_map", {buffers[name].data: value for name, value in offsets.items()})
     function = function.with_attr("size_map", {buffers[name].data: 256 for name in offsets})
+    for name, value in (attrs or {}).items():
+        function = function.with_attr(name, value)
     target = tvm.target.Target("c -keys=ascend -model=ascendc")
     with tvm.transform.PassContext(config={"tl.ascend_auto_sync": True}):
         module = tilelang.transform.AscendSyncInsert(target, "A3")(tvm.IRModule({"main": function}))
@@ -111,6 +135,149 @@ def _reader_sequence(buffers, destination):
         _copy("copy_ub_to_ub", buffers["a"], buffers["tmp"]),
         _copy("copy_ub_to_ub", buffers["tmp"], buffers[destination]),
     ]
+
+
+@pytest.mark.parametrize(
+    "attrs,needs_event",
+    [
+        ({}, True),
+        ({"tir.noalias": True}, False),
+        ({"auto_gm_indices": [1]}, False),
+    ],
+)
+def test_gm_formal_alias_write_then_read(attrs, needs_event):
+    buffers = _buffers()
+    store = _copy("copy_ub_to_gm", buffers["a"], buffers["output"])
+    load = _copy("copy_gm_to_ub", buffers["input"], buffers["tmp"])
+    function = _run(buffers, [store, load], vector_scope=True, attrs=attrs)
+    assert ("MTE3_MTE2" in _events(function)) == needs_event
+    if needs_event:
+        _assert_handoff(function, "MTE3_MTE2", store, load)
+
+
+@pytest.mark.parametrize("interleave", ["none", "cube", "cube_if"])
+def test_gm_formal_alias_across_vector_scopes(interleave):
+    buffers = _buffers()
+    store = _copy("copy_ub_to_gm", buffers["a"], buffers["output"])
+    load = _copy("copy_gm_to_ub", buffers["input"], buffers["tmp"])
+    statements = [_scope(1, store), _scope(1, load)]
+    scalars = []
+    if interleave != "none":
+        cube = _cube_load(buffers["output"])
+        if interleave == "cube_if":
+            condition = tir.Var("take_cube", "int32")
+            scalars.append(condition)
+            cube = _scope(0, tir.IfThenElse(condition != 0, cube.body, None))
+        statements.insert(1, cube)
+    function = _run(buffers, statements, scalars=scalars)
+    _assert_handoff(function, "MTE3_MTE2", store, load)
+
+    scopes = []
+    tir.stmt_functor.post_order_visit(
+        function.body,
+        lambda stmt: scopes.append(stmt) if isinstance(stmt, tir.AttrStmt) else None,
+    )
+    assert [_events(scope.body) for scope in scopes] == [[]] * (len(statements) - 1) + [
+        ["MTE3_MTE2"]
+    ]
+
+
+def test_gm_access_history_stays_with_its_execution_unit():
+    buffers = _buffers()
+    load = _cube_load(buffers["input"])
+    store = _scope(1, _copy("copy_ub_to_gm", buffers["a"], buffers["input"]))
+    assert not _events(_run(buffers, [load, store]))
+
+
+def test_explicit_vector_scopes_lower_gm_alias_handoff():
+    @T.prim_func
+    def main(
+        A: T.Tensor((64,), "float32"),
+        B: T.Tensor((64,), "float32"),
+        Out: T.Tensor((64,), "float32"),
+    ):
+        with T.Kernel(1, threads=1, is_npu=True):
+            to_store = T.alloc_ub((64,), "float32")
+            from_load = T.alloc_ub((64,), "float32")
+            with T.Scope("V"):
+                T.tile.fill(to_store, 1.0)
+                T.copy(to_store, A)
+            with T.Scope("V"):
+                T.copy(B, from_load)
+                T.copy(from_load, Out)
+
+    config = {"tl.ascend_auto_cv_combine": False, "tl.ascend_auto_sync": True}
+    with tilelang.transform.PassContext(config=config):
+        source = tilelang.lower(main, target="ascendc", platform="A3").kernel_source
+
+    store = source.index("copy_ub_to_gm")
+    second_scope = source.index("if ASCEND_IS_AIV {", store)
+    set_flag = source.index("SetFlag<AscendC::HardEvent::MTE3_MTE2>")
+    wait_flag = source.index("WaitFlag<AscendC::HardEvent::MTE3_MTE2>")
+    load = source.index("copy_gm_to_ub")
+    assert store < second_scope < set_flag < wait_flag < load
+
+
+@pytest.mark.parametrize("scoped_loop_body", [False, True])
+def test_gm_formal_alias_across_loop_iterations(scoped_loop_body):
+    buffers = _buffers()
+    store = _copy("copy_ub_to_gm", buffers["a"], buffers["output"])
+    load = _copy("copy_gm_to_ub", buffers["input"], buffers["tmp"])
+    statements = [_scope(1, load), _scope(1, store)] if scoped_loop_body else [load, store]
+    loop = tir.For(tir.Var("i", "int32"), 0, 4, tir.ForKind.SERIAL, tir.SeqStmt(statements))
+    function = _run(buffers, [loop], vector_scope=not scoped_loop_body)
+    assert "MTE3_MTE2" in _events(function)
+
+
+@pytest.mark.parametrize("trip_count", [0, 1, "optional"])
+def test_gm_formal_alias_after_loop_with_vector_scope(trip_count):
+    buffers = _buffers()
+    store = _copy("copy_ub_to_gm", buffers["a"], buffers["output"])
+    load = _copy("copy_gm_to_ub", buffers["input"], buffers["tmp"])
+    extent = tir.Var("n", "int32") if trip_count == "optional" else trip_count
+    scalars = [extent] if isinstance(extent, tir.Var) else []
+    loop = tir.For(tir.Var("i", "int32"), 0, extent, tir.ForKind.SERIAL, _scope(1, store))
+    function = _run(buffers, [loop, _scope(1, load)], scalars=scalars)
+    if trip_count == 0:
+        assert not _events(function)
+    else:
+        _assert_handoff(function, "MTE3_MTE2", store, load)
+
+
+@pytest.mark.parametrize("mode", ["distinct_formals", "single_formal", "noalias"])
+@pytest.mark.parametrize("dynamic_id", [False, True])
+def test_mte3_to_mte2_avoids_manual_event_id(mode, dynamic_id):
+    buffers = _buffers()
+    store = _copy("copy_ub_to_gm", buffers["a"], buffers["output"])
+    load_name = "input" if mode == "distinct_formals" else "output"
+    load = _copy("copy_gm_to_ub", buffers[load_name], buffers["tmp"])
+    event_id = tir.Var("event_id", "int32") if dynamic_id else 1
+    set_op = tvm.ir.Op.get("tl.ascend_set_flag")
+    wait_op = tvm.ir.Op.get("tl.ascend_wait_flag")
+    set_flag = tir.Evaluate(tir.call_intrin("handle", set_op, "MTE3", "MTE2", event_id))
+    wait_flag = tir.Evaluate(tir.call_intrin("handle", wait_op, "MTE3", "MTE2", event_id))
+    scalars = [event_id] if dynamic_id else []
+    function = _run(
+        buffers,
+        [store, set_flag, load, wait_flag],
+        scalars=scalars,
+        vector_scope=True,
+        attrs={"tir.noalias": True} if mode == "noalias" else None,
+        gm_formals=("output",) if mode == "single_formal" else ("input", "output"),
+    )
+    if dynamic_id:
+        assert not _events(function)
+        ops = _operations(function)
+        load_index = next(i for i, op in enumerate(ops) if tvm.ir.structural_equal(op, load.value))
+        barrier_op = tvm.ir.Op.get("tl.ascend_auto_barrier")
+        assert ops[load_index - 1].op == barrier_op
+        assert ops[load_index - 1].args[0].value == "PIPE_ALL"
+    else:
+        _assert_handoff(function, "MTE3_MTE2", store, load)
+        auto_set = tvm.ir.Op.get("tl.ascend_auto_set_flag")
+        for call in _operations(function):
+            if isinstance(call, tir.Call) and call.op == auto_set:
+                assert not (str(call.args[0].value) == "MTE3_MTE2" and int(call.args[1]) == 1)
 
 
 @pytest.mark.parametrize("destination,b_offset,needs_event", [("a", 0, True), ("b", 0, True), ("b", 128, True), ("b", 256, False)])
