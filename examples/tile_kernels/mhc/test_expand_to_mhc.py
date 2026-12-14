@@ -1,5 +1,4 @@
 import importlib.util
-import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -70,7 +69,3 @@ def test_expand_bwd_rejects_shapes_exceeding_ub(mhc_mult: int, h: int, expand_ex
     o_grad = torch.randn(8, mhc_mult, h, dtype=torch.bfloat16, device="npu")
     with pytest.raises(AssertionError, match="UB"):
         expand_example.expand_to_mhc_bwd(o_grad)
-
-
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))

@@ -60,6 +60,27 @@ def measure_bw_peak() -> float:
     return 2 * x.numel() * 4 / (t * 1e-3) / 1e9
 
 
+def correctness_spot_check() -> None:
+    """Check one small end-to-end case against the torch reference.
+
+    Doubles as the CI legacy-runner success marker: the runner requires the
+    output to contain "Kernel Output Match" / "Test Passed!".
+    """
+    device = "npu"
+    n, mhc, h = 64, 4, 4096
+    torch.manual_seed(0)
+    x = torch.randn(n, h, dtype=torch.bfloat16, device=device)
+    o = torch.empty(n, mhc, h, dtype=torch.bfloat16, device=device)
+    expand_to_mhc_fwd(x, o)
+    torch.testing.assert_close(o, x.unsqueeze(1).expand(n, mhc, h).contiguous())
+
+    o_grad = torch.randn(n, mhc, h, dtype=torch.bfloat16, device=device)
+    x_grad = expand_to_mhc_bwd(o_grad)
+    x_ref = x.clone().requires_grad_()
+    torch.autograd.backward([x_ref.unsqueeze(1).expand(n, mhc, h).contiguous()], [o_grad])
+    torch.testing.assert_close(x_grad, x_ref.grad)
+
+
 def bench_npu_graph(n: int, mhc: int, h: int, iters: int = 20) -> dict:
     """Compare python-loop submission vs NPU Graph replay for a 4-kernel sequence.
 
@@ -124,6 +145,8 @@ def main() -> None:
 
     cases = BENCH_CASES if args.cases is None else [BENCH_CASES[i] for i in args.cases]
 
+    correctness_spot_check()
+
     bw_peak = measure_bw_peak()
     print(f"measured copy peak bandwidth: {bw_peak:.1f} GB/s")
 
@@ -156,6 +179,8 @@ def main() -> None:
             f"graph replay: {r['t_graph_ms'] * 1e3:.0f}us total, {r['ms_per_iter_graph']:.0f}us/iter | "
             f"speedup={r['speedup']:.2f}x | bit-exact={r['correct']}"
         )
+
+    print("Kernel Output Match!")
 
 
 if __name__ == "__main__":

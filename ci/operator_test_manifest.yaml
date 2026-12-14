@@ -227,6 +227,7 @@ mappings:
   examples/tail_mask/example_tail_add.py: examples/tail_mask/test_example_tail_add.py
 
   # examples/tile_kernels/mhc
+  examples/tile_kernels/mhc/expand_to_mhc_kernel.py: examples/tile_kernels/mhc/test_expand_to_mhc.py
   examples/tile_kernels/mhc/head_compute_mix_kernel.py: examples/tile_kernels/mhc/test_head_compute_mix_kernel.py
 
   # examples/tile_kernels/moe
