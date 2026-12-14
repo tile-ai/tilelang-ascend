@@ -1899,11 +1899,11 @@ template <typename T1, typename T2, typename TBias, uint32_t M, uint32_t N,
           uint32_t K, bool transpose_A, bool transpose_B, uint32_t kL0Size>
 CATLASS_DEVICE void
 matmul_bias(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
-             LocalTensor<T2> const &C,
-             AscendC::TBuf<AscendC::TPosition::A2> &l0a_,
-             AscendC::TBuf<AscendC::TPosition::B2> &l0b_, bool clear,
-             uint32_t n_actual, AscendC::LocalTensor<TBias> const &bias,
-             AscendC::TBuf<AscendC::TPosition::C2> *bt_) {
+            LocalTensor<T2> const &C,
+            AscendC::TBuf<AscendC::TPosition::A2> &l0a_,
+            AscendC::TBuf<AscendC::TPosition::B2> &l0b_, bool clear,
+            uint32_t n_actual, AscendC::LocalTensor<TBias> const &bias,
+            AscendC::TBuf<AscendC::TPosition::C2> *bt_) {
   if (bt_ == nullptr) {
     trap();
   }
