@@ -388,9 +388,9 @@ private:
   }
 
   // tl.ascend_broadcast args: [tag, dst_ptr, src_ptr, (tmp_ptr), dst_dim,
-  // dst_shape..., src_shape...]
-  static bool GetBroadcastShapeOffset(const Array<PrimExpr> &args,
-                                      size_t *offset, int64_t *dim) {
+  // dst_shape..., src_shape...], tag "Broadcast<dtype, dim, axis, ...>"
+  static bool GetBroadcastLayout(const Array<PrimExpr> &args, size_t *offset,
+                                 int64_t *dim, int64_t *axis) {
     if (args.size() < 5) {
       return false;
     }
@@ -401,15 +401,50 @@ private:
       }
     }
     const auto *dim_imm = args[base].as<IntImmNode>();
-    if (dim_imm == nullptr || dim_imm->value < 1 || dim_imm->value > 2) {
+    const auto *tag = args[0].as<StringImmNode>();
+    if (dim_imm == nullptr || tag == nullptr || dim_imm->value < 1 ||
+        dim_imm->value > 2) {
       return false;
     }
     if (args.size() != base + 1 + 2 * static_cast<size_t>(dim_imm->value)) {
       return false;
     }
+    // Tag fields: dtype, dim, axis, isReuseSource
+    std::string text = tag->value;
+    size_t start = text.find('<');
+    size_t end = text.find('>');
+    if (start == std::string::npos || end == std::string::npos) {
+      return false;
+    }
+    std::stringstream ss(text.substr(start + 1, end - start - 1));
+    std::vector<std::string> fields;
+    std::string field;
+    while (std::getline(ss, field, ',')) {
+      fields.push_back(field);
+    }
+    if (fields.size() < 3) {
+      return false;
+    }
+    try {
+      *axis = std::stoll(fields[2]);
+    } catch (const std::exception &) {
+      return false;
+    }
     *offset = base + 1;
     *dim = dim_imm->value;
     return true;
+  }
+
+  // Whether the leading dimension of a view is the leading axis of its
+  // buffer. A 1-D source is padded with a leading dimension only when it is
+  // broadcast along axis 0; a view of a higher-rank buffer starts later.
+  static bool ViewStartsAtLeadingAxis(const Buffer &buffer, int64_t dim,
+                                      int64_t axis) {
+    size_t rank = buffer->shape.size();
+    if (rank == static_cast<size_t>(dim)) {
+      return true;
+    }
+    return rank < static_cast<size_t>(dim) && axis == 1;
   }
 
   // Extract the UB buffer referenced by an access_ptr argument, if any
@@ -442,21 +477,23 @@ private:
   void AnalyzeWholeBufferCall(const std::string &op_name, const CallNode *op) {
     if (op_name == "tl.ascend_broadcast") {
       size_t shape_offset;
-      int64_t dim;
-      if (!GetBroadcastShapeOffset(op->args, &shape_offset, &dim)) {
+      int64_t dim, axis;
+      if (!GetBroadcastLayout(op->args, &shape_offset, &dim, &axis)) {
         return;
       }
       Buffer dst = ExtractUbBufferFromArg(op->args[1]);
       Buffer src = ExtractUbBufferFromArg(op->args[2]);
       const auto *src_rows = op->args[shape_offset + dim].as<IntImmNode>();
       const auto *dst_rows = op->args[shape_offset].as<IntImmNode>();
-      if (src_rows && src_rows->value == 1 &&
+      // A single-row source holds one value per column that every row of the
+      // destination needs, so each VID must read all of it. The buffer must
+      // not extend beyond the leading dimension of the view: a view of a
+      // higher-rank buffer starts at a later axis and follows the split of
+      // that buffer instead.
+      if (src.defined() && src->shape.size() <= static_cast<size_t>(dim) &&
+          src_rows && src_rows->value == 1 &&
           !(dst_rows && dst_rows->value == 1)) {
-        // A single-row source holds one value per column that every row of
-        // the destination needs, so each VID must read all of it.
-        if (src.defined()) {
-          buffers_skip_vid_reduction_.insert(src);
-        }
+        buffers_skip_vid_reduction_.insert(src);
         return;
       }
       Array<Buffer> operands;
@@ -950,15 +987,18 @@ private:
   PrimExpr ModifyAscendBroadcast(const CallNode *op) {
     Call broadcast = GetRef<Call>(op);
     size_t shape_offset;
-    int64_t dim;
-    if (!GetBroadcastShapeOffset(broadcast->args, &shape_offset, &dim)) {
+    int64_t dim, axis;
+    if (!GetBroadcastLayout(broadcast->args, &shape_offset, &dim, &axis)) {
       return IRMutatorWithAnalyzer::VisitExpr_(op);
     }
 
     Array<PrimExpr> new_args = broadcast->args;
-    // args[1] is dst and args[2] is src, and their shapes follow in that order
+    // args[1] is dst and args[2] is src, and their shapes follow in that order.
+    // Only a view that starts at the leading axis of its buffer follows the
+    // row split of that buffer.
     for (size_t i = 0; i < 2; ++i) {
-      if (ExtractBufferFromArg(broadcast->args[1 + i]).defined()) {
+      Buffer buffer = ExtractBufferFromArg(broadcast->args[1 + i]);
+      if (buffer.defined() && ViewStartsAtLeadingAxis(buffer, dim, axis)) {
         size_t index = shape_offset + i * dim;
         new_args.Set(index, DivideByThreads(new_args[index]));
       }

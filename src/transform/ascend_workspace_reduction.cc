@@ -1216,8 +1216,8 @@ private:
   }
 
   Stmt CreateGmToDstStmt(const Call &src_access, const Call &dst_access,
-                         const DstBufferScope &buffer_scope,
-                         PrimExpr &strideN) {
+                         const DstBufferScope &buffer_scope, PrimExpr &strideN,
+                         bool whole_ub = false) {
     Array<PrimExpr> args;
     const CallNode *gm_access_ptr = src_access.as<CallNode>();
     const VarNode *gm_var = gm_access_ptr->args[1].as<VarNode>();
@@ -1235,13 +1235,14 @@ private:
       ss << ">";
     } else if (buffer_scope == DstBufferScope::Ub) {
       // gm_to_ub: N M (reversed order)
-      // threads=2: first dim (M) divided by vector_cnt, each vidcopieshalf
+      // threads=2: first dim (M) divided by vector_cnt, each vidcopieshalf.
+      // A UB kept whole by VidReduction reads the full M rows instead.
       int idx = 0;
       for (auto it = ws_info.shapes.rbegin(); it != ws_info.shapes.rend();
            ++it, ++idx) {
         int shape_val = (*it).as<IntImmNode>()->value;
         // Last element is original shapes[0] (M), needs division by vector_cnt
-        if (idx == ws_info.shapes.size() - 1 &&
+        if (idx == ws_info.shapes.size() - 1 && !whole_ub &&
             core_meta_info__.vid_var.defined() &&
             core_meta_info__.vector_cnt > 1) {
           shape_val /= core_meta_info__.vector_cnt;
@@ -1274,8 +1275,9 @@ private:
       // Extract M and N from ws_info.shapes
       int M_val = ws_info.shapes[0].as<IntImmNode>()->value;
       int N_val = ws_info.shapes[1].as<IntImmNode>()->value;
-      // maskShapeM considers vector_cnt (threads=2 scenario)
-      if (core_meta_info__.vid_var.defined() &&
+      // maskShapeM considers vector_cnt (threads=2 scenario), unless the UB
+      // is kept whole
+      if (!whole_ub && core_meta_info__.vid_var.defined() &&
           core_meta_info__.vector_cnt > 1) {
         M_val /= core_meta_info__.vector_cnt;
       }
@@ -1437,12 +1439,17 @@ private:
         // copyB (copy-back): GM's other side is destination, check if dst is UB
         // gm_to_ub destination is UB; gm_to_l1 destination is L1
         bool other_side_is_ub = (buffer_scope == DstBufferScope::Ub);
+        // A UB kept whole by VidReduction holds the complete tile on every
+        // VID, so it reads the whole tile from the same workspace offset.
+        bool whole_ub =
+            other_side_is_ub &&
+            context_.buffers_skip_vid_reduction_.count(buffer_name) > 0;
         Call workspace_access =
-            CreateWorkspaceAccessPtr(ws_info, 1, other_side_is_ub);
+            CreateWorkspaceAccessPtr(ws_info, 1, other_side_is_ub && !whole_ub);
         PrimExpr strideN = ws_info.shapes[ws_info.shapes.size() - 1];
         Stmt insert_eval_stmt = this->CreateGmToDstStmt(
             workspace_access, context_.dst_to_access_map_.at(buffer_name),
-            buffer_scope, strideN);
+            buffer_scope, strideN, whole_ub);
         seq_stmts_array.push_back(insert_eval_stmt);
       }
     }

@@ -36,12 +36,28 @@ Scenarios covered (mirroring patterns from
 11. **Reduce along rows is rejected** — ``T.reduce_sum(a_ub, colsum_ub,
     dim=0)`` cannot be split across the VIDs, so ``threads=2`` is a
     compile error instead of a partial result.
+12. **Broadcast of a Cube tile row** — ``T.tile.broadcast(out_ub,
+    c_ub[0:1, :], axis=0)`` after ``T.copy(C_L0, c_ub)``: the whole UB
+    reads the complete tile back from the Cube workspace on every VID.
+13. **Broadcast of batch views** — a 3-D source and destination broadcast
+    per batch: only the leading axis of a buffer is split, so the view
+    keeps its shape.
 """
 
 import pytest
 import tilelang
 import tilelang.language as T
 import torch
+import tvm
+
+
+def region_view(buffer, *ranges):
+    """Build an explicit ``BufferRegion`` view of ``buffer``.
+
+    An inline slice such as ``buf[0:1, :]`` is parsed as a BufferLoad, which
+    ``T.tile.broadcast`` does not accept as an operand.
+    """
+    return tvm.tir.BufferRegion(buffer, [tvm.ir.Range(lo, hi - lo) for lo, hi in ranges])
 
 
 pass_configs = {
@@ -695,6 +711,96 @@ def test_vid_reduction_reduce_along_rows_threads1(setup_random_seed, target):
     c = func(a)
     torch.npu.synchronize()
     torch.testing.assert_close(c, a.sum(0), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 12) Broadcast of a row that Cube wrote through the workspace
+#
+# Mirrors: T.copy(C_L0, c_ub)
+#          T.tile.broadcast(out_ub, c_ub[0:1, :], axis=0)
+# Pass: c_ub stays whole because every VID needs its first row, so the
+# workspace pass must read the complete tile back on every VID instead of
+# half of it at a per-VID offset.
+# ============================================================
+
+
+def cube_row_broadcast_kernel(threads, M, N, K):
+    @T.prim_func
+    def main(A: T.Tensor((M, K), "float16"), B: T.Tensor((K, N), "float16"), C: T.Tensor((M, N), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            a_l1 = T.alloc_shared((M, K), "float16")
+            b_l1 = T.alloc_shared((K, N), "float16")
+            c_l0 = T.alloc_fragment((M, N), "float32")
+            c_ub = T.alloc_shared((M, N), "float32")
+            out_ub = T.alloc_shared((M, N), "float32")
+
+            T.copy(A, a_l1)
+            T.copy(B, b_l1)
+            T.gemm_v0(a_l1, b_l1, c_l0, init=True)
+            T.copy(c_l0, c_ub)
+            T.tile.broadcast(out_ub, region_view(c_ub, (0, 1), (0, N)), axis=0)
+            T.copy(out_ub, C)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_broadcast_cube_row(setup_random_seed, target, threads):
+    """Every VID reads the first row of the Cube tile, not its own half of the tile."""
+    M = N = K = 64
+    # Row i of A @ B equals i + 1, so the broadcast of row 0 is all ones.
+    a = torch.zeros(M, K, dtype=torch.float16)
+    a[:, 0] = torch.arange(1, M + 1, dtype=torch.float16)
+    b = torch.zeros(K, N, dtype=torch.float16)
+    b[0, :] = 1
+    func = tilelang.compile(cube_row_broadcast_kernel(threads, M, N, K), out_idx=[2], pass_configs=pass_configs, target=target)
+    c = func(a.npu(), b.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(c.cpu(), torch.ones(M, N), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 13) Broadcast of batch views
+#
+# Mirrors: for b in T.serial(2):
+#              T.tile.broadcast(dst_ub[b, :, :], src_ub[b, :, :], axis=1)
+# Pass: the buffers are split along the batch axis, so the 64 rows of each
+# view are not split again.
+# ============================================================
+
+
+def batch_view_broadcast_kernel(threads, batches, rows, cols):
+    @T.prim_func
+    def main(C: T.Tensor((batches, rows, cols), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            src_ub = T.alloc_shared((batches, rows, 1), "float32")
+            dst_ub = T.alloc_shared((batches, rows, cols), "float32")
+            for b, i in T.Parallel(batches, rows):
+                src_ub[b, i, 0] = i + 1.0
+            for b in T.serial(batches):
+                T.tile.broadcast(
+                    region_view(dst_ub, (b, b + 1), (0, rows), (0, cols)),
+                    region_view(src_ub, (b, b + 1), (0, rows), (0, 1)),
+                    axis=1,
+                )
+            T.copy(dst_ub, C)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_broadcast_batch_view(setup_random_seed, target, threads):
+    """A view that starts after the split axis keeps all of its rows."""
+    batches, rows, cols = 2, 64, 128
+    func = tilelang.compile(
+        batch_view_broadcast_kernel(threads, batches, rows, cols), out_idx=[0], pass_configs=pass_configs, target=target
+    )
+    c = func()
+    torch.npu.synchronize()
+    ref = torch.arange(1, rows + 1, dtype=torch.float32).view(1, rows, 1).expand(batches, rows, cols)
+    torch.testing.assert_close(c.cpu(), ref, rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":
