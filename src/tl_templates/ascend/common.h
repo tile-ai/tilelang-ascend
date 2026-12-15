@@ -512,6 +512,52 @@ copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
   if (maskShapeM == 0 || maskShapeN == 0) {
     return;
   }
+  // Sub-32B inner rows: a 2D MTE2 transfer with a sub-32B blockLen writes
+  // each burst at a compact (blockLen) UB pitch while the readers of the
+  // tile (CANN Broadcast, packed copy_ub_to_gm flat bursts, V-pipe ops)
+  // consume narrow rows compactly, and the 2D form's per-row source
+  // stepping is unreliable for sub-32B bursts. Route narrow rows through
+  // 1D bursts instead: contiguous rows become one flat burst (batched at
+  // the 16-bit blockLen limit), strided rows become one 1D burst per row
+  // (the GM side stays byte-granular, the UB side advances compactly).
+  // No sibling scalar stores and no mixed paths per iteration - each
+  // branch below emits only bare DataCopyPad calls - keeping the bisheng
+  // cross-pipe sync constraint satisfied.
+  const bool narrowRows = EleNumToBytes<T>(maskShapeN) < 32 &&
+                          maskShapeN == dstN && ElementSizeBits<T>() >= 8;
+  if (narrowRows) {
+    const uint32_t elemBytes = ElementSizeBits<T>() / 8;
+    if (realSrcN == maskShapeN) {
+      uint64_t remainingBytes =
+          static_cast<uint64_t>(maskShapeM) * EleNumToBytes<T>(maskShapeN);
+      uint32_t dstOffset = 0;
+      uint32_t srcOffset = 0;
+      if (remainingBytes <= 65535) {
+        AscendC::DataCopyExtParams flatParams(
+            1, static_cast<uint32_t>(remainingBytes), 0, 0, 0);
+        AscendC::DataCopyPadExtParams<T> flatPad(false, 0, 0, padValue);
+        AscendC::DataCopyPad(dstTensor, srcTensor, flatParams, flatPad);
+      } else {
+        while (remainingBytes > 0) {
+          uint64_t burstBytes = remainingBytes > 65535 ? 65535 : remainingBytes;
+          AscendC::DataCopyExtParams flatParams(
+              1, static_cast<uint32_t>(burstBytes), 0, 0, 0);
+          AscendC::DataCopyPadExtParams<T> flatPad(false, 0, 0, padValue);
+          AscendC::DataCopyPad(dstTensor[dstOffset], srcTensor[srcOffset],
+                               flatParams, flatPad);
+          dstOffset += static_cast<uint32_t>(burstBytes) / elemBytes;
+          srcOffset += static_cast<uint32_t>(burstBytes) / elemBytes;
+          remainingBytes -= burstBytes;
+        }
+      }
+      return;
+    }
+    // Strided sub-32B rows: fall through to the classic 2D form. The op
+    // lowering routes the static-shape case through the column pack
+    // machinery (copy_gm_to_ub into a 32B-slot scratch, then a V-pipe
+    // unpack into this compact tile), so only the dynamic-shape strided
+    // narrow copies reach this pre-existing path.
+  }
   AscendC::DataCopyPadExtParams<T> padParams(isPad, 0, rightPadding, padValue);
   // Batched DMA (see MAX_DMA_ROWS): the pad above covers the whole tile
   // once, then each batch copies one row chunk. The UB side advances by
@@ -683,6 +729,35 @@ CATLASS_DEVICE void copy_ub_column_pack(LocalTensor<T> dstTensor,
   constexpr uint32_t rowElements = 32 / sizeof(Bits);
   for (uint32_t row = 0; row < rows; ++row) {
     AscendC::Duplicate(dstBits[row * rowElements], srcBits.GetValue(row), 1);
+  }
+}
+
+// Pack compact narrow rows (innerElems elements per row, sub-32B) into a
+// 32B-slot scratch, one 1-lane Duplicate per element. The packed-mask form
+// above packs a single-element column; this generalizes it to arbitrary
+// sub-32B row widths while keeping the exact bit-preserving semantics.
+template <typename T>
+CATLASS_DEVICE void
+copy_ub_narrow_pack(LocalTensor<T> dstTensor, LocalTensor<T> srcTensor,
+                    uint32_t rows, uint32_t innerElems, uint32_t rowElems) {
+  static_assert(IsDuplicateSupported_v<T>,
+                "Narrow row packing requires a 16-bit or 32-bit type");
+  using Bits = std::conditional_t<sizeof(T) == 2, uint16_t, uint32_t>;
+  auto dstBits = dstTensor.template ReinterpretCast<Bits>();
+  auto srcBits = srcTensor.template ReinterpretCast<Bits>();
+  for (uint32_t row = 0; row < rows; ++row) {
+    for (uint32_t col = 0; col < innerElems; ++col) {
+      // One-lane vector mask at the aligned block base: the destination lane
+      // may be unaligned (e.g. a half element at an odd offset), and the
+      // mask preserves every neighbouring lane.
+      const uint32_t index = row * rowElems + col;
+      const uint32_t lane = index % rowElems;
+      uint64_t mask[2] = {1ULL << lane, 0};
+      AscendC::Duplicate(dstBits[index - lane],
+                         srcBits.GetValue(row * innerElems + col), mask,
+                         static_cast<uint8_t>(1), static_cast<uint16_t>(1),
+                         static_cast<uint8_t>(0));
+    }
   }
 }
 

@@ -823,6 +823,78 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                     body);
   }
 
+  // A multi-burst store of compact sub-32B rows: MTE3's multi-burst form
+  // steps the UB source in whole 32B blocks, which reads past compact rows.
+  // copy_gm_to_ub now fills narrow rows compactly (flat 1D bursts), so any
+  // strided or folded store of such rows must stage them into 32B DMA slots
+  // with V-pipe 1-lane Duplicates (copy_ub_narrow_pack) and DMA the scratch
+  // per row (copy_ub_narrow_rows_to_gm) instead. The packed flat form
+  // (contiguous 2D, strideN == validCol) already reads compact rows
+  // correctly and is left untouched.
+  const auto *src_last_imm =
+      src->shape.size() >= 2 ? src->shape.back().as<IntImmNode>() : nullptr;
+  bool narrow_rows_store =
+      config.ub2gm && src_last_imm != nullptr &&
+      src_last_imm->value * src->dtype.bytes() < 32 &&
+      (target_model == "ascendc" || target_model == "auto");
+  if (narrow_rows_store && !analyzer->CanProve(validRow_dst <= Integer(1))) {
+    const DataType dtype = src->dtype;
+    const bool packable_dtype =
+        dtype.lanes() == 1 && (dtype.bits() == 16 || dtype.bits() == 32);
+    const int64_t row_elements = 256 / dtype.bits();
+    const bool packable_width =
+        src_last_imm->value > 0 && src_last_imm->value <= row_elements;
+    PrimExpr src_rows = Integer(1);
+    for (size_t i = 0; i + 1 < src->shape.size(); ++i) {
+      src_rows = src_rows * src->shape[i];
+    }
+    const auto *capacity = analyzer->Simplify(src_rows).as<IntImmNode>();
+    const bool packable_capacity =
+        capacity && capacity->value > 0 && capacity->value <= 4095;
+    // Stage only when the store is definitely strided (a provably-unequal
+    // stride can never take the packed flat form) or a folded >2D copy
+    // (its DMA rows are 32B slots): a provably-equal stride keeps the
+    // packed flat form, which the classic path handles. Narrow stores that
+    // the pack cannot express (sub-16-bit masks, oversized tiles) stay on
+    // the classic path unchanged.
+    const bool definitely_strided =
+        fold_copy || analyzer->CanProve(strideN != validCol_dst);
+    if (definitely_strided && packable_dtype && packable_width &&
+        packable_capacity) {
+      Buffer packed =
+          decl_buffer({Integer(capacity->value), Integer(row_elements)}, dtype,
+                      T.FreshBufferName("copy_narrow_rows_ub"), "shared.ub");
+      PrimExpr valid_rows = analyzer->Simplify(
+          Max(Integer(0),
+              Select(validCol_dst > Integer(0),
+                     Min(validRow_dst, Integer(capacity->value)), Integer(0))));
+      auto sync_all = []() {
+        return Evaluate(Call(DataType::Handle(), ascend_pipe_barrier(),
+                             {StringImm("ALL")}));
+      };
+      Stmt body = SeqStmt(
+          {sync_all(),
+           Evaluate(
+               Call(DataType::Handle(), builtin::call_extern(),
+                    {StringImm("tl::ascend::copy_ub_narrow_pack<" +
+                               get_dtype(src) + ">"),
+                     src_ptr, packed.access_ptr(2), valid_rows,
+                     Integer(src_last_imm->value), Integer(row_elements)})),
+           sync_all(),
+           Evaluate(
+               Call(DataType::Handle(), builtin::call_extern(),
+                    {StringImm("tl::ascend::copy_ub_to_gm<" + get_dtype(src) +
+                               ", " + std::to_string(row_elements) + ", " +
+                               std::to_string(capacity->value) + ">"),
+                     packed.access_ptr(1), dst_ptr, strideN, valid_rows,
+                     validCol_dst, Integer(capacity->value),
+                     Integer(row_elements)})),
+           sync_all()});
+      return Allocate(packed->data, packed->dtype, packed->shape, const_true(),
+                      body);
+    }
+  }
+
   Array<PrimExpr> new_args;
   new_args.push_back(StringImm(ss.str()));
   new_args.push_back(src_ptr);
