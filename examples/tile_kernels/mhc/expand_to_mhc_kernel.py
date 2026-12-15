@@ -14,8 +14,11 @@ Strategy (borrowed from the A5 reference):
     writes the (mhc, h_blk) block with a single T.copy (MTE3);
   - bwd reads the (mhc, h_blk) block with a single T.copy, casts bf16 ->
     fp32, reduces along the mhc axis in fp32, casts back to bf16;
-  - a non-divisible tail of h is handled with a compile-time-sized tail
-    tile, so no host-side padding is needed;
+  - h that is not a multiple of 16 is zero-padded on the host to a multiple
+    of 16 (UB transfers work on 32-byte granules) and the result is sliced
+    back; a tail that does not fill a full h_blk tile is handled inside the
+    kernel by a compile-time-sized tail tile, so h is never padded up to a
+    multiple of h_blk;
   - shapes whose kernel would allocate more UB than one vector core has are
     rejected on the host before anything is compiled.
 """
