@@ -248,6 +248,8 @@ public:
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined()) << "LowerTileOpPass: Require the target attribute";
     substituter.target_ = target.value();
+    substituter.npu_platform_ =
+        f->GetAttr<String>("npu_platform").value_or(String(""));
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = substituter.VisitStmt(f->body);
     fptr->body =
@@ -518,7 +520,7 @@ private:
     auto lowered = tile_op->Lower(
         LowerArgs{target_, thread_bounds, thread_var_->var, callback,
                   layout_map_, buffer_remap_, disable_tma_lower,
-                  resource_scope_, fresh_buffer_name},
+                  resource_scope_, fresh_buffer_name, npu_platform_},
         analyzer_);
     return IRMutatorWithAnalyzer::VisitStmt(lowered);
   }
@@ -539,6 +541,7 @@ private:
   }
 
   Target target_;
+  String npu_platform_;
   NameSupply buffer_name_supply_{""};
   Map<Var, Buffer> buffer_data_to_buffer_;
   Map<Buffer, Layout> layout_map_;

@@ -162,6 +162,26 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     return "";
   };
 
+  auto check_m300_gm_to_ub_padding =
+      [&](const PrimExpr &valid_rows, const PrimExpr &valid_cols,
+          const PrimExpr &tile_rows, const PrimExpr &tile_cols) {
+        if (T.npu_platform != "M300") {
+          return;
+        }
+        const DataType dtype = src->dtype;
+        // Match IsDuplicateSupported_v in tl_templates/ascend/m300_common.h.
+        const bool supports_duplicate =
+            dtype == DataType::Float(16) || dtype == DataType::Float(32) ||
+            dtype == DataType::Int(16) || dtype == DataType::UInt(16) ||
+            dtype == DataType::Int(32) || dtype == DataType::UInt(32);
+        ICHECK(supports_duplicate ||
+               (analyzer->CanProveEqual(valid_rows, tile_rows) &&
+                analyzer->CanProveEqual(valid_cols, tile_cols)))
+            << "M300 GM-to-UB copy with dtype " << dtype
+            << " requires a provably full tile because padding needs native "
+               "Duplicate support";
+      };
+
   auto compute_strideN = [](const Buffer &buf,
                             const Array<PrimExpr> &extents) -> PrimExpr {
     // The GM copy is emitted as a 2D DMA: blockCount rows (the second-to-last
@@ -383,6 +403,8 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   std::stringstream ss;
   ss << "tl::ascend::";
   PrimExpr strideN;
+  PrimExpr gm2ub_tmpl_n;
+  PrimExpr gm2ub_tmpl_m = Integer(1);
 
   if (src.scope() == "global" && dst.scope() == "shared.l1") {
     ss << "copy_gm_to_l1";
@@ -424,7 +446,7 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       // shape for a full copy, or the const slice width), so every existing
       // caller is unchanged -- only the previously-uncompilable runtime-slice
       // case changes.
-      PrimExpr gm2ub_tmpl_n = dst_extents[dst->shape.size() - 1];
+      gm2ub_tmpl_n = dst_extents[dst->shape.size() - 1];
       if (!gm2ub_tmpl_n->IsInstance<IntImmNode>()) {
         gm2ub_tmpl_n = dst->shape[dst->shape.size() - 1];
         // The shape fallback must itself be a compile-time constant; a buffer
@@ -443,10 +465,11 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
         // second-to-last dim. Fall back to the 2D blocklen when the product
         // is not a compile-time constant.
         if (fold_copy && dst_fold.full_rows->IsInstance<IntImmNode>()) {
-          ss << ", " << dst_fold.full_rows;
+          gm2ub_tmpl_m = dst_fold.full_rows;
         } else {
-          ss << ", " << compute_blocklen(dst, dst_extents);
+          gm2ub_tmpl_m = compute_blocklen(dst, dst_extents);
         }
+        ss << ", " << gm2ub_tmpl_m;
       }
       ss << ">";
     } else if (dst.scope() == "global") {
@@ -765,6 +788,8 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     Array<PrimExpr> second_args;
     std::ostringstream copy_name;
     if (compact_column_load) {
+      check_m300_gm_to_ub_padding(valid_rows, valid_cols, Integer(max_rows),
+                                  Integer(row_elements));
       copy_name << "tl::ascend::copy_gm_to_ub<" << get_dtype(src) << ", "
                 << row_elements << ", " << max_rows << ">";
       PrimExpr pad_val = padValue;
@@ -883,6 +908,8 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   }
 
   if (config.gm2ub) {
+    check_m300_gm_to_ub_padding(validRow_src, validCol_src, gm2ub_tmpl_m,
+                                gm2ub_tmpl_n);
     new_args.push_back(validRow_src);
     new_args.push_back(validCol_src);
     PrimExpr pad_val = padValue;
