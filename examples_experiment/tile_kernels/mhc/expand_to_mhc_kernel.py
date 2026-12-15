@@ -23,6 +23,8 @@ Strategy (borrowed from the A5 reference):
     rejected on the host before anything is compiled.
 """
 
+from __future__ import annotations
+
 import tilelang
 import torch
 from tilelang import language as T
