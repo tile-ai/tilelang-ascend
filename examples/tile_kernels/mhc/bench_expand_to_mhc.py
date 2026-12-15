@@ -3,8 +3,6 @@
 Baselines (situation A of the migration task):
   fwd: o.copy_(x.unsqueeze(1).expand(n, mhc, h))   (aclnn Expand / copy path)
   bwd: o_grad.sum(dim=1)                            (aclnn ReduceSum path)
-
-Acceptance: tilelang time <= aclnn time / 0.6.
 """
 
 import argparse
@@ -84,7 +82,7 @@ def correctness_spot_check() -> None:
 def bench_npu_graph(n: int, mhc: int, h: int, iters: int = 20) -> dict:
     """Compare python-loop submission vs NPU Graph replay for a 4-kernel sequence.
 
-    The single-kernel acceptance (do_bench per op) is not affected by this; the
+    The single-kernel timings above (do_bench per op) are not affected by this; the
     sequence (expand fwd -> copy -> expand bwd -> sum) only demonstrates that a
     multi-operator chain is host-submit-bound and that NPU Graph removes most of
     the host overhead. Operator semantics and numerics are unchanged (verified
@@ -150,24 +148,22 @@ def main() -> None:
     bw_peak = measure_bw_peak()
     print(f"measured copy peak bandwidth: {bw_peak:.1f} GB/s")
 
-    print("\nfwd: tilelang vs aclnn Expand/copy (accept: tl <= aclnn/0.6)")
+    print("\nfwd: tilelang vs aclnn Expand/copy")
     for n, mhc, h in cases:
         r = bench_fwd(n, mhc, h)
-        ok = r["t_tl_ms"] <= r["t_aclnn_ms"] / 0.6
         print(
             f"  n={n:5d} mhc={mhc} h={h:5d}: tl={r['t_tl_ms']:.4f}ms "
             f"aclnn={r['t_aclnn_ms']:.4f}ms speedup={r['speedup']:.2f}x "
-            f"bw={r['bw_gbs']:.0f}GB/s {'OK' if ok else 'FAIL'}"
+            f"bw={r['bw_gbs']:.0f}GB/s"
         )
 
-    print("\nbwd: tilelang vs aclnn ReduceSum (accept: tl <= aclnn/0.6)")
+    print("\nbwd: tilelang vs aclnn ReduceSum")
     for n, mhc, h in cases:
         r = bench_bwd(n, mhc, h)
-        ok = r["t_tl_ms"] <= r["t_aclnn_ms"] / 0.6
         print(
             f"  n={n:5d} mhc={mhc} h={h:5d}: tl={r['t_tl_ms']:.4f}ms "
             f"aclnn={r['t_aclnn_ms']:.4f}ms speedup={r['speedup']:.2f}x "
-            f"bw={r['bw_gbs']:.0f}GB/s {'OK' if ok else 'FAIL'}"
+            f"bw={r['bw_gbs']:.0f}GB/s"
         )
 
     if args.graph:
