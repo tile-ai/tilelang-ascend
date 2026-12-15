@@ -43,7 +43,12 @@ def broadcast(
 - 支持 1D 和 2D
 
 > **已知限制**：
-> - 2D axis=1（src=(M,1)→dst=(M,N)）当 M≥2 时，ascendc、pto 均不支持
+> - 2D axis=1（src=(M,1)→dst=(M,N)）当 M≥2 时：
+>   - ascendc 后端支持 float32 / float16（在 Ascend910_9392 设备上验证：
+>     M=1..64、N=4..64，src 来自 GM 加载（MTE2）或 V-pipe 计算，使用
+>     AUTO_SYNC，见 Issue #1641）；
+>   - ascendc 后端 bfloat16 仍不支持（会得到静默的错误结果）；
+>   - pto 后端仍不支持（会得到静默的错误结果）
 > - 1D axis=0 在 pto 后端不支持
 
 ### 2.4 约束条件
