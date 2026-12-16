@@ -541,20 +541,105 @@ private:
     return false;
   }
 
-  // Check if any buffer in the call args is in origin_to_new_buffer_
-  // AND has offset == 0 (for tvm_access_ptr)
-  bool HasModifiedBuffer(const CallNode *op) const {
-    for (const PrimExpr &arg : op->args) {
-      Buffer buf = ExtractBufferFromArg(arg);
-      if (buf.defined()) {
-        auto it = origin_to_new_buffer_.find(buf);
-        if (it != origin_to_new_buffer_.end()) {
-          // Check if this arg is tvm_access_ptr with offset == 0
-          return AccessPtrOffsetIsZero(arg);
-        }
-      }
+  // Whether vid reduction actually halved the buffer's first extent.
+  // ModifyExtents clamps a first extent of 1 (1 / 2 -> 0 -> 1), leaving the
+  // buffer shape unchanged. Such a buffer still holds the full per-AIV
+  // data, so sizes derived from it (tile-op count, access_ptr extent) must
+  // not be halved again.
+  bool BufferShapeWasHalved(const Buffer &origin,
+                            const Buffer &modified) const {
+    if (origin->shape.empty() || modified->shape.empty()) {
+      return false;
     }
-    return false;
+    PrimExpr old_first = analyzer_->Simplify(origin->shape[0]);
+    PrimExpr new_first = analyzer_->Simplify(modified->shape[0]);
+    return !analyzer_->CanProve(old_first == new_first);
+  }
+
+  // Whether the vid-reduced buffer registered for `buf` had its shape
+  // actually halved (see BufferShapeWasHalved).
+  bool RegisteredShapeWasHalved(const Buffer &buf) const {
+    auto it = origin_to_new_buffer_.find(buf);
+    return it != origin_to_new_buffer_.end() &&
+           BufferShapeWasHalved(it->first, it->second);
+  }
+
+  // Whether this access_ptr covers the whole original buffer, i.e. its
+  // extent equals the product of the original shape. Combined with
+  // offset == 0 this means "starts at the buffer beginning and touches all
+  // of it"; only such accesses are split across the two AIVs.
+  bool AccessPtrCoversWholeBuffer(const CallNode *access,
+                                  const Buffer &origin) const {
+    if (access->args.size() < 4 || origin->shape.empty()) {
+      return false;
+    }
+    PrimExpr total = IntImm(access->args[3].dtype(), 1);
+    for (const PrimExpr &dim : origin->shape) {
+      total = total * dim;
+    }
+    // The pointer extent is expressed in units of the access dtype, while
+    // the buffer shape is in units of the buffer dtype (a workspace arena,
+    // for example, is a uint8 buffer viewed through a float32 pointer).
+    // Compare the two byte counts instead of the element counts.
+    PrimExpr extent_bytes =
+        access->args[3] *
+        IntImm(access->args[3].dtype(), access->args[0].dtype().bytes());
+    PrimExpr buffer_bytes =
+        total * IntImm(access->args[3].dtype(), origin->dtype.bytes());
+    return analyzer_->CanProveEqual(extent_bytes, buffer_bytes);
+  }
+
+  // Whether `arg` is a whole-original-buffer access to a buffer whose shape
+  // was actually halved. Only these accesses are split across the two AIVs;
+  // a zero-offset partial slice (e.g. the first row) is replicated on both
+  // AIVs and keeps its full size.
+  bool IsWholeHalvedAccess(const PrimExpr &arg) const {
+    const CallNode *access = arg.as<CallNode>();
+    if (access == nullptr || !access->op.same_as(builtin::tvm_access_ptr()) ||
+        access->args.size() < 4) {
+      return false;
+    }
+    Buffer buf = ExtractBufferFromArg(arg);
+    if (!buf.defined()) {
+      return false;
+    }
+    auto it = origin_to_new_buffer_.find(buf);
+    if (it == origin_to_new_buffer_.end()) {
+      return false;
+    }
+    return BufferShapeWasHalved(it->first, it->second) &&
+           AccessPtrOffsetIsZero(arg) &&
+           AccessPtrCoversWholeBuffer(access, it->first);
+  }
+
+  // Whether the tile op's element count (its last argument) must be halved
+  // for the two AIVs. The count is a single range applied to every operand,
+  // so it may only be halved when every count-sized operand access is a
+  // whole original-buffer access to an actually-halved buffer. A zero-offset
+  // partial slice (e.g. the first row of a larger buffer) is replicated on
+  // both AIVs and keeps its full size. Auxiliary pointers whose extent
+  // differs from the count (workspace slot, scalar source, ...) are ignored.
+  bool HasModifiedBuffer(const CallNode *op) const {
+    if (op->args.empty()) {
+      return false;
+    }
+    const PrimExpr &count = op->args.back();
+    bool found = false;
+    for (const PrimExpr &arg : op->args) {
+      const CallNode *access = arg.as<CallNode>();
+      if (access == nullptr || !access->op.same_as(builtin::tvm_access_ptr()) ||
+          access->args.size() < 4) {
+        continue;
+      }
+      if (!analyzer_->CanProveEqual(access->args[3], count)) {
+        continue;
+      }
+      if (!IsWholeHalvedAccess(arg)) {
+        return false;
+      }
+      found = true;
+    }
+    return found;
   }
 
   // Check if the operation is a tile op that needs size modification
@@ -760,6 +845,16 @@ private:
         if (!offset_is_zero) {
           // offset != 0: accessing different positions in loop, no need to
           // modify extent
+          return IRMutatorWithAnalyzer::VisitExpr_(op);
+        }
+
+        // Only halve the extent when this access really covers the whole
+        // original buffer of an actually-halved buffer. A zero-offset
+        // partial slice (e.g. the first row) is replicated on both AIVs and
+        // keeps its full extent, so tile-op sizes stay consistent with the
+        // data actually touched by the op.
+        if (!RegisteredShapeWasHalved(matched_buffer) ||
+            !AccessPtrCoversWholeBuffer(op, matched_buffer)) {
           return IRMutatorWithAnalyzer::VisitExpr_(op);
         }
 
