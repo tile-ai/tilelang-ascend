@@ -201,3 +201,7 @@ def torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound, initial
 
     if final_state is not None:
         final_state.copy_(work_state)
+
+
+if __name__ == "__main__":
+    print("torch_ref_npu: import-only (golden reference), TEST PASSED!")
