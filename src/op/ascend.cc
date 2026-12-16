@@ -823,19 +823,18 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                     body);
   }
 
-  // A multi-burst store of compact sub-32B rows: MTE3's multi-burst form
-  // steps the UB source in whole 32B blocks, which reads past compact rows.
-  // copy_gm_to_ub now fills narrow rows compactly (flat 1D bursts), so any
-  // strided or folded store of such rows must stage them into 32B DMA slots
-  // with V-pipe 1-lane Duplicates (copy_ub_narrow_pack) and DMA the scratch
-  // per row (copy_ub_narrow_rows_to_gm) instead. The packed flat form
-  // (contiguous 2D, strideN == validCol) already reads compact rows
-  // correctly and is left untouched.
+  // A multi-burst store of a compact (M,1) column: MTE3's multi-burst form
+  // steps the UB source in whole 32B blocks, which reads past the
+  // element-dense rows. copy_gm_to_ub now fills contiguous one-element rows
+  // with flat 1D bursts, so a definitely-strided or folded store of such a
+  // tile must stage it into 32B DMA slots with V-pipe 1-lane Duplicates
+  // (copy_ub_narrow_pack) and DMA the scratch. The packed flat form
+  // (contiguous 2D, strideN == validCol) already reads the element-dense
+  // rows correctly and is left untouched.
   const auto *src_last_imm =
       src->shape.size() >= 2 ? src->shape.back().as<IntImmNode>() : nullptr;
   bool narrow_rows_store =
-      config.ub2gm && src_last_imm != nullptr &&
-      src_last_imm->value * src->dtype.bytes() < 32 &&
+      config.ub2gm && src_last_imm != nullptr && src_last_imm->value == 1 &&
       (target_model == "ascendc" || target_model == "auto");
   if (narrow_rows_store && !analyzer->CanProve(validRow_dst <= Integer(1))) {
     const DataType dtype = src->dtype;
@@ -848,7 +847,10 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     for (size_t i = 0; i + 1 < src->shape.size(); ++i) {
       src_rows = src_rows * src->shape[i];
     }
-    const auto *capacity = analyzer->Simplify(src_rows).as<IntImmNode>();
+    // Hold the simplified expression alive while the pointer into it is in
+    // use (reading a raw node pointer out of a temporary PrimExpr is UB).
+    PrimExpr src_rows_simplified = analyzer->Simplify(src_rows);
+    const auto *capacity = src_rows_simplified.as<IntImmNode>();
     const bool packable_capacity =
         capacity && capacity->value > 0 && capacity->value <= 4095;
     // Stage only when the store is definitely strided (a provably-unequal

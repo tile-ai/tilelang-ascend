@@ -512,19 +512,19 @@ copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
   if (maskShapeM == 0 || maskShapeN == 0) {
     return;
   }
-  // Sub-32B inner rows: a 2D MTE2 transfer with a sub-32B blockLen writes
-  // each burst at a compact (blockLen) UB pitch while the readers of the
-  // tile (CANN Broadcast, packed copy_ub_to_gm flat bursts, V-pipe ops)
-  // consume narrow rows compactly, and the 2D form's per-row source
-  // stepping is unreliable for sub-32B bursts. Route narrow rows through
-  // 1D bursts instead: contiguous rows become one flat burst (batched at
-  // the 16-bit blockLen limit), strided rows become one 1D burst per row
-  // (the GM side stays byte-granular, the UB side advances compactly).
-  // No sibling scalar stores and no mixed paths per iteration - each
-  // branch below emits only bare DataCopyPad calls - keeping the bisheng
-  // cross-pipe sync constraint satisfied.
+  // Single-element rows (issue #1641): a 2D MTE2 transfer with a sub-32B
+  // blockLen steps its bursts at a compact (blockLen) UB pitch, while the
+  // readers of an (M,1) tile - CANN Broadcast (2D axis=1), packed flat
+  // copy_ub_to_gm bursts and V-pipe ops - all consume one-element rows at
+  // their dense one-element pitch, so the classic slot-stepping 2D form
+  // misplaces rows for M>=2. Route contiguous one-element rows through
+  // flat 1D bursts instead (element-aligned batches at the 16-bit blockLen
+  // limit); strided one-element rows keep the classic 2D form. Each branch
+  // emits only bare DataCopyPad calls - no sibling scalar stores - keeping
+  // the bisheng cross-pipe sync constraint satisfied.
   const bool narrowRows = EleNumToBytes<T>(maskShapeN) < 32 &&
-                          maskShapeN == dstN && ElementSizeBits<T>() >= 8;
+                          maskShapeN == dstN && maskShapeN == 1 &&
+                          ElementSizeBits<T>() >= 8;
   if (narrowRows) {
     const uint32_t elemBytes = ElementSizeBits<T>() / 8;
     if (realSrcN == maskShapeN) {
@@ -538,8 +538,13 @@ copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
         AscendC::DataCopyPadExtParams<T> flatPad(false, 0, 0, padValue);
         AscendC::DataCopyPad(dstTensor, srcTensor, flatParams, flatPad);
       } else {
+        // Batch boundaries must stay element-aligned: 65535B is not a
+        // multiple of the element size, so cap batches at the largest
+        // element multiple below it.
+        const uint32_t maxBurstBytes = 65535 & ~(elemBytes - 1);
         while (remainingBytes > 0) {
-          uint64_t burstBytes = remainingBytes > 65535 ? 65535 : remainingBytes;
+          uint64_t burstBytes =
+              remainingBytes > maxBurstBytes ? maxBurstBytes : remainingBytes;
           AscendC::DataCopyExtParams flatParams(
               1, static_cast<uint32_t>(burstBytes), 0, 0, 0);
           AscendC::DataCopyPadExtParams<T> flatPad(false, 0, 0, padValue);
@@ -552,11 +557,9 @@ copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
       }
       return;
     }
-    // Strided sub-32B rows: fall through to the classic 2D form. The op
-    // lowering routes the static-shape case through the column pack
-    // machinery (copy_gm_to_ub into a 32B-slot scratch, then a V-pipe
-    // unpack into this compact tile), so only the dynamic-shape strided
-    // narrow copies reach this pre-existing path.
+    // Strided one-element rows (a column slice of a wider GM buffer) keep
+    // the classic multi-burst 2D form below; that path's layout is
+    // unchanged by this fix.
   }
   AscendC::DataCopyPadExtParams<T> padParams(isPad, 0, rightPadding, padValue);
   // Batched DMA (see MAX_DMA_ROWS): the pad above covers the whole tile
@@ -639,6 +642,29 @@ copy_ub_to_gm(GlobalTensor<T> dstTensor, LocalTensor<T> srcTensor,
   const bool packed = srcN == maskShapeN && realdstN == maskShapeN;
   const uint64_t total = static_cast<uint64_t>(maskShapeM) * blockLen;
   const bool flat = packed && total <= 65535;
+  // A packed (M,1) tile whose slab exceeds the 16-bit blockLen limit:
+  // copy_gm_to_ub fills it with element-aligned flat bursts (issue #1641),
+  // and the multi-burst form would step the UB source in whole 32B blocks
+  // past the compact rows. Play the same element-aligned flat bursts back.
+  if (srcN == 1 && maskShapeN == 1 && total > 65535) {
+    const uint32_t elemBytes = EleNumToBytes<T>(1);
+    const uint32_t maxBurstBytes = 65535 & ~(elemBytes - 1);
+    uint64_t remainingBytes = total;
+    uint32_t srcOffset = 0;
+    uint64_t dstOffset = 0;
+    while (remainingBytes > 0) {
+      uint64_t burstBytes =
+          remainingBytes > maxBurstBytes ? maxBurstBytes : remainingBytes;
+      AscendC::DataCopyExtParams flatParams(
+          1, static_cast<uint32_t>(burstBytes), 0, 0, 0);
+      AscendC::DataCopyPad(dstTensor[dstOffset], srcTensor[srcOffset],
+                           flatParams);
+      srcOffset += static_cast<uint32_t>(burstBytes) / elemBytes;
+      dstOffset += static_cast<uint32_t>(burstBytes) / elemBytes;
+      remainingBytes -= burstBytes;
+    }
+    return;
+  }
   // A srcPitch >= 32B that is not a 32B multiple (e.g. a compact (M, 10)
   // fp32 source, 40B rows) can be read by neither DMA form: no srcStride
   // makes the multi-burst step such a pitch, and per-row single bursts
