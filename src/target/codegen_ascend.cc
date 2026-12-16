@@ -2728,8 +2728,7 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
       {"copy_gm_to_ub", 4},         {"copy_ub_to_gm", 3},
       {"atomic_add_ub_to_gm", 3},   {"atomic_add_l0c_to_gm", 3},
       {"copy_ub_to_ub", 6},         {"copy_ub_column_pack", 1},
-      {"copy_ub_column_unpack", 2}, {"copy_fixpipe_scale_to_l1", 0},
-      {"copy_ub_narrow_pack", 4}};
+      {"copy_ub_column_unpack", 2}, {"copy_fixpipe_scale_to_l1", 0}};
 
   bool found = false;
   int extra_args = 0;

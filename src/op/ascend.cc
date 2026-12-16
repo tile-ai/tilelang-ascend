@@ -828,7 +828,7 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   // element-dense rows. copy_gm_to_ub now fills contiguous one-element rows
   // with flat 1D bursts, so a definitely-strided or folded store of such a
   // tile must stage it into 32B DMA slots with V-pipe 1-lane Duplicates
-  // (copy_ub_narrow_pack) and DMA the scratch. The packed flat form
+  // (copy_ub_column_pack) and DMA the scratch. The packed flat form
   // (contiguous 2D, strideN == validCol) already reads the element-dense
   // rows correctly and is left untouched.
   const auto *src_last_imm =
@@ -841,8 +841,6 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     const bool packable_dtype =
         dtype.lanes() == 1 && (dtype.bits() == 16 || dtype.bits() == 32);
     const int64_t row_elements = 256 / dtype.bits();
-    const bool packable_width =
-        src_last_imm->value > 0 && src_last_imm->value <= row_elements;
     PrimExpr src_rows = Integer(1);
     for (size_t i = 0; i + 1 < src->shape.size(); ++i) {
       src_rows = src_rows * src->shape[i];
@@ -861,8 +859,7 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     // the classic path unchanged.
     const bool definitely_strided =
         fold_copy || analyzer->CanProve(strideN != validCol_dst);
-    if (definitely_strided && packable_dtype && packable_width &&
-        packable_capacity) {
+    if (definitely_strided && packable_dtype && packable_capacity) {
       Buffer packed =
           decl_buffer({Integer(capacity->value), Integer(row_elements)}, dtype,
                       T.FreshBufferName("copy_narrow_rows_ub"), "shared.ub");
@@ -876,12 +873,10 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       };
       Stmt body = SeqStmt(
           {sync_all(),
-           Evaluate(
-               Call(DataType::Handle(), builtin::call_extern(),
-                    {StringImm("tl::ascend::copy_ub_narrow_pack<" +
-                               get_dtype(src) + ">"),
-                     src_ptr, packed.access_ptr(2), valid_rows,
-                     Integer(src_last_imm->value), Integer(row_elements)})),
+           Evaluate(Call(DataType::Handle(), builtin::call_extern(),
+                         {StringImm("tl::ascend::copy_ub_column_pack<" +
+                                    get_dtype(src) + ">"),
+                          src_ptr, packed.access_ptr(2), valid_rows})),
            sync_all(),
            Evaluate(
                Call(DataType::Handle(), builtin::call_extern(),
