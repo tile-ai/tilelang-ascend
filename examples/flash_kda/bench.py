@@ -43,27 +43,6 @@ def bench(name, fwd_fn, T, H, D=128, BT=16, n_warmup=3, n_repeat=10, seed=42):
     return avg
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--module", default="flash_kda", help="module to import")
-    parser.add_argument("--golden", action="store_true", help="also bench PyTorch golden")
-    args = parser.parse_args()
-
-    mod = __import__(args.module)
-    fwd = mod.flash_kda_fwd
-
-    for T, H in [(128, 2), (256, 4), (512, 8), (1024, 16), (2048, 32), (8192, 96)]:
-        try:
-            bench(f"{args.module}", fwd, T, H)
-        except Exception as e:
-            print(f"[{args.module}] T={T} H={H}: FAILED {e}")
-            break
-
-
-if __name__ == "__main__":
-    main()
-
-
 def bench_golden(T, H, D=128, n_warmup=1, n_repeat=3, seed=42):
     """PyTorch golden (torch_ref_npu) as performance baseline."""
     import torch_ref_npu as ref
@@ -97,18 +76,30 @@ def bench_golden(T, H, D=128, n_warmup=1, n_repeat=3, seed=42):
     return avg
 
 
-if __name__ == "__main__":
-    main()
-    args = None
-    import argparse as _ap
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--module", default="flash_kda", help="module to import")
+    parser.add_argument("--golden", action="store_true", help="also bench PyTorch golden")
+    args = parser.parse_args()
 
-    _p = _ap.ArgumentParser()
-    _p.add_argument("--golden", action="store_true")
-    _args, _ = _p.parse_known_args()
-    if _args.golden:
+    mod = __import__(args.module)
+    fwd = mod.flash_kda_fwd
+
+    for T, H in [(128, 2), (256, 4), (512, 8), (1024, 16), (2048, 32), (8192, 96)]:
+        try:
+            bench(f"{args.module}", fwd, T, H)
+        except Exception as e:
+            print(f"[{args.module}] T={T} H={H}: FAILED {e}")
+            break
+
+    if args.golden:
         for T, H in [(128, 2), (512, 8), (1024, 16), (2048, 32), (8192, 96)]:
             try:
                 bench_golden(T, H)
             except Exception as e:
                 print(f"[golden_pytorch] T={T} H={H}: FAILED {e}")
                 break
+
+
+if __name__ == "__main__":
+    main()
