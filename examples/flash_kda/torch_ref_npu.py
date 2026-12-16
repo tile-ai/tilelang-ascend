@@ -26,6 +26,7 @@ official):
 
 Device: runs on whatever device the input tensors live on (npu / cpu).
 """
+
 import torch
 
 LOG2E = 1.4426950408889634
@@ -37,8 +38,7 @@ def fp32_ex2_ftz(x):
     if x.dtype == torch.float16:
         x = x.to(torch.float32)
     ret = torch.exp(x * LN2)
-    ret = torch.where(ret.abs() < torch.finfo(torch.float32).tiny,
-                      torch.zeros_like(ret), ret)
+    ret = torch.where(ret.abs() < torch.finfo(torch.float32).tiny, torch.zeros_like(ret), ret)
     return ret
 
 
@@ -71,8 +71,7 @@ def inv_fwd_subst_16(L):
     return X.to(torch.bfloat16)
 
 
-def torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
-              initial_state=None, final_state=None, cu_seqlens=None):
+def torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound, initial_state=None, final_state=None, cu_seqlens=None):
     """Chunked KDA forward reference, official master (2026-10-26) math.
 
     Same interface as official: [B, T, H, D] inputs, preallocated `out`,
@@ -99,8 +98,7 @@ def torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
     out = out.reshape(-1, *out.shape[2:])
     if B > 1:
         T_seq = q.shape[0] // B
-        cu_seqlens = torch.arange(0, B * T_seq + 1, T_seq, dtype=torch.long,
-                                  device=q.device)
+        cu_seqlens = torch.arange(0, B * T_seq + 1, T_seq, dtype=torch.long, device=q.device)
     _, H, D = q.shape
     CHUNK = 16
     device = q.device
@@ -151,11 +149,11 @@ def torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
                 v_chunk = torch.zeros(CHUNK, D, dtype=v.dtype, device=device)
                 beta_chunk = torch.zeros(CHUNK, dtype=beta.dtype, device=device)
 
-                g_chunk[:actual_len] = g[t0:t0 + actual_len, h, :]
-                q_chunk[:actual_len] = q[t0:t0 + actual_len, h, :]
-                k_chunk[:actual_len] = k[t0:t0 + actual_len, h, :]
-                v_chunk[:actual_len] = v[t0:t0 + actual_len, h, :]
-                beta_chunk[:actual_len] = beta[t0:t0 + actual_len, h]
+                g_chunk[:actual_len] = g[t0 : t0 + actual_len, h, :]
+                q_chunk[:actual_len] = q[t0 : t0 + actual_len, h, :]
+                k_chunk[:actual_len] = k[t0 : t0 + actual_len, h, :]
+                v_chunk[:actual_len] = v[t0 : t0 + actual_len, h, :]
+                beta_chunk[:actual_len] = beta[t0 : t0 + actual_len, h]
 
                 # [3.2] decay factors: row (write-side) / column (read-side) split
                 g_cumsum = g_chunk.cumsum(dim=0)
@@ -189,8 +187,7 @@ def torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
                 U = torch.matmul(INV, v_chunk)
                 # [3.4] output: q_dec @ S^T + Mqk @ U, fused into one GEMM
                 # (a single fp32 accumulation path, as official)
-                _out = (torch.cat([q_decayed, Mqk], dim=1).float()
-                        @ torch.cat([state_bf16.t(), U], dim=0).float())
+                _out = torch.cat([q_decayed, Mqk], dim=1).float() @ torch.cat([state_bf16.t(), U], dim=0).float()
 
                 # [3.4] state patch (key,value layout; transposed back below)
                 delta_s = k_restored.t().float() @ U.float()
@@ -198,11 +195,9 @@ def torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
                 g_total_exp = fp32_ex2_ftz(g_total)
                 g_total_exp = g_total_exp.squeeze(0).unsqueeze(-1)
                 # [math-critical] final .t() puts the patch into [value,key] layout
-                work_state[seq_idx, h] = (
-                    delta_s + state_slice.t() * g_total_exp
-                ).t()
+                work_state[seq_idx, h] = (delta_s + state_slice.t() * g_total_exp).t()
 
-                out[t0:t0 + actual_len, h] = _out[:actual_len]
+                out[t0 : t0 + actual_len, h] = _out[:actual_len]
 
     if final_state is not None:
         final_state.copy_(work_state)
@@ -218,6 +213,7 @@ if __name__ == "__main__":
     def pick_device():
         try:
             import torch_npu  # noqa: F401
+
             if torch.npu.is_available():
                 return torch.device("npu")
         except ImportError:
@@ -231,20 +227,18 @@ if __name__ == "__main__":
     device = pick_device()
     print("device:", device)
 
-    for tag, with_state in [("T=128, non-symmetric h0", True),
-                            ("T=128, zero h0", False)]:
-        q, k, v, g, beta, scale, A_log, dt_bias, lb, h0 = make_inputs(
-            with_state=with_state, device=device)
+    for tag, with_state in [("T=128, non-symmetric h0", True), ("T=128, zero h0", False)]:
+        q, k, v, g, beta, scale, A_log, dt_bias, lb, h0 = make_inputs(with_state=with_state, device=device)
         out_seq, fs_seq = kda_sequential(
-            q.cpu(), k.cpu(), v.cpu(), g.cpu(), beta.cpu(), scale, A_log,
-            dt_bias, lb, initial_state=h0.cpu() if h0 is not None else None)
+            q.cpu(), k.cpu(), v.cpu(), g.cpu(), beta.cpu(), scale, A_log, dt_bias, lb, initial_state=h0.cpu() if h0 is not None else None
+        )
         out = torch.empty_like(v)
         fs = torch.zeros_like(h0) if h0 is not None else None
-        torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lb,
-                  initial_state=h0, final_state=fs)
-        print(f"[{tag}] out rel_err = {rel_err(out, out_seq):.3e}"
-              + (f"   final_state rel_err = {rel_err(fs, fs_seq):.3e}"
-                 if fs is not None else ""))
+        torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lb, initial_state=h0, final_state=fs)
+        print(
+            f"[{tag}] out rel_err = {rel_err(out, out_seq):.3e}"
+            + (f"   final_state rel_err = {rel_err(fs, fs_seq):.3e}" if fs is not None else "")
+        )
 
     # varlen case
     T, H, D = 100, 2, 128
@@ -257,14 +251,12 @@ if __name__ == "__main__":
     beta = torch.randn(1, T, H, dtype=torch.bfloat16, device=device)
     A_log = torch.rand(H, dtype=torch.float32)
     dt_bias = torch.rand(H, D, dtype=torch.float32)
-    scale, lb = 1.0 / (D ** 0.5), -5.0
+    scale, lb = 1.0 / (D**0.5), -5.0
     h0 = torch.randn(2, H, D, D).to(torch.bfloat16).to(device)
-    out_seq, fs_seq = kda_sequential(q.cpu(), k.cpu(), v.cpu(), g.cpu(), beta.cpu(),
-                                     scale, A_log, dt_bias, lb,
-                                     initial_state=h0.cpu(), cu_seqlens=cu)
+    out_seq, fs_seq = kda_sequential(
+        q.cpu(), k.cpu(), v.cpu(), g.cpu(), beta.cpu(), scale, A_log, dt_bias, lb, initial_state=h0.cpu(), cu_seqlens=cu
+    )
     out = torch.empty_like(v)
     fs = torch.zeros_like(h0)
-    torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lb,
-              initial_state=h0, final_state=fs, cu_seqlens=cu)
-    print(f"[varlen cu=[0,37,100]] out rel_err = {rel_err(out, out_seq):.3e}"
-          f"   final_state rel_err = {rel_err(fs, fs_seq):.3e}")
+    torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lb, initial_state=h0, final_state=fs, cu_seqlens=cu)
+    print(f"[varlen cu=[0,37,100]] out rel_err = {rel_err(out, out_seq):.3e}   final_state rel_err = {rel_err(fs, fs_seq):.3e}")

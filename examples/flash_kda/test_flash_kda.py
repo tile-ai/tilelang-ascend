@@ -2,6 +2,7 @@
 
 Levels: --level l0 (default). L1/L2/Boundary reserved for tilelang-op-test-design.
 """
+
 import argparse
 import math
 import os
@@ -32,8 +33,7 @@ def make_case(T=128, H=2, D=128, seed=0, h0_mode="arange", seqlens=None):
         N = 1
     else:
         T_total, N = sum(seqlens), len(seqlens)
-        cu = torch.tensor([0] + list(torch.cumsum(torch.tensor(seqlens), 0).tolist()),
-                          dtype=torch.int32)
+        cu = torch.tensor([0] + list(torch.cumsum(torch.tensor(seqlens), 0).tolist()), dtype=torch.int32)
     q = torch.nn.functional.normalize(torch.randn(1, T_total, H, D), p=2, dim=-1).to(torch.bfloat16)
     k = torch.nn.functional.normalize(torch.randn(1, T_total, H, D), p=2, dim=-1).to(torch.bfloat16)
     v = torch.randn(1, T_total, H, D, dtype=torch.bfloat16)
@@ -48,30 +48,44 @@ def make_case(T=128, H=2, D=128, seed=0, h0_mode="arange", seqlens=None):
         h0 = None
     else:
         h0 = torch.randn(N, H, D, D).to(torch.bfloat16)
-    return dict(q=q, k=k, v=v, g=g, beta=beta, scale=scale, A_log=A_log,
-                dt_bias=dt_bias, lb=-5.0, h0=h0, cu=cu)
+    return dict(q=q, k=k, v=v, g=g, beta=beta, scale=scale, A_log=A_log, dt_bias=dt_bias, lb=-5.0, h0=h0, cu=cu)
 
 
 def run_case(name, case, device):
     q, k, v, g, beta = case["q"], case["k"], case["v"], case["g"], case["beta"]
-    scale, A_log, dt_bias, lb, h0, cu = (case["scale"], case["A_log"],
-                                         case["dt_bias"], case["lb"], case["h0"], case["cu"])
+    scale, A_log, dt_bias, lb, h0, cu = (case["scale"], case["A_log"], case["dt_bias"], case["lb"], case["h0"], case["cu"])
 
     # golden on device (bf16 staging), CPU-generated inputs moved once
-    args = [t.to(device) if torch.is_tensor(t) else t
-            for t in (q, k, v, g, beta)]
+    args = [t.to(device) if torch.is_tensor(t) else t for t in (q, k, v, g, beta)]
     out_golden = torch.empty_like(args[0])
     fs_golden = torch.zeros_like(h0).to(device) if h0 is not None else None
-    torch_ref(*args, scale, out_golden, A_log.to(device), dt_bias.to(device), lb,
-              initial_state=h0.to(device) if h0 is not None else None,
-              final_state=fs_golden, cu_seqlens=cu.to(device) if cu is not None else None)
+    torch_ref(
+        *args,
+        scale,
+        out_golden,
+        A_log.to(device),
+        dt_bias.to(device),
+        lb,
+        initial_state=h0.to(device) if h0 is not None else None,
+        final_state=fs_golden,
+        cu_seqlens=cu.to(device) if cu is not None else None,
+    )
 
     # kernel
     out_ker, fs_ker = flash_kda_fwd(
-        args[0], args[1], args[2], args[3], args[4], scale,
-        A_log.to(device), dt_bias.to(device), lb,
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        args[4],
+        scale,
+        A_log.to(device),
+        dt_bias.to(device),
+        lb,
         initial_state=h0.to(device) if h0 is not None else None,
-        final_state=None, cu_seqlens=cu)
+        final_state=None,
+        cu_seqlens=cu,
+    )
 
     # metrics on CPU
     r_o = get_err_ratio(out_ker.float().cpu(), out_golden.float().cpu())
@@ -98,9 +112,10 @@ L0_CASES = [
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--level", default="l0", choices=["l0", "all"])
-    args = parser.parse_args()
+    parser.parse_args()
 
     import tilelang
+
     tilelang.cache.clear_cache()
 
     device = torch.device("npu") if torch.npu.is_available() else torch.device("cpu")
