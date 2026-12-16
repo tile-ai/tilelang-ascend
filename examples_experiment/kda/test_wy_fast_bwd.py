@@ -1,11 +1,12 @@
-"""wy_fast_bwd 分层测试：L0（门槛精度收敛）+ L1/L2/Boundary。
+"""wy_fast_bwd layered tests: L0 (gate precision convergence) + L1/L2/Boundary.
 
-- L0：5 个规则用例（shape、block 整除），阻塞判定。
-- golden：按算子公式逐 chunk 逐 head 的纯 PyTorch 实现（CPU 执行）。
-- 精度标准：fp32 混合容差 + 双门限（atol 2^-16, rtol 2^-10, max_abs 1e-2,
-  ratio >= 0.99），inf/nan 位置结构比对。
-- 运行：python test_wy_fast_bwd.py --level l0（精度收敛）| all（扩展后全量，默认）；
-  也可被 pytest 直接收集（各 test_* 分层函数末尾 assert）。
+- L0: 5 regular cases (rule shapes, block-divisible), blocking.
+- golden: pure PyTorch implementation per chunk per head (CPU execution).
+- precision: fp32 mixed tolerance with dual gates (atol 2^-16, rtol 2^-10,
+  max_abs 1e-2, ratio >= 0.99), inf/nan structure comparison.
+- run: python test_wy_fast_bwd.py --level l0 (precision convergence) |
+  all (full suite, default); also collectible by pytest directly
+  (each test_* layer asserts at the end).
 """
 
 import argparse
@@ -17,14 +18,14 @@ import zlib
 import tilelang
 import torch
 
-# 从同目录 kernel 文件导入被测 kernel（把自身目录加进 sys.path）
+# import the kernel under test from this directory
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wy_fast_bwd import wy_fast_bwd  # noqa: E402
 
 
-# ========== Golden 实现（纯 PyTorch CPU，逐 chunk 逐 head）==========
+# ========== Golden implementation (pure PyTorch CPU, per chunk per head) ==========
 def golden_wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64):
-    """按算子公式逐 chunk 逐 head 计算五个梯度，返回全 fp32 元组。"""
+    """Compute the five gradients per chunk per head, return fp32 tuple."""
     B, S, H, DK = k.shape
     BS = chunk_size
     assert S % BS == 0
@@ -34,7 +35,7 @@ def golden_wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64):
     dA = torch.empty_like(A)
     dk2 = torch.empty_like(dk)
     dv = torch.empty_like(v)
-    dbeta = torch.zeros_like(beta)  # dbeta 是跨块累加，必须先清零
+    dbeta = torch.zeros_like(beta)  # dbeta accumulates across chunks, must start at zero
     dg2 = torch.empty_like(dg)
 
     for b in range(B):
@@ -71,9 +72,9 @@ def golden_wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64):
     return dA, dk2, dv, dbeta, dg2
 
 
-# ========== 精度标准（混合容差双门限，阈值只按 dtype）==========
+# ========== Precision standard (mixed-tolerance dual gates, by dtype) ==========
 def get_precision(dtype):
-    """返回 (atol, rtol, max_abs_error_limit, required_matched_ratio)。"""
+    """Return (atol, rtol, max_abs_error_limit, required_matched_ratio)."""
     fp_table = {
         "float16": (2**-14, 2**-9, 1e-1, 0.99),
         "bfloat16": (2**-10, 2**-6, 1e0, 0.99),
@@ -88,19 +89,20 @@ def get_precision(dtype):
 
 
 def check_precision(actual, golden, dtype):
-    """混合容差双门限判定：返回 (passed, matched_ratio, max_abs_error)。
+    """Mixed-tolerance dual-gate check, returns (passed, matched_ratio, max_abs_error).
 
-    inf/nan 位置结构比对（nan/±inf mask 必须一致），有限位置按
-    |actual-golden| <= atol + rtol*|golden| 统计 matched_ratio，双门限判定。
+    inf/nan positions are compared structurally (nan/+-inf masks must match);
+    finite positions use |actual-golden| <= atol + rtol*|golden| for the
+    matched_ratio, then both gates decide.
     """
     atol, rtol, max_abs_limit, required_ratio = get_precision(dtype)
     a = actual.detach().cpu()
     g = golden.detach().cpu()
-    if atol == 0.0 and rtol == 0.0:  # 整型精确匹配
+    if atol == 0.0 and rtol == 0.0:  # integer exact match
         mism = (a != g).sum().item()
         return mism == 0, 1.0 - mism / max(a.numel(), 1), (0.0 if mism == 0 else float("inf"))
     a, g = a.float(), g.float()
-    # inf/nan 位置结构比对
+    # inf/nan structural comparison
     for m_a, m_g in [
         (torch.isnan(a), torch.isnan(g)),
         (torch.isposinf(a), torch.isposinf(g)),
@@ -109,7 +111,7 @@ def check_precision(actual, golden, dtype):
         if not torch.equal(m_a, m_g):
             return False, 0.0, float("inf")
     finite = torch.isfinite(g)
-    if finite.sum().item() == 0:  # golden 无有限值：结构一致即视为通过
+    if finite.sum().item() == 0:  # golden has no finite values: structure match passes
         return True, 1.0, 0.0
     abs_err = (a[finite] - g[finite]).abs()
     ratio = (abs_err <= (atol + rtol * g[finite].abs())).float().mean().item()
@@ -117,8 +119,8 @@ def check_precision(actual, golden, dtype):
     return (ratio >= required_ratio and max_abs <= max_abs_limit), ratio, max_abs
 
 
-# ========== L0 测试：门槛 ==========
-# (name, B, S, H, DK, DV, chunk_size)；全部 block 整除、无尾块
+# ========== L0 tests: gate ==========
+# (name, B, S, H, DK, DV, chunk_size); all block-divisible, no tails
 L0_CASES = [
     ("l0_smoke", 1, 1024, 2, 128, 128, 64),
     ("l0_block_64", 1, 2048, 4, 64, 64, 64),
@@ -160,7 +162,7 @@ def _run_l0_case(name, B, S, H, DK, DV, chunk_size):
     )
     torch.npu.synchronize()
     kernel_sec = time.time() - t0
-    print(f"[INFO] l0:{name} kernel(含 JIT 编译) {kernel_sec:.1f}s")
+    print(f"[INFO] l0:{name} kernel(incl. JIT compile) {kernel_sec:.1f}s")
 
     ref = golden_wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size)
 
@@ -174,7 +176,7 @@ def _run_l0_case(name, B, S, H, DK, DV, chunk_size):
 
 
 def test_wy_fast_bwd_l0():
-    """L0 门槛测试：规则 shape（block 整除），用于精度收敛。"""
+    """L0 gate tests: rule shapes (block-divisible), for precision convergence."""
     ok = True
     for name, B, S, H, DK, DV, chunk_size in L0_CASES:
         try:
@@ -185,15 +187,16 @@ def test_wy_fast_bwd_l0():
     assert ok, "L0 precision gate failed"
 
 
-# ========== L1/L2/Boundary 扩展 ==========
-# 覆盖类别声明（C/V 混合 + GEMM 链 → Fusion，最严格维度集）
+# ========== L1/L2/Boundary extension ==========
+# coverage category (C/V mixed + GEMM chain -> Fusion, strictest dimension set)
 COVERAGE_CATEGORY = "Fusion"
 
-# 覆盖维度说明（checker 按 D-* 字符串计数）：
-# - 支持域契约使经典"非对齐 M/N/K"不可表达：S%chunk==0、
-#   DK/DV∈{32,64,96,128} 为 host 断言契约。非对齐维度映射到本算子的真实变量轴：
-#   TAIL-1 → H=8+1（beta gather 链奇步长）；TAIL-MID → DK=DV=96（block 48 中值）；
-#   PRIME → H=5（质数 head）；EDGE → 单 chunk + H=1 + DK=32（GRID=1 退化）。
+# coverage dimension notes (checker counts D-* strings):
+# - the support-domain contract makes classic unaligned M/N/K inexpressible:
+#   S%chunk==0 and DK/DV in {32,64,96,128} are host-assert contracts;
+#   unaligned dims map to real axes: TAIL-1 -> H=8+1 (odd beta gather stride);
+#   TAIL-MID -> DK=DV=96 (block 48 mid); PRIME -> H=5;
+#   EDGE -> single chunk + H=1 + DK=32.
 
 
 def _make_real_A(k, beta, gk, chunk_size):
@@ -225,12 +228,13 @@ def _make_real_A(k, beta, gk, chunk_size):
 
 
 def _make_inputs(B, S, H, DK, DV, chunk_size, *, seed=0, scale=1.0, shift=0.0, dkdg_scale=1.0, dkdg_shift=0.0):
-    """CPU 侧构造 9 输入（randn × scale + shift），一次 H2D。
+    """Build the 9 inputs on CPU (randn x scale + shift), one H2D.
 
-    beta 用正域随机（sigmoid 语义 ∈ (0,1)）；gk 按真实 gate 语义构造为
-    chunk 内单调递减（正向累积语义），保证 2^(gk_i-gk_j) <= 1（i>j），
-    使 I+A_raw 良态；A 按真实前向公式从 k/beta/gk 构造（见 _make_real_A），
-    golden 与 kernel 输入完全一致。
+    beta is positive-domain random (sigmoid semantics in (0,1)); gk follows
+    the real gate semantics, monotonic decreasing inside each chunk, so
+    2^(gk_i-gk_j) <= 1 (i>j) keeps I+A_raw well-conditioned; A is built from
+    k/beta/gk with the real forward formula (see _make_real_A); golden and
+    kernel receive exactly the same inputs.
     """
     gen = torch.Generator().manual_seed(seed)
     mk = lambda *s: torch.randn(*s, generator=gen, dtype=torch.float32) * scale + shift  # noqa: E731
@@ -259,7 +263,7 @@ def _make_inputs(B, S, H, DK, DV, chunk_size, *, seed=0, scale=1.0, shift=0.0, d
 
 
 def _run_case(level, name, B, S, H, DK, DV, chunk_size, scale=1.0, shift=0.0, dkdg_scale=1.0, dkdg_shift=0.0):
-    """L0/L1 单用例：跑 kernel + golden 逐输出比对。返回是否全过。"""
+    """Single L0/L1 case: run kernel vs golden per output. Return all-pass."""
     k, v, beta, gk, A, dw, du, dk, dg = _make_inputs(
         B,
         S,
@@ -305,11 +309,11 @@ L1_CASES = [
     ("l1_h9_tail1", 1, 1024, 9, 128, 128, 64, 1.0, 0.0, 1.0, 0.0, ["D-DTYPE-fp32", "D-SHAPE-TAIL-1"]),
     ("l1_h5_prime", 1, 1280, 5, 128, 128, 64, 1.0, 0.0, 1.0, 0.0, ["D-DTYPE-fp32", "D-SHAPE-PRIME"]),
     ("l1_chunk32", 1, 2048, 4, 128, 128, 32, 1.0, 0.0, 1.0, 0.0, ["D-DTYPE-fp32", "D-PARAM-chunk_size"]),
-    # 值域四变体（复用 l0_smoke 形状，进程内 JIT 缓存复用）。
-    # 大/非对称值域落在 dk/dg 累加偏置通道：链式 GEMM 操作数放大使输出按高次幂
-    # 增长（dA ∝ scale^5 量级），超 1e-2 绝对误差帽（该域为 Boundary 类，
-    # 非阻塞记录），故 L1 的 L/ASYM 由加性偏置输入（不参与 GEMM 操作数）承载
-    # ±40 / +3 偏置。
+    # four value-range variants (reuse the l0_smoke shape, in-process JIT cache).
+    # large/asymmetric ranges go through the dk/dg additive-bias channels:
+    # chained GEMM operand scaling makes outputs grow by high powers
+    # (dA ~ scale^5), exceeding the 1e-2 absolute cap (that domain is
+    # Boundary-class, non-blocking), so L/ASYM use additive biases (+-40/+3)
     ("l1_vr_s", 1, 1024, 2, 128, 128, 64, 0.25, 0.0, 0.25, 0.0, ["D-VALRANGE-S"]),
     ("l1_vr_m", 1, 1024, 2, 128, 128, 64, 1.0, 0.0, 1.0, 0.0, ["D-VALRANGE-M"]),
     ("l1_vr_l", 1, 1024, 2, 128, 128, 64, 1.0, 0.0, 8.0, 0.0, ["D-VALRANGE-L"]),
@@ -318,8 +322,8 @@ L1_CASES = [
 
 
 def test_wy_fast_bwd_l1():
-    """L1 功能测试：支持域契约内的参数组合（DK/DV 全档、H 奇/质数、chunk 32、
-    GRID=1 退化、四类值域）。阻塞层，失败计入退出码。"""
+    """L1 functional tests: in-contract parameter combos (DK/DV tiers, odd/prime H,
+    chunk 32, GRID=1 degenerate, four value ranges). Blocking layer."""
     ok = True
     for name, B, S, H, DK, DV, chunk_size, scale, shift, dkdg_scale, dkdg_shift, _tags in L1_CASES:
         try:
@@ -330,12 +334,12 @@ def test_wy_fast_bwd_l1():
     assert ok, "L1 precision gate failed"
 
 
-# (name, fn, tags, expect_substr)——fn 构造非法输入并调用算子，期望被 host 侧
-# ValueError 拒绝，且错误信息必须包含 expect_substr（对应输入名或错误类别），
-# 防止被底层无关 ValueError 意外满足。
+# (name, fn, tags, expect_substr) -- fn builds an invalid input and calls the
+# operator, expecting a host-side ValueError whose message must contain
+# expect_substr (input name or error class), so an unrelated lower-level
 def _l2_dtype_fp16():
-    ins = _make_inputs(1, 128, 2, 64, 64, 64)  # 构造合法 fp32 输入
-    half_ins = [t.half().npu() for t in ins]  # CPU 侧转 fp16 再上板（非法 dtype）
+    ins = _make_inputs(1, 128, 2, 64, 64, 64)  # build valid fp32 inputs
+    half_ins = [t.half().npu() for t in ins]  # fp16 on CPU then NPU (invalid dtype)
     wy_fast_bwd(*half_ins, chunk_size=64)
 
 
@@ -405,7 +409,7 @@ def _l2_a_lastdim_mismatch():
 
 
 def _l2_raw(mutate, chunk_size=64, to_npu=True):
-    """先用合法 shape 构造 9 输入，再 mutate 出一个非法输入。"""
+    """Build 9 valid-shape inputs, then mutate one into an invalid input."""
     ins = list(_make_inputs(1, 128, 2, 64, 64, 64))
     mutate(ins)
     args = [t.npu() if to_npu else t for t in ins]
@@ -528,11 +532,11 @@ L2_CASES = [
 
 
 def test_wy_fast_bwd_l2():
-    """L2 负向：非法 dtype/shape/device 必须以 ValueError 拒绝，且错误信息
-    必须命中该用例的预期子串（输入名或错误类别）。
+    """L2 negative: invalid dtype/shape/device must be rejected with ValueError
+    whose message contains the expected substring (input name or error class).
 
-    正确拒绝且信息匹配 = PASS；静默接受 / 异常类型不符 / 信息不匹配 = 失败
-    （末尾 assert 判定）。
+    correct rejection with matching message = PASS; silent acceptance / wrong
+    exception type / mismatched message = FAIL (assert at the end).
     """
     ok = True
     for name, fn, _tags, expect in L2_CASES:
@@ -555,31 +559,34 @@ def test_wy_fast_bwd_l2():
 
 
 def _boundary_case(name, mutate, scale=1.0, shift=0.0):
-    """Boundary 单用例：构造合法特殊值输入 → 跑 kernel + golden → 返回 (out, ref)。
+    """Single boundary case: build legal special-value inputs -> run kernel +
+    golden -> return (out, ref).
 
-    mutate 修改输入后按真实前向公式重建 A（gk 参与 A 构造，bnd_dbound 的
-    gk=88 必须反映到 A 上）。"""
+    After mutate, A is rebuilt with the real forward formula (gk enters A,
+    so bnd_dbound's gk=88 must be reflected in A)."""
     B, S, H, DK, DV, chunk = 1, 1024, 2, 128, 128, 64
     ins = list(_make_inputs(B, S, H, DK, DV, chunk, seed=zlib.crc32(name.encode()), scale=scale, shift=shift))
-    mutate(ins)  # 在 CPU 侧注入特殊值（稀疏，保持有限值主体）
-    ins[4] = _make_real_A(ins[0], ins[2], ins[3], chunk)  # 按 mutate 后输入重建 A
+    mutate(ins)  # inject special values on CPU (sparse, finite body kept)
+    ins[4] = _make_real_A(ins[0], ins[2], ins[3], chunk)  # rebuild A from mutated inputs
     out = wy_fast_bwd(*[t.npu() for t in ins], chunk_size=chunk)
     torch.npu.synchronize()
     ref = golden_wy_fast_bwd(*ins, chunk_size=chunk)
     return out, ref
 
 
-# Boundary 用例分类：
-# - bnd_zero / bnd_dbound 属于正式支持域（0 与 gk=88 都是合法有限 fp32 值，
-#   2^88≈3.09e26 远小于 fp32 最大有限值 3.40e38，可表示）-> 阻塞判定。
-#   gk=88 是扩展数值压力测试点，不是典型上游 KDA gate 值域（正常训练中
-#   gate 累积量级远小于此；上游无显式 gate 上界源码约束）。数值保证的
-#   源码边界：kernel 以 exp(gk*ln2) 计算 2^gk（见 wy_fast_bwd.py），fp32
-#   exp 在 gk*ln2 >~ 88.72（即 gk >~ 128）时上溢为 inf；gk=88 在边界内。
-#   接口层接受任意有限 fp32 输入；输入有限但 gk>~128 或中间乘积超出
-#   fp32 范围时的行为不在数值保证内（GIGO 域）。
-# - bnd_inf / bnd_nan 为诊断性输入：正式输入契约要求有限 fp32 值，
-#   inf/nan 不在正式契约内 -> 非阻塞记录（WARN），不统计为正式通过
+# Boundary case classification:
+# - bnd_zero / bnd_dbound are in the supported domain (0 and gk=88 are both
+#   valid finite fp32 values: 2^88 ~ 3.09e26 << fp32 max finite 3.40e38)
+#   -> blocking. gk=88 is an extended numeric stress point, not a typical
+#   KDA gate magnitude (training gates are far smaller; no explicit gate
+#   upper bound in the source). Source-level numeric bound: the kernel
+#   computes 2^gk as exp(gk*ln2) (see wy_fast_bwd.py); fp32 exp overflows
+#   when gk*ln2 >~ 88.72 (gk >~ 128); gk=88 is inside. The interface
+#   accepts any finite fp32 inputs; finite inputs with gk >~ 128 or whose
+#   intermediate products overflow fp32 are outside the numeric guarantee
+#   (GIGO domain). bnd_inf / bnd_nan are diagnostic: the formal input
+#   contract requires finite fp32 values, so inf/nan are non-blocking
+#   records (WARN), not counted as formal passes.
 BOUNDARY_CASES = [
     ("bnd_zero", lambda ins: None, ["D-SPECIAL-ZERO"], True),  # blocking
     (
@@ -635,11 +642,11 @@ def _check_large_scale(actual, golden, dtype):
 
 
 def test_wy_fast_bwd_boundary():
-    """Boundary 特殊值：正式支持域（bnd_zero/bnd_dbound）阻塞判定，
-    诊断性输入（bnd_inf/bnd_nan）非阻塞。
+    """Boundary special values: in-domain (bnd_zero/bnd_dbound) blocking,
+    diagnostic (bnd_inf/bnd_nan) non-blocking.
 
-    bnd_dbound 用相对误差口径（_check_large_scale）：输出量级 1e21~1e26，
-    固定 1e-2 绝对帽只适用于单位量级输出。
+    bnd_dbound uses the relative-error gauge (_check_large_scale): outputs are
+    1e21~1e26 in magnitude; the fixed 1e-2 absolute cap only fits unit-scale.
     """
     blocking_ok = True
 
@@ -671,13 +678,13 @@ def test_wy_fast_bwd_boundary():
     assert blocking_ok, "Boundary blocking cases (bnd_zero/bnd_dbound) failed"
 
 
-# ========== 主函数：--level 分发 + 退出码 ==========
+# ========== main: --level dispatch + exit code ==========
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--level", default="all", choices=["l0", "l1", "l2", "boundary", "all"])
     args = parser.parse_args()
 
-    tilelang.disable_cache()  # 禁用编译缓存，避免旧产物干扰
+    tilelang.disable_cache()  # disable compile cache so stale artifacts cannot leak in
     torch.manual_seed(0)
 
     if args.level in ("l0", "all"):
@@ -691,7 +698,7 @@ def main():
         # bnd_inf/bnd_nan are diagnostic (non-blocking records)
         test_wy_fast_bwd_boundary()
 
-    print("Test Passed!")  # 全部阻塞层通过；据此（退出码 + 该行）判定
+    print("Test Passed!")  # all blocking layers passed; judged by exit code + this line
     sys.exit(0)
 
 
