@@ -24,11 +24,17 @@ Scenarios covered (mirroring patterns from
    acc_o[h_i, j] = acc_o[h_i, j] * m_i_prev[h_i]``
    (``LoopVarUsedInVidReducedUbFirstDim``).
 6. **T.tile + for range** — ``for h_i in range(block_M):
-   T.tile.div(acc_o[h_i, :], ...)`` (``LoopVarUsedInVidReducedUbFirstDim``).
+    T.tile.div(acc_o[h_i, :], ...)`` (``LoopVarUsedInVidReducedUbFirstDim``).
+6b. **T.tile + for range, whole-block [1, N] row temp** — row split must
+    not halve the tile-op size.
+6c. **T.tile + zero-offset first-row slice** — only whole-buffer accesses
+    are split; a first-row slice of a halved buffer keeps its size.
 7. **BufferRegion** — ``T.copy(ws[cid, 0:v_block, :], acc_s_ub_)`` GM slice
    → UB (``ModifyBufferRegions``).
 8. **Baseline threads=1** — Pass is a no-op.
 """
+
+import re
 
 import pytest
 import tilelang
@@ -443,6 +449,134 @@ def test_vid_reduction_tile_range(setup_random_seed, target):
     torch.npu.synchronize()
     ref = a * 3.0
     torch.testing.assert_close(c, ref, rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 6b) T.tile + for range with whole-block [1, N] row temp
+#     (row split must not halve the tile-op size)
+#
+# Mirrors:
+#   for i in range(block_M):
+#       T.tile.cast(row, src[i : i + 1, :], "CAST_NONE", N)
+#       T.copy(row, dst[i : i + 1, :])
+# Pass: the loop extent is halved (row split via the GM<->UB vid offset
+# plus the [block_M, N] UB first-dim halving), but the [1, N] row
+# temp's first extent 1 is clamped to 1 (shape unchanged), so the
+# tile-op size must NOT be halved again. Before the fix the Cast count
+# was halved while the UB->UB row copy kept the full extent, leaving
+# the second half of every row uninitialized.
+# ============================================================
+
+
+def tile_range_row_temp_cast(M, N, block_M, block_N):
+    m_num = M // block_M
+
+    @T.prim_func
+    def main(A: T.Tensor((M, N), "float16"), B: T.Tensor((M, N), "float32")):
+        with T.Kernel(m_num, threads=2, is_npu=True) as (cid):
+            bx = cid % m_num
+            src = T.alloc_shared((block_M, block_N), "float16")
+            row = T.alloc_shared((1, block_N), "float32")
+            dst = T.alloc_shared((block_M, block_N), "float32")
+            T.copy(A[bx * block_M, 0], src)
+            for i in range(block_M):
+                T.tile.cast(row, src[i : i + 1, :], "CAST_NONE", block_N)
+                T.copy(row, dst[i : i + 1, :])
+            T.copy(dst, B[bx * block_M, 0])
+
+    return main
+
+
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_tile_range_row_temp_cast(setup_random_seed, target):
+    M, N, block_M, block_N = 256, 128, 64, 128
+    func = tilelang.compile(tile_range_row_temp_cast(M, N, block_M, block_N), out_idx=[1], pass_configs=pass_configs, target=target)
+    a = torch.randn(M, N, dtype=torch.float16).npu()
+    torch.npu.synchronize()
+    b = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(b, a.float(), rtol=1e-2, atol=1e-2)
+
+
+def tile_range_row_temp_relu(M, N, block_M, block_N):
+    m_num = M // block_M
+
+    @T.prim_func
+    def main(A: T.Tensor((M, N), "float16"), B: T.Tensor((M, N), "float16")):
+        with T.Kernel(m_num, threads=2, is_npu=True) as (cid):
+            bx = cid % m_num
+            src = T.alloc_shared((block_M, block_N), "float16")
+            row = T.alloc_shared((1, block_N), "float16")
+            dst = T.alloc_shared((block_M, block_N), "float16")
+            T.copy(A[bx * block_M, 0], src)
+            for i in range(block_M):
+                T.tile.relu(row, src[i : i + 1, :])
+                T.copy(row, dst[i : i + 1, :])
+            T.copy(dst, B[bx * block_M, 0])
+
+    return main
+
+
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_tile_range_row_temp_relu(setup_random_seed, target):
+    M, N, block_M, block_N = 256, 128, 64, 128
+    func = tilelang.compile(tile_range_row_temp_relu(M, N, block_M, block_N), out_idx=[1], pass_configs=pass_configs, target=target)
+    a = torch.randn(M, N, dtype=torch.float16).npu()
+    torch.npu.synchronize()
+    b = func(a)
+    torch.npu.synchronize()
+    torch.testing.assert_close(b, torch.relu(a), rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 6c) T.tile + zero-offset first-row slice of a halved buffer
+#     (halve only whole-buffer accesses, not offset == 0 alone)
+#
+# Mirrors:
+#   T.tile.cast(row[:, 64:128], src[0:1, :], "CAST_NONE", 64)
+# src [64, 64] is vid-halved to [32, 64], but this cast only touches its
+# first row (64 elements, offset 0), not the whole buffer.  The tile-op
+# count / access_ptr extent must stay 64; halving it would leave the last
+# 32 target elements (row[:, 96:128]) untouched.
+# ============================================================
+
+
+def tile_first_row_slice_cast(M, N):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), "float16"), B: T.Tensor((2, 128), "float32")):
+        with T.Kernel(1, threads=2, is_npu=True) as _cid:
+            src = T.alloc_shared((M, N), "float16")
+            row = T.alloc_shared((1, 128), "float32")
+            T.copy(A, src)
+            T.tile.fill(row, -1.0)
+            T.tile.cast(row[:, 64:128], src[0:1, :], "CAST_NONE", 64)
+            T.copy(row, B[0, 0])
+
+    return main
+
+
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_tile_first_row_slice_cast(setup_random_seed, target):
+    M, N = 64, 64
+    func = tilelang.compile(tile_first_row_slice_cast(M, N), out_idx=[1], pass_configs=pass_configs, target=target)
+    src = func.get_kernel_source()
+    if target == "ascendc":
+        # Fill uses the full row (mask 128); the cast must also keep the full
+        # 64-element first-row slice instead of the erroneous 32.
+        masks = re.findall(r"SetVectorMask<uint8_t>\(\(uint64_t\)0, (\d+)\);", src)
+        assert masks[-1] == "64", masks
+    else:
+        # PTO derives the tile shape from the access_ptr extent: the first-row
+        # slice must stay 1x64 instead of the erroneous 1x32.
+        assert "TileUbDataND<half, 1, 64, 1, 64>" in src, src
+    a = torch.randn(M, N, dtype=torch.float16).npu()
+    torch.npu.synchronize()
+    b = func(a)
+    torch.npu.synchronize()
+    expected = torch.full((2, 128), -1.0, dtype=torch.float32).npu()
+    expected[0, 64:] = a[0].float()
+    expected[1, 64:] = a[32].float()
+    torch.testing.assert_close(b, expected, rtol=1e-2, atol=1e-2)
 
 
 # ============================================================

@@ -19,6 +19,7 @@ def copy(
     unit_flag: int | None = None,
     real_k: int | PrimExpr | None = None,
     real_n: int | PrimExpr | None = None,
+    scale: float | None = None,
 ):
 ```
 
@@ -35,6 +36,7 @@ def copy(
 | unit_flag | 输入 | L0C→GM fixpipe 的 unitFlag（`0b10` 累加 / `0b11` flush） | 整数 | 可选（默认 `None`） |
 | real_k | 输入 | L1→L0A/L0B 运行时 K 轴收缩长度 | 整数 / PrimExpr | 可选（默认 `None`） |
 | real_n | 输入 | L1→L0B 运行时 N 轴输出宽度 | 整数 / PrimExpr | 可选（默认 `None`） |
+| scale | 输入 | L0C→GM 随路量化/反量化的 per-tensor scale（fixpipe 硬件通道） | 浮点数 | 可选（默认 `None`） |
 
 > **类型说明**：
 > - **tensor**：通过 `T.alloc_shared`、`T.alloc_L1`、`T.alloc_ub` 等分配的缓冲区（Buffer），或其切片（BufferRegion / BufferLoad）
@@ -65,7 +67,7 @@ def copy(
 | GM → L1 | `global` | `shared.l1` | float16, float32, bfloat16, int8, int16, int32 | — |
 | L1 → L0A | `shared.l1` | `wmma.matrix_a` | float16, bfloat16 | transpose, real_k |
 | L1 → L0B | `shared.l1` | `wmma.matrix_b` | float16, bfloat16 | transpose, real_k, real_n |
-| L0C → GM | `wmma.accumulator` | `global` | float32 | enable_relu, unit_flag |
+| L0C → GM | `wmma.accumulator` | `global` | float32 | enable_relu, unit_flag, scale |
 | L0C → UB | `wmma.accumulator` | `shared.ub` | float16, bfloat16 | enable_relu |
 
 **Vector 流程**：
@@ -111,6 +113,8 @@ L1 → L0A/L0B 以分形矩阵为最小搬运单元，各 dtype 对应的分形�
 13. L1 → L0A/L0B 使用 sliced buffer 时，按切片的有效行数搬运，非物理 buffer 行数
 14. 跨 CV 搬运（UB → L1、L0C → UB）的 src 和 dst shape 须 rank 相等，最多一个维度不同且须为 2 倍关系，其余维度须完全一致
 15. GM → UB 多段（strided）copy 中，每段有效长度和段间距均须为 32 字节整倍数；有效长度非整倍数时自动补 pad_value，段间距非整倍数会静默截断导致数据错位（硬件约束）
+16. `scale` 仅对 L0C → GM 路径生效；dtype 组合限定为（累加器 → 输出）float32 → int8/uint8、int32 → int8/uint8、int32 → float16，其他组合直接报错
+17. `scale` 硬件语义（A2）：有效精度为 half（scale 舍入到 float16 后生效）；8bit 输出按无符号饱和——负值截 0、≥256 饱和 255、位型直存容器（int8 输出携带 uint8 位型）；int32 → float16 为带符号反量化。与参考值比对时建议对 8bit 输出放宽 ±1（舍入边界差异）。pto 后端忽略该参数
 
 ## 3. 示例代码
 
@@ -178,3 +182,16 @@ a_ub = T.alloc_ub((block_M // 2, block_N), dtype)
 a_l1 = T.alloc_L1((block_M, block_N), dtype)
 T.copy(a_ub, a_l1)
 ```
+
+**示例 7：L0C → GM 随路量化（W8A8）**
+
+```python
+A_L1 = T.alloc_L1((block_M, block_K), "int8")
+B_L1 = T.alloc_L1((block_K, block_N), "int8")
+C_L0 = T.alloc_L0C((block_M, block_N), "int32")
+
+T.gemm_v0(A_L1, B_L1, C_L0, init=True)
+T.copy(C_L0, C[bx * block_M, by * block_N], scale=0.25 / 127.0)
+```
+
+> 输出直接是量化后的 int8（无符号饱和语义，见约束 17），省掉 GM workspace 中转与 V 核手工反量化。
