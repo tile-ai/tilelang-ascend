@@ -15,8 +15,8 @@ This file supplements with:
 
 Known limitations (documented in docs/api_docs/T.tile.broadcast.md):
 - 2D axis=1 (src=(M,1) -> dst=(M,N)) when M>=2: supported on ascendc for
-  float32/float16 (verified with GM-loaded and V-pipe-produced src under
-  AUTO_SYNC); still unsupported on pto and for bfloat16 (silent wrong
+  float32/float16/bfloat16 (verified with GM-loaded and V-pipe-produced
+  src under AUTO_SYNC, M>=2); still unsupported on pto (silent wrong
   results)
 - 1D axis=0 on pto: not supported (pto codegen bug)
 """
@@ -158,9 +158,15 @@ def _make_2d_axis1(dtype, M=8, N=64):
     [
         "float32",
         pytest.param("float16", marks=pytest.mark.low_priority),
+        pytest.param("bfloat16", marks=pytest.mark.low_priority),
     ],
 )
 def test_broadcast_2d_axis1_gm_src(dtype, M):
+    if dtype == "bfloat16" and M == 1:
+        # M=1 degenerates to the scalar path, whose bfloat16 form trips a
+        # pre-existing bisheng static assert (Muls bf16); documented in
+        # docs/api_docs/T.tile.broadcast.md.
+        pytest.skip("bfloat16 M=1 scalar broadcast has a pre-existing " "compile limitation")
     N = 32
     program = _make_2d_axis1(dtype, M, N)
     kernel = tilelang.compile(program, out_idx=[-1], pass_configs=PASS_CONFIGS, target="ascendc")
