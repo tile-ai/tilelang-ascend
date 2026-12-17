@@ -530,7 +530,7 @@ copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
   // (physInner > 1) keeps the classic slot-stepping form.
   const bool narrowRows = EleNumToBytes<T>(maskShapeN) < 32 &&
                           maskShapeN == dstN && maskShapeN == 1 &&
-                          ElementSizeBits<T>() >= 8 &&
+                          ElementSizeBits<T>() >= 16 &&
                           (physInner == 0 || physInner == 1);
   if (narrowRows) {
     const uint32_t elemBytes = ElementSizeBits<T>() / 8;
@@ -655,7 +655,8 @@ copy_ub_to_gm(GlobalTensor<T> dstTensor, LocalTensor<T> srcTensor,
   // copy_gm_to_ub fills it with element-aligned flat bursts (issue #1641),
   // and the multi-burst form would step the UB source in whole 32B blocks
   // past the compact rows. Play the same element-aligned flat bursts back.
-  if (srcN == 1 && maskShapeN == 1 && realdstN == 1 && total > 65535) {
+  if (srcN == 1 && maskShapeN == 1 && realdstN == 1 && total > 65535 &&
+      ElementSizeBits<T>() >= 16) {
     const uint32_t elemBytes = EleNumToBytes<T>(1);
     // 65504B keeps every batch start element- and 32B-aligned (see the
     // copy_gm_to_ub flat form above).

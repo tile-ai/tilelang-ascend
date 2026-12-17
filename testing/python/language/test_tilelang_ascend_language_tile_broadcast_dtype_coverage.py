@@ -174,10 +174,10 @@ def test_broadcast_2d_axis1_gm_src(dtype, M):
     b = kernel(a)
     torch.npu.synchronize()
     ref = a.view(M, 1).expand(M, N)
-    if dtype in ("float16", "float32", "bfloat16"):
-        torch.testing.assert_close(b, ref, rtol=1e-2, atol=1e-2)
-    else:
-        torch.testing.assert_close(b.cpu(), ref.cpu(), rtol=0, atol=0)
+    # A broadcast of exactly-representable values is a pure copy: compare
+    # bit-exactly instead of with a floating-point tolerance that could
+    # hide an off-by-one layout error around values like -113.
+    torch.testing.assert_close(b.cpu(), ref.cpu(), rtol=0, atol=0)
 
 
 # ---------------------------------------------------------------------------

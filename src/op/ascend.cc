@@ -702,9 +702,17 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   const bool compact_column_store = config.ub2gm && src->shape.size() == 1 &&
                                     dst_active.size() == 2 &&
                                     is_one(dst_extents.back());
-  const bool compact_column_load = config.gm2ub && dst->shape.size() == 1 &&
-                                   src_active.size() == 2 &&
-                                   is_one(src_extents.back());
+  // A strided column load into a 1D or (M,1) tile: the classic 2D form
+  // leaves the rows at 32B slots while the tile's readers (flat readbacks,
+  // Broadcast, V-pipe ops) consume element-dense rows, so stage the column
+  // through 32B slots and a V-pipe unpack. Contiguous loads are handled by
+  // copy_gm_to_ub's flat bursts instead.
+  const bool compact_column_load =
+      config.gm2ub &&
+      (dst->shape.size() == 1 ||
+       (dst->shape.size() == 2 && is_one(dst->shape.back()) &&
+        !analyzer->CanProve(strideN == validCol_src))) &&
+      src_active.size() == 2 && is_one(src_extents.back());
   if ((compact_column_store || compact_column_load) &&
       !analyzer->CanProve(
           (compact_column_load ? dst_extents[0] : src_extents[0]) <=
@@ -734,12 +742,14 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
         << "column copy: compact strided column copies support 16-bit and "
            "32-bit integer/floating-point elements, but got "
         << dtype;
-    ICHECK(compact_new->shape.size() == 1 &&
+    ICHECK((compact_new->shape.size() == 1 ||
+            (compact_new->shape.size() == 2 &&
+             is_one(compact_new->shape.back()))) &&
            (compact_new->strides.empty() ||
             (compact_new->strides.size() == 1 &&
              analyzer->CanProve(compact_new->strides[0] == Integer(1)))))
-        << "column copy: compact column copies require a contiguous 1D UB "
-           "layout";
+        << "column copy: compact column copies require a contiguous 1D "
+           "(or (M,1)) UB layout";
     const auto *capacity = compact->shape[0].as<IntImmNode>();
     ICHECK(capacity && capacity->value > 0)
         << "column copy: compact column copies require a positive static "
@@ -761,6 +771,14 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                    compact_column_load ? Min(validRow_src, validCol_dst)
                                        : Min(validRow_dst, validCol_src),
                    Integer(0))));
+    if (compact_column_load && dst->shape.size() == 2) {
+      // The (M,1) dst rows are the source column's rows, not the column
+      // extent of the dst (which is 1).
+      valid_rows = analyzer->Simplify(
+          Max(Integer(0),
+              Select(valid_cols > Integer(0),
+                     Min(validRow_src, Integer(capacity->value)), Integer(0))));
+    }
     Array<PrimExpr> first_args;
     Array<PrimExpr> second_args;
     std::ostringstream copy_name;
@@ -783,12 +801,15 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       // Pass an aligned base and a separate logical offset: a slice can begin
       // inside a 32B block, and unpack must preserve the preceding lanes.
       PrimExpr dst_offset = dst_new_buffer.OffsetOf(dst_new_indices).back();
-      second_args = {StringImm("tl::ascend::copy_ub_column_unpack<" +
-                               get_dtype(dst) + ">"),
-                     packed.access_ptr(1), dst_new_buffer.access_ptr(2),
-                     analyzer->Simplify(
-                         Max(Integer(0), Min(validCol_dst, Integer(max_rows)))),
-                     dst_offset};
+      second_args = {
+          StringImm("tl::ascend::copy_ub_column_unpack<" + get_dtype(dst) +
+                    ">"),
+          packed.access_ptr(1), dst_new_buffer.access_ptr(2),
+          analyzer->Simplify(Max(
+              Integer(0),
+              Min(dst->shape.size() == 2 ? valid_rows : PrimExpr(validCol_dst),
+                  Integer(max_rows)))),
+          dst_offset};
     } else {
       first_args = {
           StringImm("tl::ascend::copy_ub_column_pack<" + get_dtype(src) + ">"),
@@ -961,7 +982,8 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     new_args.push_back(pad_val);
     // Physical UB tile dims (row pitch). These trail pad_val and are consumed
     // by AscendTailMaskPropagation to model the tail rect; CopyCodegen prints
-    // only the first 4 extra args (strideN, validRow, validCol, pad_val).
+    // the first 4 extra args (strideN, validRow, validCol, pad_val) plus,
+    // for copy_gm_to_ub, the trailing physical inner width (physInner).
     // For a folded >2D copy the physical tile as seen by the DMA is the
     // flattened (prod(leading dims), last dim) plane; report that so the
     // tail-mask model stays consistent with the folded validRow.
