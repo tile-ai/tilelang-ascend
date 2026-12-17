@@ -279,6 +279,55 @@ def test_glm53_kpool_logits_skipped_blocks() -> None:
     assert not torch.isfinite(actual[3]).any()
 
 
+def test_glm53_kpool_logits_shared_row_pair() -> None:
+    """Rows sharing a page-table row decode keys once and keep per-row masks."""
+    example = _load_example()
+    example.tilelang.disable_cache()
+
+    inputs = _make_case(
+        4,
+        256,
+        8,
+        table_shape=(2, 4),
+        starts=[0, 64, 0, 8],
+        ends=[256, 192, 128, 256],
+        table_rows=[0, 0, 1, 1],
+    )
+    actual, expected = _run(example, inputs, 256)
+    _assert_logits(actual, expected)
+    assert torch.isfinite(actual[0]).all()
+    assert not torch.isfinite(actual[1, :64]).any()
+    assert torch.isfinite(actual[1, 64:192]).all()
+    assert not torch.isfinite(actual[1, 192:]).any()
+    assert torch.isfinite(actual[2, :128]).all()
+    assert not torch.isfinite(actual[2, 128:]).any()
+    assert not torch.isfinite(actual[3, :8]).any()
+    assert torch.isfinite(actual[3, 8:]).all()
+
+
+def test_glm53_kpool_logits_mixed_row_pairs() -> None:
+    """Mixed shared/separate pairs, an odd tail row and a skipped pair."""
+    example = _load_example()
+    example.tilelang.disable_cache()
+
+    inputs = _make_case(
+        5,
+        256,
+        8,
+        table_shape=(3, 4),
+        starts=[0, 32, 0, 0, 100],
+        ends=[256, 200, 128, 256, 100],
+        table_rows=[0, 0, 0, 1, 2],
+    )
+    actual, expected = _run(example, inputs, 256)
+    _assert_logits(actual, expected)
+    assert torch.isfinite(actual[0]).all()
+    assert torch.isfinite(actual[2, :128]).all()
+    assert not torch.isfinite(actual[2, 128:]).any()
+    assert torch.isfinite(actual[3]).all()
+    assert not torch.isfinite(actual[4]).any()
+
+
 def test_glm53_kpool_logits_invalid_page_entry() -> None:
     """An invalid page-table entry for an in-range page must mark that page -inf.
 

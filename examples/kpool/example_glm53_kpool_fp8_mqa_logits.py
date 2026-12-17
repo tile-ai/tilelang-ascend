@@ -10,10 +10,15 @@ outside the range or backed by an invalid page emit ``-inf``.  Non-negative
 per-pool scales (the compressor contract) are applied after the 32-head
 reduce, since ``sum_h w_h relu(s x_h) = s * sum_h w_h relu(x_h)`` for
 ``s >= 0``; blocks holding any negative (or NaN) scale keep the per-head
-order instead.  A block whose pool span does not intersect
-``[pool_start, min(pool_end, max_num_pools))`` (including empty-range rows and
-rows with an invalid page-table row) writes ``-inf`` directly without decoding,
-GEMM or post-processing.
+order instead.  Rows are processed in pairs: one block owns the same
+pool-page tile of two consecutive rows (the last row pairs with itself when the
+row count is odd).  When both rows of a pair share the same ``page_table_rows``
+entry, their physical pages are identical, so the keys and scales are decoded
+once and reused for both rows' GEMMs; otherwise row 1's pages are decoded into
+a second workspace slot.  A block whose pool span is inactive for both rows (no
+lane in ``[pool_start, min(pool_end, max_num_pools))``, including empty-range
+rows and rows with an invalid page-table row) writes ``-inf`` for both rows
+without decoding, GEMM or post-processing.
 
 Cache contract (Ascend port): the reference consumes FP8 tensors.  Ascend A2/A3
 has no FP8 data path, so this port keeps the very same E4M3 byte patterns in a
@@ -36,16 +41,20 @@ range mask on 128-lane 1D vectors, and fully covered batches skip it.
 
 Device-side notes:
 
-  - One block owns ``pages_per_block`` consecutive 64-pool cache pages of one
-    row (default: enough pages to cover the device's AI Cores once per row,
-    capped at 8; the host rounds it up to a multiple of 4 and accepts up to
-    16).  Each of the two AIVs owns ``pages_per_block // 2`` whole pages and
-    decodes them in pairs: page A's copies are issued first and page B's
-    copies are placed in the middle of page A's decode chain, so B's MTE2
-    runs under the rest of A's decode.  The Cube and the score post-processing
-    use the same pair granularity (two key loads / two 128x32 GEMMs / two
-    fixpipes / two score copies), which keeps one producer/consumer copy per
-    workspace per iteration.
+  - One block owns ``pages_per_block`` consecutive 64-pool cache pages of a
+    pair of rows (default: enough pages to cover the device's AI Cores once per
+    row pair, capped at 8; the host rounds it up to a multiple of 4 and accepts
+    up to 16).  Each of the two AIVs owns ``pages_per_block // 2`` whole pages
+    of each row and decodes them in pairs: page A's copies are issued first and
+    page B's copies are placed in the middle of page A's decode chain, so B's
+    MTE2 runs under the rest of A's decode.  Row 0's pages go to workspace slot
+    ``ja`` and, when the rows do not share a page-table row, row 1's pages are
+    decoded the same way into slot ``aiv_pages + ja``.  The Cube and the score
+    post-processing use the same page-pair granularity: per pair it runs the
+    two 128x32 GEMMs (ja, jb) for row 0 and then the two for row 1, reusing the
+    loaded keys when the rows share their page-table row.  For an odd row count
+    the last row is paired with itself, so its duplicate row-1 work writes the
+    same values to the same row.
   - The E4M3 decode assembles the BF16 bit pattern of each key directly in int16
     lanes: the normal magnitude is shift / add, the subnormal (fp32, since
     int16 -> bf16 and bf16 arithmetic are unavailable) case is merged with an
@@ -65,9 +74,11 @@ Device-side notes:
     head reduce, head-weight broadcast hoisted out of the batch loop); the
     general path keeps the per-head scale broadcast for negative/NaN scales.
   - The Cube/Vector exchange runs through explicit ``workspace_keys`` /
-    ``workspace_scores`` GM buffers laid out as ``[grid, aiv_pages, 128, *]``
-    (two pages per Cube iteration; one producer/consumer copy per iteration
-    each), which the auto cross-core sync can pair 1:1.  This follows
+    ``workspace_scores`` GM buffers laid out as ``[grid, 2 * aiv_pages, 128, *]``
+    (two pages per Cube iteration, slot ``ja`` for row 0 and ``aiv_pages + ja``
+    for row 1; the auto cross-core sync pairs the row 1 key copies on both
+    sides under the same ``if shared == 0`` condition, so skipped copies also
+    skip their flags on both sides).  This follows
     ``examples/developer_mode/sparse_flash_attn_developer.py``; the
     ``threads=2`` vid-reduction path mis-splits this kernel's sub-region
     copies and small compare/broadcast/index ops (confirmed with probes).
@@ -150,8 +161,8 @@ def glm53_kpool_fp8_mqa_logits_kernel(
     Output:
       logits          [num_rows, blocks_per_row * pages_per_block * POOL_TILE] f32
     Workspaces (allocated by the adapter):
-      workspace_keys   [grid, aiv_pages, 2 * tile_pools, head_dim] bf16
-      workspace_scores [grid, aiv_pages, 2 * tile_pools, num_heads] f32
+      workspace_keys   [grid, 2 * aiv_pages, 2 * tile_pools, head_dim] bf16
+      workspace_scores [grid, 2 * aiv_pages, 2 * tile_pools, num_heads] f32
 
     One block owns ``pages_per_block`` consecutive 64-pool pages of one row and
     each AIV owns ``aiv_pages = pages_per_block // 2`` whole pages, decoded in
@@ -165,14 +176,22 @@ def glm53_kpool_fp8_mqa_logits_kernel(
     still pairs two producer copies with two consumer copies per workspace per
     iteration.
 
+    Rows are paired (row0 = 2 * (cid // blocks_per_row), row1 = row0 + 1, with
+    the last row duplicated when num_rows is odd).  When ``tr0 == tr1`` (the
+    same page-table row, hence the same physical pages) the decode and the
+    Cube key loads happen once and serve both rows; otherwise row 1 decodes
+    and loads its own pages through the ``shared == 0`` branches.  Row 1's
+    scales and invalid-page marks are copies of row 0's when shared.
+
     The decoder uses 17 tile operations per 64-pool page; it stages the
     subnormal candidate in ``key_ub`` and uses the original mask and sign logic.
 
-    A block with no active pool lane (its [tile0*64, (tile0+pages_per_block)*64)
-    span misses [pool_start, min(pool_end, max_num_pools)), or with an invalid
-    page-table row) skips the decode, Cube and post-processing loops and writes
-    ``-inf``; both the AIC and the two AIVs evaluate the same scalar condition,
-    so the generated cross-core flags stay paired.
+    A block with no active pool lane for either row of its pair (each row's
+    [tile0*64, (tile0+pages_per_block)*64) span misses its
+    [pool_start, min(pool_end, max_num_pools)) or its page-table row is invalid)
+    skips the decode, Cube and post-processing loops and writes ``-inf`` for
+    both rows; the AIC and the two AIVs evaluate the same scalar conditions, so
+    the generated cross-core flags stay paired.
     """
     if page_size != GLM53_PAGE_SIZE:
         raise ValueError(f"GLM-5.3 k-pool requires page_size={GLM53_PAGE_SIZE}, got {page_size}")
@@ -196,7 +215,8 @@ def glm53_kpool_fp8_mqa_logits_kernel(
     batches = pairs
     rows = batch * tile_pools
     rows_pad = ((rows + 63) // 64) * 64
-    grid = num_rows * blocks_per_row
+    row_pairs = (num_rows + 1) // 2
+    grid = row_pairs * blocks_per_row
 
     @T.prim_func
     def main(
@@ -209,30 +229,39 @@ def glm53_kpool_fp8_mqa_logits_kernel(
         pool_starts: T.Tensor((num_rows,), "int32"),
         pool_ends: T.Tensor((num_rows,), "int32"),
         logits: T.Tensor((num_rows, padded_pools), "float32"),
-        workspace_keys: T.Tensor((grid, aiv_pages, two_pages, head_dim), "bfloat16"),
-        workspace_scores: T.Tensor((grid, aiv_pages, two_pages, num_heads), "float32"),
+        workspace_keys: T.Tensor((grid, 2 * aiv_pages, two_pages, head_dim), "bfloat16"),
+        workspace_scores: T.Tensor((grid, 2 * aiv_pages, two_pages, num_heads), "float32"),
     ):
         with T.Kernel(grid, is_npu=True) as (cid, vid):
-            row = cid // blocks_per_row
+            row_pair = cid // blocks_per_row
+            row0 = 2 * row_pair
+            row1 = T.min(row0 + 1, num_rows - 1)
             tile0 = (cid % blocks_per_row) * pages_per_block
             page0 = vid * aiv_pages
 
             # ---- Cube side ----
             q_l1 = T.alloc_L1((num_heads, head_dim), "bfloat16")
+            q_l1_b = T.alloc_L1((num_heads, head_dim), "bfloat16")
             key_l1 = T.alloc_L1((two_pages, head_dim), "bfloat16")
             key_l1_b = T.alloc_L1((two_pages, head_dim), "bfloat16")
             scores_l0c = T.alloc_L0C((two_pages, num_heads), "float32")
             scores_l0c_b = T.alloc_L0C((two_pages, num_heads), "float32")
+            scores_l0c_1 = T.alloc_L0C((two_pages, num_heads), "float32")
+            scores_l0c_b1 = T.alloc_L0C((two_pages, num_heads), "float32")
 
-            # ---- Vector side (this AIV owns aiv_pages whole pages) ----
+            # ---- Vector side (this AIV owns aiv_pages whole pages of both rows) ----
             key_u8 = T.alloc_ub((tile_pools, head_dim), "uint8")
             key_u8_b = T.alloc_ub((tile_pools, head_dim), "uint8")
             key_ub = T.alloc_ub((tile_pools, head_dim), "bfloat16")
             w_ub = T.alloc_ub((num_heads,), "float32")
+            w_ub_b = T.alloc_ub((num_heads,), "float32")
             scores = T.alloc_ub((rows, num_heads), "float32")
-            coeff = T.alloc_ub((rows, num_heads), "float32")  # head weights (or per-pool scale on the general path)
+            coeff = T.alloc_ub((rows, num_heads), "float32")  # row0 head weights (or per-pool scale on the general path)
+            coeff_b = T.alloc_ub((rows, num_heads), "float32")  # row1 head weights
             scales = T.alloc_ub((aiv_pages, tile_pools), "float32")
-            mask_all = T.alloc_ub((aiv_pages, tile_pools), "float32")  # 0 / -inf per pool lane
+            scales1 = T.alloc_ub((aiv_pages, tile_pools), "float32")
+            mask_all = T.alloc_ub((aiv_pages, tile_pools), "float32")  # 0 / -inf per pool lane (row0)
+            mask_all1 = T.alloc_ub((aiv_pages, tile_pools), "float32")  # row1
             scales_b = T.alloc_ub((batch, tile_pools), "float32")
             scales_b1 = T.alloc_ub((rows,), "float32")
             T.reinterpretcast(scales_b1, scales_b, "float")
@@ -262,20 +291,33 @@ def glm53_kpool_fp8_mqa_logits_kernel(
 
             # Per-row metadata: one scalar GM read each for the whole block.
             tr = T.alloc_var("int32")
-            tr = page_table_rows[row]
+            tr = page_table_rows[row0]
             tr_c = T.max(T.min(tr, num_page_rows - 1), 0)
+            tr1 = T.alloc_var("int32")
+            tr1 = page_table_rows[row1]
+            tr1_c = T.max(T.min(tr1, num_page_rows - 1), 0)
             st = T.alloc_var("int32")
-            st = pool_starts[row]
+            st = pool_starts[row0]
             en = T.alloc_var("int32")
-            en = pool_ends[row]
+            en = pool_ends[row0]
+            st1 = T.alloc_var("int32")
+            st1 = pool_starts[row1]
+            en1 = T.alloc_var("int32")
+            en1 = pool_ends[row1]
+            shared = T.alloc_var("int32")
+            shared = T.if_then_else(tr == tr1, 1, 0)
 
             hi = T.min(en, max_num_pools)
-            scale_ok = T.alloc_var("float32")
-            if tr < 0 or tr >= num_page_rows or st >= hi or tile0 * tile_pools >= hi or (tile0 + pages_per_block) * tile_pools <= st:
-                # No active pool in this block: every lane is -inf, so write it
-                # without decode, GEMM or post-processing.  The AIC takes the
-                # same branch (same condition on the same scalar inputs), so
-                # no cross-core flag is set or waited on either side.
+            hi1 = T.min(en1, max_num_pools)
+            inactive0 = (
+                tr < 0 or tr >= num_page_rows or st >= hi or tile0 * tile_pools >= hi or (tile0 + pages_per_block) * tile_pools <= st
+            )
+            inactive1 = (
+                tr1 < 0 or tr1 >= num_page_rows or st1 >= hi1 or tile0 * tile_pools >= hi1 or (tile0 + pages_per_block) * tile_pools <= st1
+            )
+            if inactive0 and inactive1:
+                # Neither row has an active pool in this block: every lane of both
+                # rows is -inf, written without decode, GEMM or post-processing.
                 T.tile.fill(logits_v, -T.infinity("float32"))
                 T.set_flag("v", "mte3", 0)
                 T.wait_flag("v", "mte3", 0)
@@ -283,15 +325,23 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(
                         logits_v2d,
                         logits[
-                            row : row + 1,
+                            row0 : row0 + 1,
+                            (tile0 + page0 + 2 * b) * tile_pools : (tile0 + page0 + 2 * b + 2) * tile_pools,
+                        ],
+                    )
+                for b in T.serial(batches):
+                    T.copy(
+                        logits_v2d,
+                        logits[
+                            row1 : row1 + 1,
                             (tile0 + page0 + 2 * b) * tile_pools : (tile0 + page0 + 2 * b + 2) * tile_pools,
                         ],
                     )
             else:
-                # 1. Decode this AIV's pages in pairs: both key/scale copies of the pair
-                # are issued first, then the two pages are decoded and written.  The
-                # second page's MTE2 therefore overlaps the first page's decode.
+                # 1. Decode row0's pages (slot 0) and, when the rows use different
+                #    page-table rows, row1's pages (slot 1).
                 T.tile.fill(mask_all, 0.0)
+                T.tile.fill(mask_all1, 0.0)
                 for p in T.serial(pairs):
                     ja = 2 * p
                     jb = 2 * p + 1
@@ -366,15 +416,96 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         workspace_keys[cid, jb, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
                     )
 
-                # Non-negative per-pool scales allow the scale multiply after the
-                # 32-head reduce: sum_h w_h relu(s x_h) = s * sum_h w_h relu(x_h).
-                # Detect any negative scale once per block (a NaN also fails the
-                # >= 0 test and takes the general per-head branch).
+                    if shared == 0:
+                        entry1_a = pool_page_table[tr1_c, page_c_a]
+                        blk1_a = T.max(T.min(entry1_a, num_blocks - 1), 0)
+                        entry1_b = pool_page_table[tr1_c, page_c_b]
+                        blk1_b = T.max(T.min(entry1_b, num_blocks - 1), 0)
+                        if tr1 < 0 or tr1 >= num_page_rows or tile_a >= max_pages or entry1_a < 0 or entry1_a >= num_blocks:
+                            T.tile.fill(mask_all1[ja : ja + 1, 0:tile_pools], -T.infinity("float32"))
+                        if tr1 < 0 or tr1 >= num_page_rows or tile_b >= max_pages or entry1_b < 0 or entry1_b >= num_blocks:
+                            T.tile.fill(mask_all1[jb : jb + 1, 0:tile_pools], -T.infinity("float32"))
+
+                        T.copy(k_cache[blk1_a, 0:tile_pools, 0:head_dim], key_u8)
+                        T.copy(scale_cache[blk1_a : blk1_a + 1, 0:tile_pools], scales1[ja : ja + 1, 0:tile_pools])
+
+                        # Page A: E4M3 bytes -> BF16 bits in int16 lanes, 17 vector ops.
+                        # Prefetch B between the normal and subnormal paths of A.
+                        T.tile.cast(dbyte_f, key_u8, "CAST_NONE", tile_elems)
+                        T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
+                        T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
+                        T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
+                        T.tile.sub(dnos, dbyte, dtmp)
+                        T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
+                        T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
+                        T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
+                        T.copy(k_cache[blk1_b, 0:tile_pools, 0:head_dim], key_u8_b)
+                        T.copy(scale_cache[blk1_b : blk1_b + 1, 0:tile_pools], scales1[jb : jb + 1, 0:tile_pools])
+                        # For dnos < 8, dnos == (dnos & 7). The mask discards all
+                        # other lanes, so extracting the mantissa separately is redundant.
+                        T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                        T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                        T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                        T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
+                        T.tile.bitwise_rshift(dnos, dnos, 15)
+                        T.tile.sub(dman, key_ub_i16, dmag)
+                        T.tile.bitwise_and(dman, dman, dnos)
+                        T.tile.add(dmag, dmag, dman)
+                        T.tile.add(key_ub_i16, dtmp, dmag)
+                        T.set_flag("v", "mte3", 0)
+                        T.wait_flag("v", "mte3", 0)
+                        T.copy(
+                            key_ub,
+                            workspace_keys[cid, aiv_pages + ja, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
+                        )
+
+                        # Page B: the copies above are already in flight.
+                        T.tile.cast(dbyte_f, key_u8_b, "CAST_NONE", tile_elems)
+                        T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
+                        T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
+                        T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
+                        T.tile.sub(dnos, dbyte, dtmp)
+                        T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
+                        T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
+                        T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
+                        T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                        T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                        T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                        T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
+                        T.tile.bitwise_rshift(dnos, dnos, 15)
+                        T.tile.sub(dman, key_ub_i16, dmag)
+                        T.tile.bitwise_and(dman, dman, dnos)
+                        T.tile.add(dmag, dmag, dman)
+                        T.tile.add(key_ub_i16, dtmp, dmag)
+                        T.set_flag("v", "mte3", 0)
+                        T.wait_flag("v", "mte3", 0)
+                        T.copy(
+                            key_ub,
+                            workspace_keys[cid, aiv_pages + jb, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
+                        )
+
+                if shared != 0:
+                    # Row 1 shares row 0's physical pages: reuse its staged scales
+                    # and invalid-page marks.
+                    T.copy(scales, scales1)
+                    T.copy(mask_all, mask_all1)
+
+                # Per-row negative-scale detection (a NaN also takes the general path).
                 T.reduce_min(scales, scales_min_row, dim=-1)
                 T.reduce_min(scales_min_row, scales_min, dim=0)
+                scale_ok = T.alloc_var("float32")
+                with T.Scope("V"):
+                    scale_ok = scales_min[0, 0]
+                T.reduce_min(scales1, scales_min_row, dim=-1)
+                T.reduce_min(scales_min_row, scales_min, dim=0)
+                scale_ok1 = T.alloc_var("float32")
+                with T.Scope("V"):
+                    scale_ok1 = scales_min[0, 0]
 
-                # 2. Cube: one 128x32 GEMM per page, two pages per iteration.
-                T.copy(query[row, 0:num_heads, 0:head_dim], q_l1)
+                # 2. Cube: two 128x32 GEMMs per page pair per row; row 1 reuses the
+                #    loaded keys when it shares row 0's page table row.
+                T.copy(query[row0, 0:num_heads, 0:head_dim], q_l1)
+                T.copy(query[row1, 0:num_heads, 0:head_dim], q_l1_b)
                 for p in T.serial(pairs):
                     ja = 2 * p
                     jb = 2 * p + 1
@@ -384,14 +515,22 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(scores_l0c, workspace_scores[cid, ja, 0:two_pages, 0:num_heads])
                     T.gemm_v0(key_l1_b, q_l1, scores_l0c_b, transpose_B=True, init=True)
                     T.copy(scores_l0c_b, workspace_scores[cid, jb, 0:two_pages, 0:num_heads])
+                    if shared == 0:
+                        T.copy(workspace_keys[cid, aiv_pages + ja, 0:two_pages, 0:head_dim], key_l1)
+                        T.copy(workspace_keys[cid, aiv_pages + jb, 0:two_pages, 0:head_dim], key_l1_b)
+                    T.gemm_v0(key_l1, q_l1_b, scores_l0c_1, transpose_B=True, init=True)
+                    T.copy(scores_l0c_1, workspace_scores[cid, aiv_pages + ja, 0:two_pages, 0:num_heads])
+                    T.gemm_v0(key_l1_b, q_l1_b, scores_l0c_b1, transpose_B=True, init=True)
+                    T.copy(scores_l0c_b1, workspace_scores[cid, aiv_pages + jb, 0:two_pages, 0:num_heads])
 
-                # 3. Vector: ReLU gate, per-head weights, head reduce, scale, mask,
-                #    write; one batch of two whole pages (one pair) at a time.
-                T.copy(weights[row, 0:num_heads], w_ub)
-                T.tile.broadcast(coeff, w_ub, axis=0)  # per-column constant (head weight)
-                with T.Scope("V"):
-                    scale_ok = scales_min[0, 0]
+                # 3. Vector: per batch, row0 then row1 (ReLU gate, head weights,
+                #    32-head reduce, per-pool scale, masks, write).
+                T.copy(weights[row0, 0:num_heads], w_ub)
+                T.copy(weights[row1, 0:num_heads], w_ub_b)
+                T.tile.broadcast(coeff, w_ub, axis=0)
+                T.tile.broadcast(coeff_b, w_ub_b, axis=0)
                 for b in T.serial(batches):
+                    # ---- row 0 ----
                     T.copy(
                         workspace_scores[cid, 2 * b, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
                         scores[0:tile_pools, 0:num_heads],
@@ -407,43 +546,27 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(mask_all[2 * b : 2 * b + 1, 0:tile_pools], mask_b[0:1, 0:tile_pools])
                     T.copy(mask_all[2 * b + 1 : 2 * b + 2, 0:tile_pools], mask_b[1:2, 0:tile_pools])
                     if scale_ok >= 0.0:
-                        # Fast path: every scale of the block is non-negative, so the
-                        # per-pool scale is applied once after the head reduce.
                         T.tile.relu(scores, scores)
                         T.tile.mul(scores, scores, coeff)
-                        if batches > 1:  # noqa: SIM102 -- compile-time guard around a runtime condition
-                            if b > 0:
-                                T.wait_flag("mte3", "v", 0)
+                        if b > 0:
+                            T.wait_flag("mte3", "v", 0)
                         T.reduce_sum(scores, logits_v, dim=-1)
                         T.tile.mul(logits_v, logits_v, scales_b1)
                     else:
-                        # General path: per-head scale before ReLU (negative scales).
-                        T.tile.broadcast(coeff, scales_b1, axis=1)  # per-row constant (pool scale)
+                        T.tile.broadcast(coeff, scales_b1, axis=1)
                         T.tile.mul(scores, scores, coeff)
                         T.tile.relu(scores, scores)
-                        T.tile.broadcast(coeff, w_ub, axis=0)  # per-column constant (head weight)
+                        T.tile.broadcast(coeff, w_ub, axis=0)
                         T.tile.mul(scores, scores, coeff)
-                        if batches > 1:  # noqa: SIM102 -- compile-time guard around a runtime condition
-                            if b > 0:
-                                T.wait_flag("mte3", "v", 0)
+                        if b > 0:
+                            T.wait_flag("mte3", "v", 0)
                         T.reduce_sum(scores, logits_v, dim=-1)
-
-                    # Overwrite invalid pages with -inf via select (not an additive
-                    # -inf mask): a clamped replacement page holding a NaN scale
-                    # would otherwise give NaN + (-inf) = NaN.
+                    # Overwrite invalid pages with -inf via select, then the row 0
+                    # range mask (compare/select order as in the single-row kernel).
                     T.tile.compare(m1, mask_b1, T.float32(0), "GE")
                     T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                     base = (tile0 + page0 + 2 * b) * tile_pools
                     if base < st or base + rows > en or base + rows > max_num_pools:
-                        # Apply the two range conditions directly to ``logits_v`` with
-                        # ``select`` instead of adding an additive mask buffer: the
-                        # select writes exactly ``rows`` lanes, so the counter mode
-                        # that compare/select leave behind cannot spill into the next
-                        # buffer the way a repeat-2 add on a counter-mode mask can.
-                        # Both compares must run before either select (hence two mask
-                        # buffers, m1 and m2): a count-mode select ends with ResetMask
-                        # + SetMaskNorm, so a CompareScalar placed after it runs in
-                        # norm mask mode and mis-writes the mask's upper lanes.
                         T.tile.createvecindex(idx, 0)
                         T.tile.add(idx, idx, T.int32(base))
                         T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
@@ -453,10 +576,52 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
-                    T.copy(logits_v2d, logits[row : row + 1, base : base + rows])
-                    if batches > 1:  # noqa: SIM102 -- compile-time guard around a runtime condition
-                        if b + 1 < batches:
-                            T.set_flag("mte3", "v", 0)
+                    T.copy(logits_v2d, logits[row0 : row0 + 1, base : base + rows])
+                    T.set_flag("mte3", "v", 0)
+                    # ---- row 1 ----
+                    T.copy(
+                        workspace_scores[cid, aiv_pages + 2 * b, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
+                        scores[0:tile_pools, 0:num_heads],
+                    )
+                    T.copy(
+                        workspace_scores[cid, aiv_pages + 2 * b + 1, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
+                        scores[tile_pools:rows, 0:num_heads],
+                    )
+                    T.set_flag("mte2", "v", 0)
+                    T.wait_flag("mte2", "v", 0)
+                    T.copy(scales1[2 * b : 2 * b + 1, 0:tile_pools], scales_b[0:1, 0:tile_pools])
+                    T.copy(scales1[2 * b + 1 : 2 * b + 2, 0:tile_pools], scales_b[1:2, 0:tile_pools])
+                    T.copy(mask_all1[2 * b : 2 * b + 1, 0:tile_pools], mask_b[0:1, 0:tile_pools])
+                    T.copy(mask_all1[2 * b + 1 : 2 * b + 2, 0:tile_pools], mask_b[1:2, 0:tile_pools])
+                    if scale_ok1 >= 0.0:
+                        T.tile.relu(scores, scores)
+                        T.tile.mul(scores, scores, coeff_b)
+                        T.wait_flag("mte3", "v", 0)
+                        T.reduce_sum(scores, logits_v, dim=-1)
+                        T.tile.mul(logits_v, logits_v, scales_b1)
+                    else:
+                        T.tile.broadcast(coeff_b, scales_b1, axis=1)
+                        T.tile.mul(scores, scores, coeff_b)
+                        T.tile.relu(scores, scores)
+                        T.tile.broadcast(coeff_b, w_ub_b, axis=0)
+                        T.tile.mul(scores, scores, coeff_b)
+                        T.wait_flag("mte3", "v", 0)
+                        T.reduce_sum(scores, logits_v, dim=-1)
+                    T.tile.compare(m1, mask_b1, T.float32(0), "GE")
+                    T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
+                    if base < st1 or base + rows > en1 or base + rows > max_num_pools:
+                        T.tile.createvecindex(idx, 0)
+                        T.tile.add(idx, idx, T.int32(base))
+                        T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
+                        T.tile.compare(m1, idx_f, T.float32(st1), "GE")
+                        T.tile.compare(m2, idx_f, T.float32(T.min(en1, max_num_pools)), "LT")
+                        T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
+                        T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
+                    T.set_flag("v", "mte3", 0)
+                    T.wait_flag("v", "mte3", 0)
+                    T.copy(logits_v2d, logits[row1 : row1 + 1, base : base + rows])
+                    if b + 1 < batches:
+                        T.set_flag("mte3", "v", 0)
 
     return main
 
@@ -547,7 +712,8 @@ def _cube_core_num() -> int:
 
 def _default_pages_per_block(num_rows: int, num_tiles: int) -> int:
     """Batch enough pages per block that the grid covers every AI Core."""
-    blocks_per_row = max(1, _cube_core_num() // max(num_rows, 1))
+    row_pairs = max(1, (num_rows + 1) // 2)
+    blocks_per_row = max(1, _cube_core_num() // row_pairs)
     pages = max(1, (num_tiles + blocks_per_row - 1) // blocks_per_row)
     # 8 pages/block measured faster than 16 on 910B3 (flag and L2 pressure).
     return min(pages, 8)
@@ -578,10 +744,12 @@ def glm53_kpool_fp8_mqa_logits(
     ``ceil(num_tiles / pages_per_block) * pages_per_block * 64``; for
     ``num_rows > 1`` the view is contiguous only when ``max_num_pools`` equals
     that padded width (i.e. ``num_tiles`` is a multiple of ``pages_per_block``).
-    ``pages_per_block`` batches consecutive 64-pool pages into one kernel block
-    (default: enough pages to cover the device's AI Cores once per row).  The
-    kernel decodes whole pages in pairs, so the value is rounded up to the next
-    multiple of 4.
+    One kernel block owns a pair of consecutive rows (an odd last row pairs
+    with itself); rows of a pair that share the same ``page_table_rows`` entry
+    decode their keys once.  ``pages_per_block`` batches consecutive 64-pool
+    pages into one kernel block (default: enough pages to cover the device's AI
+    Cores once per row pair).  The kernel decodes whole pages in pairs, so the
+    value is rounded up to the next multiple of 4.
     """
     _validate_inputs(
         query,
