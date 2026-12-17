@@ -231,6 +231,54 @@ def test_glm53_kpool_logits_scale_paths() -> None:
     assert torch.isfinite(check(inputs)).all()
 
 
+def test_glm53_kpool_logits_skipped_blocks() -> None:
+    """Blocks with no active pool lane write -inf without decoding or GEMM.
+
+    Covers a boundary block next to skipped blocks, an empty-range row, an
+    invalid page-table row and pages_per_block=16 (four -inf write batches per
+    AIV for a skipped block).
+    """
+    example = _load_example()
+    example.tilelang.disable_cache()
+
+    inputs = _make_case(
+        4,
+        2048,
+        64,
+        table_shape=(4, 32),
+        starts=[0, 0, 500, 0],
+        ends=[2048, 512, 500, 2048],
+        table_rows=[0, 1, 2, 99],
+    )
+    actual = example.glm53_kpool_fp8_mqa_logits(
+        *(t.npu() for t in inputs.values()),
+        max_num_pools=2048,
+        pages_per_block=16,
+    ).cpu()
+
+    valid_inputs = dict(inputs)
+    valid_inputs["page_table_rows"] = torch.tensor([0, 1, 2, 0], dtype=torch.int32)
+    expected = example.glm53_kpool_fp8_mqa_logits_reference(
+        valid_inputs["query"],
+        valid_inputs["k_cache"],
+        valid_inputs["scale_cache"],
+        valid_inputs["weights"],
+        valid_inputs["pool_page_table"],
+        valid_inputs["page_table_rows"],
+        valid_inputs["pool_starts"],
+        valid_inputs["pool_ends"],
+        max_num_pools=2048,
+    )
+    expected[3, :] = -torch.inf
+
+    _assert_logits(actual, expected)
+    assert torch.isfinite(actual[0]).all()
+    assert torch.isfinite(actual[1, :512]).all()
+    assert not torch.isfinite(actual[1, 512:]).any()
+    assert not torch.isfinite(actual[2]).any()
+    assert not torch.isfinite(actual[3]).any()
+
+
 def test_glm53_kpool_logits_invalid_page_entry() -> None:
     """An invalid page-table entry for an in-range page must mark that page -inf.
 
