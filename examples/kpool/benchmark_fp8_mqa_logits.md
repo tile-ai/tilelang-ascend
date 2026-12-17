@@ -61,30 +61,45 @@ page table backing every page (the pattern used by the upstream tests).
 | R (rows) | max_num_pools | grid (blocks) | pages/block | kernel-only (us) | ns / pool-row |
 |----------|---------------|---------------|-------------|------------------|---------------|
 | 2 | 128 | 2 | 4 | 11.5 | 44.9 |
-| 8 | 1,024 | 16 | 8 | 18.2 | 2.22 |
-| 4 | 32,768 | 256 | 8 | 142.7 | 1.09 |
-| 32 | 32,768 | 2,048 | 8 | 1,054.7 | 1.01 |
+| 8 | 1,024 | 16 | 8 | 18.4 | 2.25 |
+| 4 | 32,768 | 256 | 8 | 141.6 | 1.08 |
+| 32 | 32,768 | 2,048 | 8 | 1,051.9 | 1.00 |
 
-All four rows are the current build (scale after the head reduce + pair
-prefetch + 17-op decode + select masks), which includes the
-fast-path mask, bit-sign decode, int16-lane decode, batched post-processing,
-whole-page ownership and the pair prefetch (§8). The R=2 shape launches only 2
-blocks (2 of 20 AI Cores, 10% occupancy; the host rounds its 1 page/block up
-to 4) and is bound by the launch/prologue, which is why its ns/pool-row is
-~44x the large shapes'. Against the previous build (`e02b918e`), measured
-interleaved on the same device twice: R=4 145.3 / 149.1 -> 142.7 / 145.6 us
-(-1.8% / -2.4%) and R=32 1,078.9 / 1,083.3 -> 1,054.7 / 1,060.5 us
-(-2.2% / -2.1%); outputs match the tolerance (`max_diff` 3.9e-3 / 7.8e-3: moving
-the scale after the head reduce changes the fp32 summation order). The previous
-step (17-op decode + select masks) was 6.8-7.4% faster than `a1f8e48f`; the
-independent review script (`PR1966_review/pr1966_ab.py --npu`, A = `a1f8e48f`,
-B = decode17 patch only, 6 interleaved rounds) measured -4.20% / -5.40% /
--4.87% / -7.88% (R=2/8/4/32) on full ranges, B faster in 6/6 rounds for every
-case. Against this PR's first version (664.9 / 4,978.9 us) the current build is
-4.66x / 4.72x faster, and against the 8-pages/block pre-optimization baseline
-(330.5 / 2,557.5 us) 56.8% / 58.8% faster. Run-to-run variance of the large
-shapes is below 2%; the launch-bound small shapes vary by a few percent across
-sessions (R=8 measured 17.8-18.2 us).
+All four rows are the current build (skip inactive blocks + scale after the
+head reduce + pair prefetch + 17-op decode + select masks), which includes the
+fast-path mask, bit-sign decode, int16-lane decode, batched
+post-processing, whole-page ownership and the pair prefetch (§8). The R=2 shape
+launches only 2 blocks (2 of 20 AI Cores, 10% occupancy; the host rounds its 1
+page/block up to 4) and is bound by the launch/prologue, which is why its
+ns/pool-row is ~44x the large shapes'. Against the previous build (`98d3a9f6`,
+scale after reduce), measured interleaved on the same device: R=4 142.2 ->
+141.6 us (-0.4%) and R=32 1,054.5 -> 1,051.9 us (-0.2%), bit-identical
+(`max_diff=0`): a full-range input has no inactive block, so the skip branch is
+not taken and the full-range cost is unchanged. The previous two steps were
+-1.8% to -2.4% (R=4) / -2.1% to -2.2% (R=32) for the scale move and -6.8% to
+-7.4% for the 17-op decode + select masks. Against this PR's first version
+(664.9 / 4,978.9 us) the current build is 4.70x / 4.73x faster, and against the
+8-pages/block pre-optimization baseline (330.5 / 2,557.5 us) 57.2% / 58.9%
+faster. Run-to-run variance is below 2%.
+
+### 4.1 Inactive-block scenarios (skip branch taken)
+
+The kernel skips a whole block (all lanes `-inf`) when the row's `[st, en)`
+range does not intersect the block's pool span, when `st >= min(en,
+max_num_pools)`, or when the page-table row is invalid. Measured interleaved on
+the same device (kernel-only, graph replay):
+
+| scenario | blocks active | previous build | current build | change |
+|----------|---------------|----------------|---------------|--------|
+| R=4, 32,768 pools, centred 25% window | 64 / 256 | 146.6 us | **73.5 us** | **-49.9% (2.0x)** |
+| R=4, 32,768 pools, empty rows | 0 / 256 | 148.9 us | **66.1 us** | **-55.6% (2.25x)** |
+| R=8, 1,024 pools, ppb=8, 25% window | 16 / 16 (both blocks per row intersect) | 19.6 us | 19.8 us | +1.1% (noise) |
+
+Outputs and the `-inf` masks match exactly in all three cases. The 25%-window
+case does not reach the ideal 4x because the 256 blocks still run through the
+grid: each skipped block still pays its prologue (metadata reads), one
+`-inf` fill and the 512 B logits writes per batch (~44% of a full block's
+cost), and the active blocks are spread across the 20 AI Cores.
 
 ## 5. Performance Analysis
 
@@ -103,9 +118,10 @@ msprof (`op`, R=4 / 32,768 pools, 512 AIVs, one launch, mean per AIV block):
 | AIC block time | 16.52 us | 13.78 us | 13.42 us | 11.02 us | 10.07 us | 9.27 us | 9.25 us |
 | AIC cube | 0.48 us (2.9%) | 0.48 us (3.5%) | 0.48 us (3.6%) | 0.38 us (3.5%) | 0.38 us (3.8%) | 0.38 us (4.1%) | 0.38 us (4.2%) |
 
-The Task Duration row is one profiled launch; the graph-replay numbers in §4
-are ~2% lower (142.7 us) because the profiled launch includes the msprof
-serialization.
+The Task Duration row is one profiled launch (collected on the scale-after-
+reduce build; the current build's full-range path is the same, §4.1); the
+graph-replay numbers in §4 are ~3% lower (141.6 us) because the profiled
+launch includes the msprof serialization.
 
 - The int16 decode moved exactly the vector lane: −3.15 us per AIV block
   (−29.5%) with MTE2/MTE3 unchanged, i.e. the GM traffic did not move (as
@@ -145,9 +161,9 @@ serialization.
   a negative or NaN scale takes the original per-head path (same kernel, one
   `if (0 <= scale_ok)`), so the numerical contract is unchanged. Kernel-only:
   -1.8% / -2.4% (R=4) and -2.2% / -2.1% (R=32) in two interleaved A/B runs.
-- The kernel is still latency/issue bound, not bandwidth bound: at 142.7 us the
+- The kernel is still latency/issue bound, not bandwidth bound: at 141.6 us the
   logical GM traffic (~119.3 MB read + write, including the workspace round-trip)
-  divided by the time is ~836 GB/s. This is a logical throughput that includes
+  divided by the time is ~842 GB/s. This is a logical throughput that includes
   L2 hits, not HBM bandwidth, so it does not set an HBM time floor. The pipe
   busy times overlap (scalar, vector and MTE run concurrently) and must not be
   summed into one utilization figure.
@@ -159,7 +175,7 @@ serialization.
   128x32 GEMM per two pages is tiny.
 - Batching pages is what removed the per-block overhead: at one page per block
   the original kernel takes 543 us; at 8 pages per block the pre-optimization
-  build was 330 us and the current build is 142.7 us (graph replay). Larger
+  build was 330 us and the current build is 141.6 us (graph replay). Larger
   batches are capped by the cross-core flag counter (more than 16 pages
   saturate it; 16 pages are tested and safe and 8 is the default).
 
@@ -170,8 +186,8 @@ GEMM per page, the int16 decode and the post-processing at their peak rates)
 is about 40 us for R=4 / 32,768: read 14.4 us, cube 3.4 us, vector decode 32.8
 us, post-processing 5.5 us, i.e. vector bound. It excludes the ~100 MB
 workspace round-trip that A2 cannot avoid (Vector cannot write L1, so the
-decoded keys and the scores travel through GM). The current 142.7 us is about
-3.6x that bound, with a logical GM throughput of ~836 GB/s (includes L2 hits;
+decoded keys and the scores travel through GM). The current 141.6 us is about
+3.5x that bound, with a logical GM throughput of ~842 GB/s (includes L2 hits;
 not HBM bandwidth) and an AIV block dominated by the scalar issue pipe (76%)
 and the vector pipe (51%) rather than bandwidth or GEMM (the pipe times overlap,
 so they are reported separately and not summed). The remaining gap is architectural: the CV exchange through
@@ -201,11 +217,11 @@ device reads), so the wall clock contains no D2H round-trip beyond the launch
 path itself.  This table is the baseline host measurement; it is host-bound and
 not re-benchmarked per kernel change, so the kernel-only rows above are the
 performance gate.  The R=32 row still embeds the previous 1,645.8 us kernel;
-the current kernel is 1,054.7 us.
+the current kernel is 1,051.9 us.
 
 ## 7. Accuracy
 
-All tests in `test_example_glm53_kpool_fp8_mqa_logits.py` pass (16/16). The
+All tests in `test_example_glm53_kpool_fp8_mqa_logits.py` pass (17/17). The
 comparison is position-sensitive: the exact `-inf` mask is compared first, then
 the finite logits are checked with `rtol=2^-10`, `atol=2^-16` (the smoke case
 reports max diff 1.953e-3, within tolerance). Metadata (`uint8` bytes, `int32`
@@ -213,7 +229,9 @@ indices) is compared exactly. The cases cover full ranges, partial/empty/
 page-unaligned ranges, invalid page entries, non-multiple `max_num_pools`,
 batched pages (including `pages_per_block` values that the host rounds up to a
 multiple of 4 and 16 pages per block, i.e. several 2-page post-processing
-batches), a partial range with two blocks per row (every masked 128-lane batch
+batches), skipped blocks (boundary blocks plus skipped blocks that write four
+`-inf` batches, an empty-range row and an invalid page-table row), a partial
+range with two blocks per row (every masked 128-lane batch
 exact, the regression case for the select-mask ordering below), a scale-path
 matrix (positive non-power-of-two scales, mixed-sign weights, six orders of
 magnitude, and a negative scale that takes the per-head fallback inside the
@@ -334,6 +352,18 @@ remain outside the documented tolerance regime.
   order in the same kernel, so the contract is unchanged. Measured -1.8% to
   -2.4% (R=4) and -2.1% to -2.2% (R=32); vector 5.61 -> 5.24 us, AIV block
   10.65 -> 10.33 us.
+- Skipping blocks with no active pool lane (review §3 row 2): when the row's
+  `[st, en)` range does not intersect the block's pool span, when `st >=
+  min(en, max_num_pools)`, or when the page-table row is invalid, the whole
+  block takes a branch that only fills `-inf` and writes the 512 B logits per
+  batch; the decode loop, the scale `reduce_min`, the Cube loop and the
+  post-processing loop live in the `else` branch. Both AIC and AIV evaluate the
+  same scalar condition, so the skipped blocks neither set nor wait on the
+  cross-core flags, while the non-skipped path keeps the same flag pairs.
+  Full-range inputs are unchanged (-0.4% / -0.2%, bit-identical); a centred 25%
+  window at R=4 / 32,768 is 2.0x faster (64/256 blocks active) and empty rows
+  are 2.25x faster; at R=8 / 1,024 / ppb=8 a 25% window leaves both blocks per
+  row intersecting, so nothing is skipped (+1.1%, noise).
 - Boundary fixes: `num_blocks == 0` returns an all-`-inf` output without a
   launch (the kernel would otherwise clamp a page index onto an empty cache);
   the output-view docstring states the exact contiguity condition
