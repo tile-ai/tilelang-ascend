@@ -306,26 +306,34 @@ def test_glm53_kpool_logits_shared_row_pair() -> None:
 
 
 def test_glm53_kpool_logits_mixed_row_pairs() -> None:
-    """Mixed shared/separate pairs, an odd tail row and a skipped pair."""
+    """Mixed shared/separate pairs, a skipped pair and a negative-scale fallback."""
     example = _load_example()
     example.tilelang.disable_cache()
 
     inputs = _make_case(
-        5,
+        6,
         256,
         8,
-        table_shape=(3, 4),
-        starts=[0, 32, 0, 0, 100],
-        ends=[256, 200, 128, 256, 100],
-        table_rows=[0, 0, 0, 1, 2],
+        table_shape=(2, 4),
+        starts=[0, 32, 0, 0, 100, 100],
+        ends=[256, 200, 128, 256, 100, 100],
+        table_rows=[0, 0, 0, 1, 0, 1],
     )
+    scale = inputs["scale_cache"].clone()
+    scale[4, :32] = -scale[4, :32]  # row 3's first page (separate pair) takes the fallback
+    inputs["scale_cache"] = scale
+
     actual, expected = _run(example, inputs, 256)
     _assert_logits(actual, expected)
     assert torch.isfinite(actual[0]).all()
+    assert not torch.isfinite(actual[1, :32]).any()
+    assert torch.isfinite(actual[1, 32:200]).all()
+    assert not torch.isfinite(actual[1, 200:]).any()
     assert torch.isfinite(actual[2, :128]).all()
     assert not torch.isfinite(actual[2, 128:]).any()
     assert torch.isfinite(actual[3]).all()
     assert not torch.isfinite(actual[4]).any()
+    assert not torch.isfinite(actual[5]).any()
 
 
 def test_glm53_kpool_logits_invalid_page_entry() -> None:
