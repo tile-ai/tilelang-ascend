@@ -300,3 +300,6 @@ mappings:
 
   # examples_experiment/seer_attention
   examples_experiment/seer_attention/block_sparse_attn.py: examples_experiment/seer_attention/test_block_sparse_attn.py
+
+  # examples_experiment/tile_kernels/mhc
+  examples_experiment/tile_kernels/mhc/expand_to_mhc_kernel.py: examples_experiment/tile_kernels/mhc/test_expand_to_mhc.py
