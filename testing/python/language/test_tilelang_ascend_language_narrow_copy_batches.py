@@ -24,6 +24,44 @@ PASS_CONFIGS = {
 }
 
 
+def make_wide_slice(M, UBW, dtype):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, 1), dtype),
+        B: T.Tensor((M, UBW), dtype),
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((M, UBW), dtype)
+            if vid == 0:
+                T.copy(A, ub[:, 0:1])
+                T.copy(ub, B)
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "M,UBW,dtype",
+    [
+        (32, 8, "float32"),
+        pytest.param(32, 16, "float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_wide_ub_slice_load(M, UBW, dtype):
+    """A single-column slice of a wider UB tile keeps the 32B-slot layout:
+    the compact flat form must only apply to a genuine (M,1) tile, otherwise
+    the column lands at dense offsets inside 32B-pitched rows. Only the
+    target column is asserted; the padding columns keep their pre-existing
+    slot semantics."""
+    program = make_wide_slice(M, UBW, dtype)
+    kernel = tilelang.compile(program, out_idx=[-1], pass_configs=PASS_CONFIGS, target="ascendc")
+    torch_dtype = getattr(torch, dtype)
+    values = ((torch.arange(M, dtype=torch.float32) % 251) - 113).to(torch_dtype)
+    src = values.reshape(M, 1).npu()
+    b = kernel(src)
+    torch.npu.synchronize()
+    torch.testing.assert_close(b[:, 0].cpu(), values, rtol=1e-2, atol=1e-2)
+
+
 @pytest.mark.parametrize("M", [256, 1024])
 def test_narrow_bcast_large_m(M):
     """The compact-layout axis=1 row broadcast across many rows (#1641)."""

@@ -484,7 +484,8 @@ template <typename T, uint32_t dstN, uint32_t dstM = 1>
 CATLASS_DEVICE void
 copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
               uint32_t realSrcN = 1, uint32_t maskShapeM = dstM,
-              uint32_t maskShapeN = dstN, T padValue = T(0)) {
+              uint32_t maskShapeN = dstN, T padValue = T(0),
+              uint32_t physInner = 0) {
   // Hybrid scheme: the UB gap ([maskShapeN, dstN) / [maskShapeM, dstM)) is
   // filled with ``padValue`` via Duplicate so that downstream reduce /
   // broadcast / compare / select ops (which still read the full tile) observe a
@@ -524,9 +525,13 @@ copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
   // strided one-element rows keep the classic 2D form. Each branch emits
   // only bare DataCopyPad calls - no sibling scalar stores - keeping the
   // bisheng cross-pipe sync constraint satisfied.
+  // physInner is the destination buffer's full inner width; it is 1 only
+  // for a genuine (M,1) tile, so a single-column slice of a wider tile
+  // (physInner > 1) keeps the classic slot-stepping form.
   const bool narrowRows = EleNumToBytes<T>(maskShapeN) < 32 &&
                           maskShapeN == dstN && maskShapeN == 1 &&
-                          ElementSizeBits<T>() >= 8;
+                          ElementSizeBits<T>() >= 8 &&
+                          (physInner == 0 || physInner == 1);
   if (narrowRows) {
     const uint32_t elemBytes = ElementSizeBits<T>() / 8;
     if (realSrcN == maskShapeN) {
