@@ -8,7 +8,7 @@ ml_dtypes
 psutil
 torch
 pybind11
-pytest
+pytest<9.2
 pytest-xdist
 pytest-forked
 pytest-cov>=4.0

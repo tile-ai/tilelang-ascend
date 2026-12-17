@@ -1,10 +1,11 @@
 from __future__ import annotations
 import tilelang.language as T
-from tvm.ir import Range
+from tvm.ir import PointerType, PrimType, Range
 from tvm.tir import PrimExpr, Buffer, BufferRegion, BufferLoad, Call, IntImm, Ramp
 from tvm import DataType, arith, tir
-from tilelang.language.ascend import _dtype, _get_tmp_arena_access_ptr
+from tilelang.language.ascend import _dtype, _get_tmp_arena_access_ptr, _reinterpret_cast_sources
 import functools
+import itertools
 import warnings
 from typing import Any
 
@@ -1319,13 +1320,106 @@ def unary_op(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion, op: str):
 
 
 def exp(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion):
-    """Performs element-wise exponential: dst = exp(src0).
+    """Performs element-wise exponential: `dst[i] = exp(src0[i])`.
 
     Args:
-        dst: The destination buffer.
-        src0: The source buffer.
+        dst: The destination buffer; it may alias src0 (in-place).
+        src0: The source, a buffer or a contiguous region of it.
+
+    Notes:
+        - dst and src0 must have equal element counts.
+        - Supported dtypes: float16, float32.
+        - Operand addresses must be 32-byte aligned (hardware constraint).
     """
     return unary_op(dst, src0, "exp")
+
+
+def _as_const_int(expr) -> int | None:
+    if isinstance(expr, IntImm):
+        return expr.value
+    return None
+
+
+def _storage_root(buf: Buffer) -> Buffer:
+    """Follow reinterpretcast sharing chains to the storage root Buffer.
+
+    Values are strong references: a source buffer that is only reachable via
+    this table must stay alive for the whole trace so that a sharing chain is
+    never severed into a false "independent" verdict. Entries are keyed weakly
+    on the destination, so a completed kernel's buffers release the whole
+    chain once the outermost key is collected.
+    """
+    seen = set()
+    cur = buf
+    while id(cur) not in seen:
+        seen.add(id(cur))
+        nxt = _reinterpret_cast_sources.get(cur)
+        if nxt is None:
+            return cur
+        cur = nxt
+    return cur
+
+
+def _is_aliased(dst: Buffer | BufferRegion, src: Buffer | BufferRegion) -> bool:
+    """Check whether dst and src may overlap in storage.
+
+    Different buffers never alias (the memory planner assigns overlapping
+    addresses only to buffers with disjoint live ranges, and both operands are
+    live at the call site) -- except when ``T.reinterpretcast`` explicitly
+    shares the storage of two buffer objects: in that case the two names are
+    the same storage and must be treated as aliased. For regions of the same
+    buffer, statically provable disjointness on any dimension (constant
+    bounds) means no alias; anything not provable is conservatively treated
+    as aliased.
+    """
+    dst_ub = _underlying_buffer(dst)
+    src_ub = _underlying_buffer(src)
+    if not dst_ub.same_as(src_ub):
+        # Distinct Buffer objects alias when a reinterpretcast chain ties
+        # them to the same storage root. Compare by same_as, not object
+        # identity: BufferRegion.buffer yields a fresh Python wrapper for the
+        # same underlying buffer, and identity would report it independent.
+        return _storage_root(dst_ub).same_as(_storage_root(src_ub))
+    if isinstance(dst, BufferRegion) and isinstance(src, BufferRegion):
+        for r_dst, r_src in zip(dst.region, src.region):
+            d_min = _as_const_int(r_dst.min)
+            d_ext = _as_const_int(r_dst.extent)
+            s_min = _as_const_int(r_src.min)
+            s_ext = _as_const_int(r_src.extent)
+            if d_min is None or d_ext is None or s_min is None or s_ext is None:
+                continue
+            if d_min + d_ext <= s_min or s_min + s_ext <= d_min:
+                return False
+    return True
+
+
+_alias_tmp_counter = itertools.count()
+
+
+def _make_alias_free_src(src: Buffer | BufferRegion) -> Buffer:
+    """Copy an aliased src into a fresh UB buffer via a vector mul-by-one.
+
+    Tile ops whose lowering needs the original src values after writing dst
+    (e.g. silu: x / (1 + exp(-x)) reads x again in the final division) are
+    unsafe when dst aliases src. Copying src to a scratch buffer first makes
+    the op correct for any aliasing, including partial region overlap. A
+    scalar mul is used instead of T.copy because the auto-sync pass may skip
+    barriers around copy_ub_to_ub in some op sequences.
+    """
+    if isinstance(src, BufferRegion):
+        shape = [r.extent for r in src.region]
+        dtype = src.buffer.dtype
+    else:
+        shape = list(src.shape)
+        dtype = src.dtype
+    # A named data var is required: an anonymous alloc_buffer var has an empty
+    # name_hint and the Ascend codegen cannot emit a declaration for it. The
+    # counter keeps buffer names unique when several aliased ops are traced.
+    name = f"silu_alias_tmp_{next(_alias_tmp_counter)}"
+    data = tir.Var(name, PointerType(PrimType(dtype), "shared.ub"))
+    tmp = T.alloc_buffer(shape, dtype, data=data, scope="shared.ub")
+    T.evaluate(mul(tmp, src, 1.0))
+    return tmp
 
 
 def sigmoid(
@@ -1337,7 +1431,7 @@ def sigmoid(
     """Performs element-wise Sigmoid activation: dst[i] = 1 / (1 + exp(-src[i])).
 
     Args:
-        dst: The destination buffer; it must not alias src.
+        dst: The destination buffer; it may alias src (in-place).
         src: The source, a buffer or a contiguous region of it.
         tmp: Optional explicit UB scratch storage, used by the AscendC backend
             only. It may use any fixed-width scalar dtype; lowering
@@ -1350,12 +1444,11 @@ def sigmoid(
         - Operand addresses must be 32-byte aligned (hardware constraint).
         - ``tmp`` applies to the AscendC backend only: a temporary buffer of
           ``N x sizeof(dtype)`` bytes (N = element count) is auto-allocated
-          when not provided; the PTO backend uses no temporary buffer and
-          ignores an explicitly passed ``tmp``.
-        - On the PTO backend, ``src`` is modified in place by the call and no
-          longer holds the original input; copy it to another buffer first if
-          the data is needed afterwards. The AscendC backend leaves ``src``
-          unchanged.
+          when not provided; the PTO backend ignores an explicitly passed
+          ``tmp`` and allocates its own internal scratch.
+        - In-place use (``dst`` is the same buffer as ``src``) is supported on
+          both backends: lowering reads ``src`` before writing ``dst``, and
+          neither backend modifies ``src`` as a side effect.
         - Special values: sigmoid(0)=0.5, sigmoid(-inf)=0, sigmoid(inf)=1,
           sigmoid(nan)=nan.
     """
@@ -1388,13 +1481,16 @@ def silu(dst: Buffer | BufferRegion, src: Buffer | BufferRegion):
           mismatched sizes produce undefined results).
         - Supported dtypes: float16, float32 (Ascend A2 / A3).
         - Operand addresses must be 32-byte aligned (hardware constraint).
-        - On the PTO backend, ``src`` is modified in place by the call and no
-          longer holds the original input; copy it to another buffer first if
-          the data is needed afterwards. The AscendC backend leaves ``src``
-          unchanged.
+        - In-place use (``dst`` is the same buffer as ``src``) is supported:
+          the aliased source is transparently copied to a scratch UB buffer
+          before the computation, since the final division needs the original
+          source values after dst has been overwritten.
+        - Neither backend modifies ``src`` as a side effect.
         - Special values follow IEEE semantics: silu(-inf)=nan, silu(inf)=inf,
           silu(nan)=nan.
     """
+    if _is_aliased(dst, src):
+        src = _make_alias_free_src(src)
     if isinstance(dst, BufferRegion):
         dst_ptr, buffer_extent = _handle_buffer_region(dst, "w")
         size = math.prod(buffer_extent)
@@ -1416,51 +1512,81 @@ def silu(dst: Buffer | BufferRegion, src: Buffer | BufferRegion):
 
 
 def ln(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion):
-    """Performs element-wise natural logarithm: dst = ln(src0).
+    """Performs element-wise natural logarithm: `dst[i] = ln(src0[i])`.
 
     Args:
-        dst: The destination buffer.
-        src0: The source buffer.
+        dst: The destination buffer; it may alias src0 (in-place).
+        src0: The source, a buffer or a contiguous region of it.
+
+    Notes:
+        - dst and src0 must have equal element counts.
+        - Supported dtypes: float16, float32.
+        - Operand addresses must be 32-byte aligned (hardware constraint).
     """
     return unary_op(dst, src0, "ln")
 
 
 def abs(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion):
-    """Performs element-wise absolute value: dst = abs(src0).
+    """Performs element-wise absolute value: `dst[i] = abs(src0[i])`.
 
     Args:
-        dst: The destination buffer.
-        src0: The source buffer.
+        dst: The destination buffer; it may alias src0 (in-place).
+        src0: The source, a buffer or a contiguous region of it.
+
+    Notes:
+        - dst and src0 must have equal element counts.
+        - Supported dtypes: float16, float32.
+        - Operand addresses must be 32-byte aligned (hardware constraint).
     """
     return unary_op(dst, src0, "abs")
 
 
 def reciprocal(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion):
-    """Performs element-wise reciprocal: dst = 1 / src0.
+    """Performs element-wise reciprocal: `dst[i] = 1 / src0[i]`.
 
     Args:
-        dst: The destination buffer.
-        src0: The source buffer.
+        dst: The destination buffer; it may alias src0 (in-place).
+        src0: The source, a buffer or a contiguous region of it.
+
+    Notes:
+        - dst and src0 must have equal element counts.
+        - Supported dtypes: float16, float32.
+        - AscendC uses a hardware approximation (max relative error ~3e-3);
+          PTO computes exactly via division and does not support in-place
+          operation (dst aliasing src0).
+        - Operand addresses must be 32-byte aligned (hardware constraint).
     """
     return unary_op(dst, src0, "reciprocal")
 
 
 def sqrt(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion):
-    """Performs element-wise square root: dst = sqrt(src0).
+    """Performs element-wise square root: `dst[i] = sqrt(src0[i])`.
 
     Args:
-        dst: The destination buffer.
-        src0: The source buffer.
+        dst: The destination buffer; it may alias src0 (in-place).
+        src0: The source, a buffer or a contiguous region of it.
+
+    Notes:
+        - dst and src0 must have equal element counts.
+        - Supported dtypes: float16, float32.
+        - Operand addresses must be 32-byte aligned (hardware constraint).
     """
     return unary_op(dst, src0, "sqrt")
 
 
 def rsqrt(dst: Buffer | BufferRegion, src0: Buffer | BufferRegion):
-    """Performs element-wise reciprocal square root: dst = 1 / sqrt(src0).
+    """Performs element-wise reciprocal square root: `dst[i] = 1 / sqrt(src0[i])`.
 
     Args:
-        dst: The destination buffer.
-        src0: The source buffer.
+        dst: The destination buffer; it may alias src0 (in-place).
+        src0: The source, a buffer or a contiguous region of it.
+
+    Notes:
+        - dst and src0 must have equal element counts.
+        - Supported dtypes: float16, float32.
+        - Uses a hardware approximation on both backends (max relative
+          error ~3e-3).
+        - Operand addresses must be 32-byte aligned (hardware constraint).
     """
     return unary_op(dst, src0, "rsqrt")
 
@@ -2324,16 +2450,29 @@ def sin(
     *,
     tmp: Buffer | BufferRegion | None = None,
 ):  # noqa: F821
-    """Performs element-wise sine calculation: dst = sin(src).
+    """Performs element-wise sine calculation: ``dst[i] = sin(src[i])``.
+
+    Only supported on the Ascend C backend; the PTO backend rejects it at
+    compile time.
 
     Args:
-        dst: The destination buffer where the result will be stored.
-        src: The source buffer containing the input data.
-        tmp: Optional complete UB scratch storage. Its scalar dtype is
+        dst: The destination buffer or buffer region.
+        src: The source, a buffer or a contiguous region of it.
+        tmp: Optional explicit UB scratch storage. Its scalar dtype is
             reinterpreted by lowering and has no semantic meaning.
 
-    Returns:
-        A TVM intrinsic call that performs the sine operation.
+    Notes:
+        - dst and src must have equal element counts.
+        - Supported dtypes: float16, float32 only (Ascend A2 / A3); integer
+          and bfloat16 dtypes fail at compile time.
+        - Operand addresses must be 32-byte aligned (hardware constraint).
+        - dst and src must not overlap.
+        - ``tmp`` is optional; a temporary buffer is auto-allocated when not
+          provided.
+        - Special values follow IEEE semantics: sin(0)=0, sin(±inf)=nan,
+          sin(nan)=nan. Inputs beyond the float16 range ([-65504, 65504])
+          give approximation results without range reduction and are not
+          guaranteed to match IEEE.
     """
     if isinstance(dst, BufferRegion):
         dst_ptr, dst_extent = _handle_buffer_region(dst, "w")
@@ -2360,16 +2499,29 @@ def cos(
     *,
     tmp: Buffer | BufferRegion | None = None,
 ):  # noqa: F821
-    """Performs element-wise cosine calculation: dst = cos(src).
+    """Performs element-wise cosine calculation: ``dst[i] = cos(src[i])``.
+
+    Only supported on the Ascend C backend; the PTO backend rejects it at
+    compile time.
 
     Args:
-        dst: The destination buffer where the result will be stored.
-        src: The source buffer containing the input data.
-        tmp: Optional complete UB scratch storage. Its scalar dtype is
+        dst: The destination buffer or buffer region.
+        src: The source, a buffer or a contiguous region of it.
+        tmp: Optional explicit UB scratch storage. Its scalar dtype is
             reinterpreted by lowering and has no semantic meaning.
 
-    Returns:
-        A TVM intrinsic call that performs the cosine operation.
+    Notes:
+        - dst and src must have equal element counts.
+        - Supported dtypes: float16, float32 only (Ascend A2 / A3); integer
+          and bfloat16 dtypes fail at compile time.
+        - Operand addresses must be 32-byte aligned (hardware constraint).
+        - dst and src must not overlap.
+        - ``tmp`` is optional; a temporary buffer is auto-allocated when not
+          provided.
+        - Special values follow IEEE semantics: cos(0)=1, cos(±inf)=nan,
+          cos(nan)=nan. Inputs beyond the float16 range ([-65504, 65504])
+          give approximation results without range reduction and are not
+          guaranteed to match IEEE.
     """
     if isinstance(dst, BufferRegion):
         dst_ptr, dst_extent = _handle_buffer_region(dst, "w")
@@ -2409,17 +2561,35 @@ def pow(
     *,
     tmp: Buffer | BufferRegion | None = None,
 ):  # noqa: F821
-    """Performs element-wise power calculation: dst = src0 ^ src1.
+    """Performs element-wise power: `dst[i] = src0[i] ** src1[i]`.
 
     Args:
-        dst: The destination buffer where the result will be stored.
-        src0: The base buffer.
-        src1: The exponent buffer.
-        tmp: Optional complete UB scratch storage. Its scalar dtype is
-            reinterpreted by lowering and has no semantic meaning.
+        dst: The destination buffer; it may alias src0 (in-place) on both
+            backends; aliasing src1 is supported on PTO for float16/float32
+            and on AscendC for float16/int32.
+        src0: The base, a buffer or a contiguous region of it.
+        src1: The exponent, a buffer or a contiguous region of it.
+        tmp: Optional complete UB scratch storage for the AscendC backend;
+            its scalar dtype is reinterpreted by lowering and has no semantic
+            meaning. When omitted, workspace is allocated automatically
+            (ascendc: ``max(2*S, 1152)`` bytes for float16, ``max(2*S, 768)``
+            for float32/int32, where ``S`` is the source byte size).
 
-    Returns:
-        A TVM intrinsic call that performs the power operation.
+    Notes:
+        - All operands must share the same dtype. Supported dtypes: float16,
+          float32, and int32 on AscendC; float16 and float32 on PTO.
+        - dst, src0, and src1 must have equal element counts, but the front
+          end does not validate this: mismatched sizes run silently on
+          ascendc (undefined results) and fail to compile on PTO.
+        - On PTO, src0 is modified in place (its logarithm is written back)
+          and negative bases, 0^0, or a NaN exponent yield NaN.
+        - AscendC does not alter the source values during computation (they
+          hold their input values when read; in-place aliasing overwrites
+          the aliased buffer with the result as usual), follows IEEE
+          semantics for special values, and computes in float32 internally,
+          so float32 results are exact while int32 may be off by 1 for
+          powers not exactly representable.
+        - Operand addresses must be 32-byte aligned (hardware constraint).
     """
     if isinstance(dst, BufferRegion):
         dst_ptr, _ = _handle_buffer_region(dst, "w")
