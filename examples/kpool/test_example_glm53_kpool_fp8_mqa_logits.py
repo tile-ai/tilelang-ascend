@@ -167,6 +167,32 @@ def test_glm53_kpool_logits_partial_ranges() -> None:
     assert not torch.isfinite(actual[2]).all()  # empty range row
 
 
+def test_glm53_kpool_logits_partial_range_multi_block() -> None:
+    """Partial range with two blocks per row: every masked 128-lane batch is exact.
+
+    Regression for the range mask: the second CompareScalar used to run right after
+    a Select, whose trailing ResetMask + SetMaskNorm left the vector mask stale, so
+    the tail lanes of a fully masked batch kept finite logits (found by the review
+    script's fraction=0.25 case at R=8 / P=1024 / ppb=8).
+    """
+    example = _load_example()
+    example.tilelang.disable_cache()
+
+    inputs = _make_case(
+        8,
+        1024,
+        128,
+        table_shape=(8, 16),
+        starts=[384] * 8,
+        ends=[640] * 8,
+    )
+    actual, expected = _run(example, inputs, 1024, pages_per_block=8)
+    _assert_logits(actual, expected)
+    assert not torch.isfinite(actual[:, :384]).any()
+    assert not torch.isfinite(actual[:, 640:]).any()
+    assert torch.isfinite(actual[:, 384:640]).all()
+
+
 def test_glm53_kpool_logits_invalid_page_entry() -> None:
     """An invalid page-table entry for an in-range page must mark that page -inf.
 

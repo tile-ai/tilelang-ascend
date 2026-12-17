@@ -229,6 +229,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             idx = T.alloc_ub((rows_pad,), "int32")
             idx_f = T.alloc_ub((rows_pad,), "float32")
             m1 = T.alloc_ub((rows_pad,), "uint8")
+            m2 = T.alloc_ub((rows_pad,), "uint8")
 
             # E4M3 decode temporaries (one whole 64-pool page).
             dbyte_f = T.alloc_ub((tile_pools, head_dim), "float16")
@@ -380,13 +381,17 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     # select writes exactly ``rows`` lanes, so the counter mode
                     # that compare/select leave behind cannot spill into the next
                     # buffer the way a repeat-2 add on a counter-mode mask can.
+                    # Both compares must run before either select (hence two mask
+                    # buffers, m1 and m2): a count-mode select ends with ResetMask
+                    # + SetMaskNorm, so a CompareScalar placed after it runs in
+                    # norm mask mode and mis-writes the mask's upper lanes.
                     T.tile.createvecindex(idx, 0)
                     T.tile.add(idx, idx, T.int32(base))
                     T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
                     T.tile.compare(m1, idx_f, T.float32(st), "GE")
+                    T.tile.compare(m2, idx_f, T.float32(T.min(en, max_num_pools)), "LT")
                     T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
-                    T.tile.compare(m1, idx_f, T.float32(T.min(en, max_num_pools)), "LT")
-                    T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
+                    T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                 T.set_flag("v", "mte3", 0)
                 T.wait_flag("v", "mte3", 0)
                 T.copy(logits_v2d, logits[row : row + 1, base : base + rows])
