@@ -107,7 +107,7 @@ fi
 # ================= 配置区 =================
 MAX_JOBS=8  # 同时并行执行的任务数，建议根据 NPU 负载调整
 # 显存峰值接近整卡容量的脚本，并发时会互相挤掉显存，匹配到的用一把锁串行执行
-EXCLUSIVE_PATTERN='^\./(sparse_flash_attention/example_sparse_flash_attn_(mask|mask_pa|dynamic_shape)\.py|mha_sink_fwd_bhsd/test_mha_sink_fwd_bhsd\.py|pipeline/sparse_flash_attn_gqa_pipeline(_pto)?\.py|torch_tl_ascend/test_example\.sh)$'
+EXCLUSIVE_PATTERN='^(\./(sparse_flash_attention/example_sparse_flash_attn_(mask|mask_pa|dynamic_shape)\.py|mha_sink_fwd_bhsd/test_mha_sink_fwd_bhsd\.py|pipeline/sparse_flash_attn_gqa_pipeline(_pto)?\.py|torch_tl_ascend/test_example\.sh)|\.\./examples_experiment/(deepseek_v32/sparse_mla_fwd_pipelined/test_sparse_mla_fwd_pipelined\.py|mha_sink_bwd_bhsd/test_mha_sink_bwd_bhsd\.py))$'
 export TILELANG_AUTO_TUNING_CPU_COUNTS=4 # for autotuner
 export TILELANG_AUTO_TUNING_MAX_CPU_COUNT=4 # for autotuner
 
