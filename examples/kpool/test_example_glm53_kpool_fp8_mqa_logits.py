@@ -193,6 +193,44 @@ def test_glm53_kpool_logits_partial_range_multi_block() -> None:
     assert torch.isfinite(actual[:, 384:640]).all()
 
 
+def test_glm53_kpool_logits_scale_paths() -> None:
+    """Non-negative scales take the post-reduce multiply; negative scales fall back.
+
+    Covers positive non-power-of-two scales, mixed-sign head weights, extreme
+    scales and a negative scale that must keep the per-head ReLU order (the
+    fast path would produce a finite non-zero result there).
+    """
+    example = _load_example()
+    example.tilelang.disable_cache()
+
+    def check(inputs):
+        actual, expected = _run(example, inputs, 128)
+        _assert_logits(actual, expected)
+        return actual
+
+    inputs = _make_case(2, 128, 4, table_shape=(2, 2), starts=[0, 0], ends=[128, 128])
+    torch.manual_seed(11)
+    inputs["scale_cache"] = torch.rand_like(inputs["scale_cache"]) * 2.9 + 0.1
+    assert torch.isfinite(check(inputs)).all()
+
+    inputs = _make_case(2, 128, 4, table_shape=(2, 2), starts=[0, 0], ends=[128, 128])
+    torch.manual_seed(21)
+    inputs["weights"] = torch.rand_like(inputs["weights"]) - 0.5
+    assert torch.isfinite(check(inputs)).all()
+
+    inputs = _make_case(2, 128, 4, table_shape=(2, 2), starts=[0, 0], ends=[128, 128])
+    torch.manual_seed(13)
+    exponents = torch.empty_like(inputs["scale_cache"]).uniform_(-6.0, 6.0)
+    inputs["scale_cache"] = (2.0**exponents) * 1.1
+    assert torch.isfinite(check(inputs)).all()
+
+    inputs = _make_case(2, 128, 4, table_shape=(2, 2), starts=[0, 0], ends=[128, 128])
+    scale = inputs["scale_cache"].clone()
+    scale[2, :32] = -scale[2, :32]  # block 2 -> row 1 page 0 (AIV 0) takes the fallback
+    inputs["scale_cache"] = scale
+    assert torch.isfinite(check(inputs)).all()
+
+
 def test_glm53_kpool_logits_invalid_page_entry() -> None:
     """An invalid page-table entry for an in-range page must mark that page -inf.
 

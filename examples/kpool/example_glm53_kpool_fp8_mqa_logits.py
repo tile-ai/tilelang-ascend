@@ -6,7 +6,11 @@ cache through ``pool_page_table``, dequantizes the E4M3 bytes with the same
 bit-level scheme the compressor writes, scores the 32 indexer heads
 (``keys @ query^T``), applies the cached per-pool scale, ReLU-gates the head
 scores, weights them and reduces them to one FP32 logit per pool.  Pools
-outside the range or backed by an invalid page emit ``-inf``.
+outside the range or backed by an invalid page emit ``-inf``.  Non-negative
+per-pool scales (the compressor contract) are applied after the 32-head
+reduce, since ``sum_h w_h relu(s x_h) = s * sum_h w_h relu(x_h)`` for
+``s >= 0``; blocks holding any negative (or NaN) scale keep the per-head
+order instead.
 
 Cache contract (Ascend port): the reference consumes FP8 tensors.  Ascend A2/A3
 has no FP8 data path, so this port keeps the very same E4M3 byte patterns in a
@@ -53,7 +57,10 @@ Device-side notes:
     through a 1D alias of the 2D buffer and the reduced logits through a 2D
     alias, which the auto sync pass cannot follow, so both hand-offs (MTE2 ->
     V before the scale broadcast, V -> MTE3 before the logits copies) are
-    issued explicitly with event id 0.
+    issued explicitly with event id 0.  A two-step reduce_min over the staged
+    scales, read back once per block, selects the fast path (scale after the
+    head reduce, head-weight broadcast hoisted out of the batch loop); the
+    general path keeps the per-head scale broadcast for negative/NaN scales.
   - The Cube/Vector exchange runs through explicit ``workspace_keys`` /
     ``workspace_scores`` GM buffers laid out as ``[grid, aiv_pages, 128, *]``
     (two pages per Cube iteration; one producer/consumer copy per iteration
@@ -214,7 +221,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             key_ub = T.alloc_ub((tile_pools, head_dim), "bfloat16")
             w_ub = T.alloc_ub((num_heads,), "float32")
             scores = T.alloc_ub((rows, num_heads), "float32")
-            coeff = T.alloc_ub((rows, num_heads), "float32")  # per-pool scale, then per-head weights
+            coeff = T.alloc_ub((rows, num_heads), "float32")  # head weights (or per-pool scale on the general path)
             scales = T.alloc_ub((aiv_pages, tile_pools), "float32")
             mask_all = T.alloc_ub((aiv_pages, tile_pools), "float32")  # 0 / -inf per pool lane
             scales_b = T.alloc_ub((batch, tile_pools), "float32")
@@ -230,6 +237,8 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             idx_f = T.alloc_ub((rows_pad,), "float32")
             m1 = T.alloc_ub((rows_pad,), "uint8")
             m2 = T.alloc_ub((rows_pad,), "uint8")
+            scales_min_row = T.alloc_ub((aiv_pages, 1), "float32")
+            scales_min = T.alloc_ub((1, 1), "float32")
 
             # E4M3 decode temporaries (one whole 64-pool page).
             dbyte_f = T.alloc_ub((tile_pools, head_dim), "float16")
@@ -329,6 +338,13 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     workspace_keys[cid, jb, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
                 )
 
+            # Non-negative per-pool scales allow the scale multiply after the
+            # 32-head reduce: sum_h w_h relu(s x_h) = s * sum_h w_h relu(x_h).
+            # Detect any negative scale once per block (a NaN also fails the
+            # >= 0 test and takes the general per-head branch).
+            T.reduce_min(scales, scales_min_row, dim=-1)
+            T.reduce_min(scales_min_row, scales_min, dim=0)
+
             # 2. Cube: one 128x32 GEMM per page, two pages per iteration.
             T.copy(query[row, 0:num_heads, 0:head_dim], q_l1)
             for p in T.serial(pairs):
@@ -341,9 +357,13 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                 T.gemm_v0(key_l1_b, q_l1, scores_l0c_b, transpose_B=True, init=True)
                 T.copy(scores_l0c_b, workspace_scores[cid, jb, 0:two_pages, 0:num_heads])
 
-            # 3. Vector: scale, ReLU gate, per-head weights, mask, write; one batch
-            #    of two whole pages (one pair) at a time.
+            # 3. Vector: ReLU gate, per-head weights, head reduce, scale, mask,
+            #    write; one batch of two whole pages (one pair) at a time.
             T.copy(weights[row, 0:num_heads], w_ub)
+            T.tile.broadcast(coeff, w_ub, axis=0)  # per-column constant (head weight)
+            scale_ok = T.alloc_var("float32")
+            with T.Scope("V"):
+                scale_ok = scales_min[0, 0]
             for b in T.serial(batches):
                 T.copy(
                     workspace_scores[cid, 2 * b, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
@@ -359,15 +379,27 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                 T.copy(scales[2 * b + 1 : 2 * b + 2, 0:tile_pools], scales_b[1:2, 0:tile_pools])
                 T.copy(mask_all[2 * b : 2 * b + 1, 0:tile_pools], mask_b[0:1, 0:tile_pools])
                 T.copy(mask_all[2 * b + 1 : 2 * b + 2, 0:tile_pools], mask_b[1:2, 0:tile_pools])
-                T.tile.broadcast(coeff, scales_b1, axis=1)  # per-row constant (pool scale)
-                T.tile.mul(scores, scores, coeff)
-                T.tile.relu(scores, scores)
-                T.tile.broadcast(coeff, w_ub, axis=0)  # per-column constant (head weight)
-                T.tile.mul(scores, scores, coeff)
-                if batches > 1:  # noqa: SIM102 -- compile-time guard around a runtime condition
-                    if b > 0:
-                        T.wait_flag("mte3", "v", 0)
-                T.reduce_sum(scores, logits_v, dim=-1)
+                if scale_ok >= 0.0:
+                    # Fast path: every scale of the block is non-negative, so the
+                    # per-pool scale is applied once after the head reduce.
+                    T.tile.relu(scores, scores)
+                    T.tile.mul(scores, scores, coeff)
+                    if batches > 1:  # noqa: SIM102 -- compile-time guard around a runtime condition
+                        if b > 0:
+                            T.wait_flag("mte3", "v", 0)
+                    T.reduce_sum(scores, logits_v, dim=-1)
+                    T.tile.mul(logits_v, logits_v, scales_b1)
+                else:
+                    # General path: per-head scale before ReLU (negative scales).
+                    T.tile.broadcast(coeff, scales_b1, axis=1)  # per-row constant (pool scale)
+                    T.tile.mul(scores, scores, coeff)
+                    T.tile.relu(scores, scores)
+                    T.tile.broadcast(coeff, w_ub, axis=0)  # per-column constant (head weight)
+                    T.tile.mul(scores, scores, coeff)
+                    if batches > 1:  # noqa: SIM102 -- compile-time guard around a runtime condition
+                        if b > 0:
+                            T.wait_flag("mte3", "v", 0)
+                    T.reduce_sum(scores, logits_v, dim=-1)
 
                 # Overwrite invalid pages with -inf via select (not an additive
                 # -inf mask): a clamped replacement page holding a NaN scale
