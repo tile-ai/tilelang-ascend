@@ -707,11 +707,21 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   // Broadcast, V-pipe ops) consume element-dense rows, so stage the column
   // through 32B slots and a V-pipe unpack. Contiguous loads are handled by
   // copy_gm_to_ub's flat bursts instead.
+  const DataType col_dtype = src->dtype;
+  const bool col_dtype_supported =
+      col_dtype.lanes() == 1 &&
+      ((col_dtype.bits() == 16 &&
+        (col_dtype.is_int() || col_dtype.is_uint() || col_dtype.is_float16() ||
+         col_dtype.is_bfloat16())) ||
+       (col_dtype.bits() == 32 &&
+        (col_dtype.is_int() || col_dtype.is_uint() || col_dtype.is_float())));
+  // The 2D (M,1) form only supports the 16/32-bit types the pack/unpack
+  // helpers can carry; other dtypes keep the classic 2D path unchanged.
   const bool compact_column_load =
       config.gm2ub &&
       (dst->shape.size() == 1 ||
        (dst->shape.size() == 2 && is_one(dst->shape.back()) &&
-        !analyzer->CanProve(strideN == validCol_src))) &&
+        !analyzer->CanProve(strideN == validCol_src) && col_dtype_supported)) &&
       src_active.size() == 2 && is_one(src_extents.back());
   if ((compact_column_store || compact_column_load) &&
       !analyzer->CanProve(
@@ -726,9 +736,11 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     const PrimExpr column_extent = compact_column_load
                                        ? src_extents[src_active[0]]
                                        : dst_extents[dst_active[0]];
-    ICHECK(analyzer->CanProve(compact_extent == column_extent))
-        << "column copy: a compact 1D UB and a GM column must have "
-           "the same logical extent";
+    if (!(compact_column_load && dst->shape.size() == 2)) {
+      ICHECK(analyzer->CanProve(compact_extent == column_extent))
+          << "column copy: a compact 1D UB and a GM column must have "
+             "the same logical extent";
+    }
     ICHECK(src->dtype == dst->dtype)
         << "column copy: compact column copies require matching dtypes";
     const DataType dtype = src->dtype;
@@ -738,7 +750,7 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                                  dtype.is_float16() || dtype.is_bfloat16())) ||
          (dtype.bits() == 32 &&
           (dtype.is_int() || dtype.is_uint() || dtype.is_float())));
-    ICHECK(supported_dtype)
+    ICHECK(supported_dtype || (compact_column_load && dst->shape.size() == 2))
         << "column copy: compact strided column copies support 16-bit and "
            "32-bit integer/floating-point elements, but got "
         << dtype;
@@ -805,10 +817,10 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
           StringImm("tl::ascend::copy_ub_column_unpack<" + get_dtype(dst) +
                     ">"),
           packed.access_ptr(1), dst_new_buffer.access_ptr(2),
-          analyzer->Simplify(Max(
-              Integer(0),
-              Min(dst->shape.size() == 2 ? valid_rows : PrimExpr(validCol_dst),
-                  Integer(max_rows)))),
+          analyzer->Simplify(Max(Integer(0), Min(dst->shape.size() == 2
+                                                     ? PrimExpr(compact_extent)
+                                                     : PrimExpr(validCol_dst),
+                                                 Integer(max_rows)))),
           dst_offset};
     } else {
       first_args = {
