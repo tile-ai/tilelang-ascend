@@ -70,9 +70,9 @@ def _gen_input(dtype, shape):
     return a.npu()
 
 
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-# Functional : 2D axis = 0(src = (1, N)->dst = (M, N))
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+# ---------------------------------------------------------------------------
+# Functional: 2D axis=0 (src=(1,N) -> dst=(M,N))
+# ---------------------------------------------------------------------------
 
 
 def _make_2d_axis0(dtype, M=8, N=64):
@@ -129,10 +129,10 @@ def test_broadcast_2d_axis0(dtype, target):
         torch.testing.assert_close(b, ref, rtol=rtol, atol=atol)
 
 
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-# Functional : 2D axis = 1(src = (M, 1)->dst = (M, N)) with GM - loaded src
-# (issue #1641 : silent wrong results when M >= 2)
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+# ---------------------------------------------------------------------------
+# Functional: 2D axis=1 (src=(M,1) -> dst=(M,N)) with GM-loaded src
+# (issue #1641: silent wrong results when M>=2)
+# ---------------------------------------------------------------------------
 
 
 def _make_2d_axis1(dtype, M=8, N=64):
@@ -163,9 +163,9 @@ def _make_2d_axis1(dtype, M=8, N=64):
 )
 def test_broadcast_2d_axis1_gm_src(dtype, M):
     if dtype == "bfloat16" and M == 1:
-        # M = 1 degenerates to the scalar path, whose bfloat16 form trips a
-        # pre - existing bisheng static assert(Muls bf16); documented in
-        # docs / api_docs / T.tile.broadcast.md.
+        # M=1 degenerates to the scalar path, whose bfloat16 form trips a
+        # pre-existing bisheng static assert (Muls bf16); documented in
+        # docs/api_docs/T.tile.broadcast.md.
         pytest.skip("bfloat16 M=1 scalar broadcast has a pre-existing compile limitation")
     N = 32
     program = _make_2d_axis1(dtype, M, N)
@@ -180,9 +180,9 @@ def test_broadcast_2d_axis1_gm_src(dtype, M):
         torch.testing.assert_close(b.cpu(), ref.cpu(), rtol=0, atol=0)
 
 
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-# Functional : 1D - to - 2D auto - infer(axis = None, src = (N, )->dst = (M, N))
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+# ---------------------------------------------------------------------------
+# Functional: 1D-to-2D auto-infer (axis=None, src=(N,) -> dst=(M,N))
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -216,9 +216,9 @@ def test_broadcast_1d_to_2d_auto_infer(target):
     torch.testing.assert_close(b, ref, rtol=1e-2, atol=1e-2)
 
 
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-# Functional : 1D axis = 0(src = (1, )->dst = (N, ))
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+# ---------------------------------------------------------------------------
+# Functional: 1D axis=0 (src=(1,) -> dst=(N,))
+# ---------------------------------------------------------------------------
 
 
 def test_broadcast_1d_axis0_ascendc():
@@ -245,9 +245,9 @@ def test_broadcast_1d_axis0_ascendc():
     torch.testing.assert_close(b, ref, rtol=1e-2, atol=1e-2)
 
 
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-# Exception boundary : dtype mismatch(default — no LP)
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+# ---------------------------------------------------------------------------
+# Exception boundary: dtype mismatch (default — no LP)
+# ---------------------------------------------------------------------------
 
 
 def test_broadcast_dtype_mismatch_raises():
@@ -270,9 +270,9 @@ def test_broadcast_dtype_mismatch_raises():
         tilelang.compile(main, out_idx=[-1], pass_configs=PASS_CONFIGS, target="ascendc")
 
 
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-# Exception boundary : shape mismatch(default — no LP)
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+# ---------------------------------------------------------------------------
+# Exception boundary: shape mismatch (default — no LP)
+# ---------------------------------------------------------------------------
 
 
 def test_broadcast_shape_mismatch_axis0_raises():
@@ -313,9 +313,9 @@ def test_broadcast_shape_mismatch_axis1_raises():
                     T.copy(dst_ub, B)
 
 
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-# Exception boundary : invalid axis(default — no LP)
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+# ---------------------------------------------------------------------------
+# Exception boundary: invalid axis (default — no LP)
+# ---------------------------------------------------------------------------
 
 
 def test_broadcast_invalid_axis_raises():
@@ -337,9 +337,9 @@ def test_broadcast_invalid_axis_raises():
                     T.copy(dst_ub, B)
 
 
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-# Exception boundary : 1D uninferable(default — no LP)
-# -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+# ---------------------------------------------------------------------------
+# Exception boundary: 1D uninferable (default — no LP)
+# ---------------------------------------------------------------------------
 
 
 def test_broadcast_1d_uninferable_raises():

@@ -512,16 +512,18 @@ copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
   if (maskShapeM == 0 || maskShapeN == 0) {
     return;
   }
-  // Single-element rows (issue #1641): a 2D MTE2 transfer with a sub-32B
-  // blockLen steps its bursts at a compact (blockLen) UB pitch, while the
-  // readers of an (M,1) tile - CANN Broadcast (2D axis=1), packed flat
-  // copy_ub_to_gm bursts and V-pipe ops - all consume one-element rows at
-  // their dense one-element pitch, so the classic slot-stepping 2D form
-  // misplaces rows for M>=2. Route contiguous one-element rows through
-  // flat 1D bursts instead (element-aligned batches at the 16-bit blockLen
-  // limit); strided one-element rows keep the classic 2D form. Each branch
-  // emits only bare DataCopyPad calls - no sibling scalar stores - keeping
-  // the bisheng cross-pipe sync constraint satisfied.
+  // Single-element rows (issue #1641): the classic 2D multi-burst form
+  // steps the UB destination in whole 32B slots, while the readers of an
+  // (M,1) tile - CANN Broadcast (2D axis=1), packed flat copy_ub_to_gm
+  // bursts and V-pipe ops - all consume one-element rows at their dense
+  // one-element pitch. A GM-loaded (M,1) tile therefore lands at slot
+  // offsets the readers never see, producing silently wrong rows for
+  // M>=2. Route contiguous one-element rows through flat 1D bursts
+  // instead, which place them at the dense pitch every reader expects
+  // (element- and 32B-aligned batches at the 16-bit blockLen limit);
+  // strided one-element rows keep the classic 2D form. Each branch emits
+  // only bare DataCopyPad calls - no sibling scalar stores - keeping the
+  // bisheng cross-pipe sync constraint satisfied.
   const bool narrowRows = EleNumToBytes<T>(maskShapeN) < 32 &&
                           maskShapeN == dstN && maskShapeN == 1 &&
                           ElementSizeBits<T>() >= 8;
