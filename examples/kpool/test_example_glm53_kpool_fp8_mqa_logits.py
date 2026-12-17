@@ -59,7 +59,8 @@ def _make_case(
 
     num_page_rows, max_pages = table_shape
     pool_page_table = torch.arange(num_page_rows * max_pages, dtype=torch.int32).reshape(num_page_rows, max_pages)
-    pool_page_table %= num_blocks
+    if num_blocks > 0:
+        pool_page_table %= num_blocks
     if invalid_entry is not None:
         r, c, value = invalid_entry
         pool_page_table[r, c] = value
@@ -197,6 +198,85 @@ def test_glm53_kpool_logits_invalid_page_entry() -> None:
     _assert_logits(actual, expected)
     assert not torch.isfinite(actual[1, 64:128]).any()
     assert torch.isfinite(actual[0]).all()
+
+
+def test_glm53_kpool_logits_invalid_page_variants() -> None:
+    """Invalid page metadata must overwrite -inf, even over a NaN replacement page.
+
+    Covers a too-large entry (clamped to the last page), a negative entry and
+    an invalid page-table row (both clamped to row 0 or the last row); block 0
+    carries a NaN scale so every clamped read that lands on it would leak NaN
+    through an additive -inf mask.
+    """
+    example = _load_example()
+    example.tilelang.disable_cache()
+
+    inputs = _make_case(4, 256, 4, table_shape=(4, 4), starts=[0] * 4, ends=[256] * 4)
+    inputs["pool_page_table"] = torch.tensor(
+        [
+            [1, 2, 99, 1],  # page 2: too-large entry -> clamped to block 3
+            [1, -1, 2, 3],  # page 1: negative entry -> clamped to block 0 (NaN)
+            [0, 1, 2, 3],
+            [0, 1, 2, 3],
+        ],
+        dtype=torch.int32,
+    )
+    inputs["page_table_rows"] = torch.tensor([0, 1, 7, -1], dtype=torch.int32)
+    scale = inputs["scale_cache"].clone()
+    scale[0] = float("nan")
+    inputs["scale_cache"] = scale
+
+    actual = example.glm53_kpool_fp8_mqa_logits(
+        *(t.npu() for t in inputs.values()),
+        max_num_pools=256,
+    ).cpu()
+
+    valid_inputs = dict(inputs)
+    valid_inputs["pool_page_table"] = torch.tensor(
+        [
+            [1, 2, 1, 1],
+            [1, 1, 2, 3],
+            [0, 1, 2, 3],
+            [1, 2, 1, 1],
+        ],
+        dtype=torch.int32,
+    )
+    valid_inputs["page_table_rows"] = torch.tensor([0, 1, 3, 0], dtype=torch.int32)
+    valid_scale = scale.clone()
+    valid_scale[0] = 1.0
+    valid_inputs["scale_cache"] = valid_scale
+    expected = example.glm53_kpool_fp8_mqa_logits_reference(
+        valid_inputs["query"],
+        valid_inputs["k_cache"],
+        valid_inputs["scale_cache"],
+        valid_inputs["weights"],
+        valid_inputs["pool_page_table"],
+        valid_inputs["page_table_rows"],
+        valid_inputs["pool_starts"],
+        valid_inputs["pool_ends"],
+        max_num_pools=256,
+    )
+    expected[0, 128:192] = -torch.inf
+    expected[1, 64:128] = -torch.inf
+    expected[2, :] = -torch.inf
+    expected[3, :] = -torch.inf
+
+    _assert_logits(actual, expected)
+    assert torch.isfinite(actual[0, :128]).all()
+    assert torch.isfinite(actual[1, :64]).all()
+
+
+def test_glm53_kpool_logits_zero_blocks() -> None:
+    """No physical pages: every entry is invalid, so every pool is -inf."""
+    example = _load_example()
+    inputs = _make_case(2, 128, 0, table_shape=(2, 2), starts=[0, 0], ends=[128, 128])
+
+    actual = example.glm53_kpool_fp8_mqa_logits(
+        *(t.npu() for t in inputs.values()),
+        max_num_pools=128,
+    ).cpu()
+    assert actual.shape == (2, 128)
+    assert torch.isinf(actual).all() and (actual < 0).all()
 
 
 def test_glm53_kpool_logits_non_multiple_max_pools() -> None:

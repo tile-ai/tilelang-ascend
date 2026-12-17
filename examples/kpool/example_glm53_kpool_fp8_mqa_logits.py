@@ -17,23 +17,24 @@ scale into ``weights`` exactly like the reference.
 
 One kernel, replacing the reference's host-side ``torch.full(-inf)`` prefill:
 ``..._kernel`` does gather -> E4M3 decode -> ``T.gemm_v0`` -> scale/ReLU/
-weights -> head reduce, then adds the per-lane validity mask (``0`` inside
-the range with a valid page, ``-inf`` otherwise) before the write.  The
-post-processing handles a batch of pages on one ``[batch * 32, 32]`` score
+weights -> head reduce, then overwrites the lanes outside the range or backed
+by an invalid page with ``-inf`` before the write (a select, not an additive
+``-inf`` mask, so a clamped replacement page holding NaN cannot leak).  The
+post-processing handles a batch of pages on one ``[batch * 64, 32]`` score
 tile instead of page by page, so its vector ops are issued once per batch
 and the score copies run back to back.  A page whose table row, tile or
 entry is invalid is marked ``-inf`` while the keys are decoded; a batch that
 is not fully inside ``[pool_start, pool_end)`` additionally evaluates the
-range mask on padded 1D vectors (256 B compare alignment), and fully covered
-batches skip it.
+range mask on 128-lane 1D vectors, and fully covered batches skip it.
 
 Device-side notes:
 
   - One block owns ``pages_per_block`` consecutive 64-pool cache pages of one
     row (default: enough pages to cover the device's AI Cores once per row,
-    capped at 8).  Each of the two AIVs owns ``pages_per_block // 2`` whole
-    pages and decodes them in pairs: page A's copies are issued first and page
-    B's copies are placed in the middle of page A's decode chain, so B's MTE2
+    capped at 8; the host rounds it up to a multiple of 4 and accepts up to
+    16).  Each of the two AIVs owns ``pages_per_block // 2`` whole pages and
+    decodes them in pairs: page A's copies are issued first and page B's
+    copies are placed in the middle of page A's decode chain, so B's MTE2
     runs under the rest of A's decode.  The Cube and the score post-processing
     use the same pair granularity (two key loads / two 128x32 GEMMs / two
     fixpipes / two score copies), which keeps one producer/consumer copy per
@@ -42,13 +43,11 @@ Device-side notes:
     lanes: the normal magnitude is shift / add, the subnormal (fp32, since
     int16 -> bf16 and bf16 arithmetic are unavailable) case is merged with an
     arithmetic-shift mask instead of a compare/select (AscendC Compare/Select
-    only take half/float here), then the sign bits are added: 20 vector ops on
-    whole 64x128 pages (16 KB tiles), replacing the 17-op half-page chain that
-    had to be issued twice per page.  The sign bits are peeled off early so the
-    byte buffer dies before the fp32 subnormal path, and the mantissa uses
-    shift pairs, which keeps the 64-pool tile inside the UB budget.  The
-    decoded keys are bit-identical to the former int32 chain, so the precision
-    contract is unchanged.
+    only take half/float here), then the sign bits are added: 17 tile operations
+    per whole 64x128 page.  The sign bits are peeled off early so the
+    byte buffer dies before the fp32 subnormal path.  For subnormal codes
+    the sign-free byte already equals the mantissa.  The other lanes of
+    this candidate are discarded by the existing mask.
   - The decode loop also stages the per-pool scales of the block and the
     ``-inf`` marks of invalid pages; the post-processing reads the scales
     through a 1D alias of the 2D buffer and the reduced logits through a 2D
@@ -147,18 +146,17 @@ def glm53_kpool_fp8_mqa_logits_kernel(
     One block owns ``pages_per_block`` consecutive 64-pool pages of one row and
     each AIV owns ``aiv_pages = pages_per_block // 2`` whole pages, decoded in
     pairs.  Per pair, page A's key/scale copies are issued first and page B's
-    copies are placed in the middle of page A's 20-op decode chain: the auto
-    sync puts the MTE2 -> V flag right after A's copies (so A's decode only
-    waits for A) and the one for B before B's decode, which lets B's MTE2 run
-    under the second half of A's decode.  The Cube (two 128x128 key loads, two
-    128x32 GEMMs, two fixpipes) and the post-processing (two score copies) use
-    the same pair granularity, so the auto cross-core sync still pairs two
-    producer copies with two consumer copies per workspace per iteration.
+    copies are placed between page A's normal-magnitude assembly and its
+    subnormal candidate: the auto sync puts the MTE2 -> V flag right after A's
+    copies (so A's decode only waits for A) and the one for B before B's decode,
+    which lets B's MTE2 run under the rest of A's decode.  The Cube (two 128x128
+    key loads, two 128x32 GEMMs, two fixpipes) and the post-processing (two
+    score copies) use the same pair granularity, so the auto cross-core sync
+    still pairs two producer copies with two consumer copies per workspace per
+    iteration.
 
-    Decode chain: as in the whole-page build (20 int16 vector ops per 64-pool
-    page, bit-identical to the int32 decode); the sign is peeled off with
-    shift/subtract pairs, the mantissa with shift pairs, and the subnormal
-    magnitude is staged in ``key_ub`` so the 64-pool tile fits the UB budget.
+    The decoder uses 17 tile operations per 64-pool page; it stages the
+    subnormal candidate in ``key_ub`` and uses the original mask and sign logic.
     """
     if page_size != GLM53_PAGE_SIZE:
         raise ValueError(f"GLM-5.3 k-pool requires page_size={GLM53_PAGE_SIZE}, got {page_size}")
@@ -239,7 +237,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             dnos = T.alloc_ub((tile_pools, head_dim), "int16")
             dman = T.alloc_ub((tile_pools, head_dim), "int16")
             dtmp = T.alloc_ub((tile_pools, head_dim), "int16")
-            dman_f = T.alloc_ub((tile_pools, head_dim), "float32")
+            sub_candidate_f = T.alloc_ub((tile_pools, head_dim), "float32")
             key_ub_i16 = T.alloc_ub((tile_pools, head_dim), "int16")  # int16 view of key_ub
             T.reinterpretcast(key_ub_i16, key_ub, "int16_t")
 
@@ -275,11 +273,8 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                 T.copy(k_cache[blk_a, 0:tile_pools, 0:head_dim], key_u8)
                 T.copy(scale_cache[blk_a : blk_a + 1, 0:tile_pools], scales[ja : ja + 1, 0:tile_pools])
 
-                # Page A: E4M3 bytes -> BF16 bits in int16 lanes, 20 vector ops.
-                # Page B's copies are issued in the middle of this chain, so their
-                # MTE2 runs under the second half of page A's decode (the auto sync
-                # places the MTE2 -> V flag after the copy group that precedes the
-                # first consumer, so B is only awaited by page B's decode).
+                # Page A: E4M3 bytes -> BF16 bits in int16 lanes, 17 vector ops.
+                # Prefetch B between the normal and subnormal paths of A.
                 T.tile.cast(dbyte_f, key_u8, "CAST_NONE", tile_elems)
                 T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
                 T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
@@ -288,14 +283,13 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                 T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
                 T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
                 T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                T.tile.bitwise_rshift(dman, dnos, 3)
-                T.tile.bitwise_lshift(dman, dman, 3)
-                T.tile.sub(dman, dnos, dman)
                 T.copy(k_cache[blk_b, 0:tile_pools, 0:head_dim], key_u8_b)
                 T.copy(scale_cache[blk_b : blk_b + 1, 0:tile_pools], scales[jb : jb + 1, 0:tile_pools])
-                T.tile.cast(dman_f, dman, "CAST_NONE", tile_elems)
-                T.tile.mul(dman_f, dman_f, E4M3_SUBNORMAL_SCALE)
-                T.tile.cast(key_ub, dman_f, "CAST_RINT", tile_elems)
+                # For dnos < 8, dnos == (dnos & 7). The mask discards all
+                # other lanes, so extracting the mantissa separately is redundant.
+                T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
                 T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
                 T.tile.bitwise_rshift(dnos, dnos, 15)
                 T.tile.sub(dman, key_ub_i16, dmag)
@@ -318,12 +312,9 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                 T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
                 T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
                 T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                T.tile.bitwise_rshift(dman, dnos, 3)
-                T.tile.bitwise_lshift(dman, dman, 3)
-                T.tile.sub(dman, dnos, dman)
-                T.tile.cast(dman_f, dman, "CAST_NONE", tile_elems)
-                T.tile.mul(dman_f, dman_f, E4M3_SUBNORMAL_SCALE)
-                T.tile.cast(key_ub, dman_f, "CAST_RINT", tile_elems)
+                T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
                 T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
                 T.tile.bitwise_rshift(dnos, dnos, 15)
                 T.tile.sub(dman, key_ub_i16, dmag)
@@ -377,11 +368,11 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         T.wait_flag("mte3", "v", 0)
                 T.reduce_sum(scores, logits_v, dim=-1)
 
-                # The page-invalid marks are added first (the two masks are both
-                # additive -inf, so the order does not matter) and the range mask
-                # is applied afterwards, so the counter mode that the range-mask
-                # compare/select leaves behind cannot affect this add.
-                T.tile.add(logits_v, logits_v, mask_b1)
+                # Overwrite invalid pages with -inf via select (not an additive
+                # -inf mask): a clamped replacement page holding a NaN scale
+                # would otherwise give NaN + (-inf) = NaN.
+                T.tile.compare(m1, mask_b1, T.float32(0), "GE")
+                T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                 base = (tile0 + page0 + 2 * b) * tile_pools
                 if base < st or base + rows > en or base + rows > max_num_pools:
                     # Apply the two range conditions directly to ``logits_v`` with
@@ -519,8 +510,10 @@ def glm53_kpool_fp8_mqa_logits(
     ``[pool_starts[r], pool_ends[r])`` or backed by an invalid page are ``-inf``.
     ``max_num_pools`` is required (the reference derives it with a device
     reduction; this port keeps the host path free of device reads).  The
-    returned tensor is a view of the padded kernel output, so it is contiguous
-    exactly when ``max_num_pools`` is a multiple of the 64-pool tile.
+    returned tensor is a view of the padded kernel output, whose row width is
+    ``ceil(num_tiles / pages_per_block) * pages_per_block * 64``; for
+    ``num_rows > 1`` the view is contiguous only when ``max_num_pools`` equals
+    that padded width (i.e. ``num_tiles`` is a multiple of ``pages_per_block``).
     ``pages_per_block`` batches consecutive 64-pool pages into one kernel block
     (default: enough pages to cover the device's AI Cores once per row).  The
     kernel decodes whole pages in pairs, so the value is rounded up to the next
@@ -541,6 +534,16 @@ def glm53_kpool_fp8_mqa_logits(
     )
     if query.shape[0] == 0 or max_num_pools == 0:
         return torch.empty((query.shape[0], max_num_pools), dtype=torch.float32, device=query.device)
+    if k_cache.shape[0] == 0:
+        # No physical page exists, so every page-table entry is invalid and
+        # every pool maps to -inf; skip the launch (the kernel would otherwise
+        # clamp a page index onto an empty cache).
+        return torch.full(
+            (query.shape[0], max_num_pools),
+            -torch.inf,
+            dtype=torch.float32,
+            device=query.device,
+        )
 
     num_rows = query.shape[0]
     num_tiles = (max_num_pools + POOL_TILE - 1) // POOL_TILE

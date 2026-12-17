@@ -47,8 +47,8 @@ logits[r,p] = sum_h relu( dot(q[r,h,:], decode(k_cache[blk, off, :])) * scale_ca
 | Component | Choice | Reason |
 |-----------|--------|--------|
 | Main kernel | one block owns `pages_per_block` consecutive 64-pool pages of one row; each of the two AIVs owns `pages_per_block // 2` whole pages and decodes them in pairs: page A's copies are issued first, page B's copies in the middle of page A's decode chain, and the Cube / post-processing use the same pair granularity (two 128x128 key loads, two 128x32 GEMMs, two fixpipes, two score copies) | pairs halve the per-page statements and let page B's MTE2 run under page A's decode; the 128x32 GEMM fits the L0 budget (32KB L0A, 16KB L0C) |
-| Page batching | `pages_per_block` defaults to enough pages to cover the device's AI Cores once per row, capped at 8 (the host rounds an odd value up to even) | the 8-pages/block optimum measured on the earlier build still sets the default; the auto cross-core sync now emits one flag pair per two-page iteration, and the flag counter saturates above 16 pages |
-| Validity mask | built in-kernel (0 inside the range with a valid page, -inf otherwise) and added after the head reduce; invalid pages are marked while their keys are decoded, and a batch that is not fully covered by the range evaluates the range mask on 256B-aligned 1D vectors; fully covered batches skip it | removes a separate mask kernel (previously ~25% of device time); the fast path keeps the common full-range case free of mask work |
+| Page batching | `pages_per_block` defaults to enough pages to cover the device's AI Cores once per row, capped at 8; the host rounds it up to a multiple of 4 and accepts up to 16 | the 8-pages/block optimum measured on the earlier build still sets the default; the auto cross-core sync emits one flag pair per two-page iteration, and the flag counter saturates above 16 pages (16 pages are tested and safe) |
+| Validity mask | applied in-kernel after the head reduce by overwriting the invalid lanes with -inf (a select, not an additive mask): invalid pages are marked while their keys are decoded, and a batch that is not fully covered by the range evaluates the range mask on 128-lane 1D vectors; fully covered batches skip the range mask | removes a separate mask kernel (previously ~25% of device time); the fast path keeps the common full-range case free of mask work; the select overwrites a clamped replacement page holding NaN instead of letting NaN + (-inf) leak |
 | CV exchange | explicit `workspace_keys` / `workspace_scores` GM buffers, one producer/consumer pair each; auto cross-core sync | the `threads=2` vid-reduction path mis-splits this kernel's sub-region copies and small compare/broadcast/index ops (confirmed with probes) |
 | FP8 path | `k_cache` uint8 + in-kernel bit-level E4M3 decode | A2/A3 has no FP8 data path; bytes match the reference cache exactly |
 | Host adapter | metadata-only validation (no `.item()`/device reads); padded output + view | keeps the D2H round-trip out of the hot path |
@@ -65,11 +65,13 @@ page table backing every page (the pattern used by the upstream tests).
 | 4 | 32,768 | 256 | 8 | 156.8 | 1.20 |
 | 32 | 32,768 | 2,048 | 8 | 1,150.9 | 1.10 |
 
-All four rows are the current build, which includes the fast-path mask,
-bit-sign decode, int16-lane decode, batched post-processing, whole-page
-ownership and the pair prefetch (§8). The R=2 shape launches only 2 blocks
+All four rows are the pair-prefetch build (`a1f8e48f`), which includes the
+fast-path mask, bit-sign decode, int16-lane decode, batched post-processing,
+whole-page ownership and the pair prefetch (§8); the 17-op decode and select
+mask of the current source are re-measured before merge. The R=2 shape
+launches only 2 blocks
 (2 of 20 AI Cores, 10% occupancy; the host rounds its 1 page/block up to 4)
-and is bound by the launch/prologue, which is why its ns/pool-row is ~43x the
+and is bound by the launch/prologue, which is why its ns/pool-row is ~41x the
 large shapes'. Against the previous build, measured interleaved on the same
 device twice (172.8 / 1,288.3 us and 173.1 / 1,288.2 us), the pair prefetch is
 9.2-9.4% (R=4) and 10.6-10.7% (R=32) faster with bit-identical outputs; against
@@ -123,9 +125,11 @@ serialization.
   block follows (11.02 → 10.07 us). The kernel-only numbers are −9.4%
   (R=4) and −10.7% (R=32), again bit-identical.
 - The kernel is still latency/issue bound, not bandwidth bound: at 156.8 us the
-  effective bandwidth is ~120 MB / 156.8 us ~ 761 GB/s, about 63% of the
-  1.2 TB/s HBM peak (an upper bound: the L2 serves most of the workspace
-  traffic).
+  logical GM traffic (~119 MB read + write, including the workspace round-trip)
+  divided by the time is ~761 GB/s. This is a logical throughput that includes
+  L2 hits, not HBM bandwidth, so it does not set an HBM time floor. The pipe
+  busy times overlap (scalar, vector and MTE run concurrently) and must not be
+  summed into one utilization figure.
 - After the prefetch, MTE2 + MTE3 are 3.74 us (33% of the AIV block);
   vector is 6.35 us (56%) and scalar 8.57 us (75%). One page's MTE2 per pair
   now runs under the other page's decode; MTE3 still does not overlap (a
@@ -135,8 +139,8 @@ serialization.
 - Batching pages is what removed the per-block overhead: at one page per block
   the original kernel takes 543 us; at 8 pages per block the pre-optimization
   build was 330 us and the current build is 156.8 us (graph replay). Larger
-  batches are capped by the cross-core flag counter (16 pages hang, 8 are
-  safe).
+  batches are capped by the cross-core flag counter (more than 16 pages
+  saturate it; 16 pages are tested and safe and 8 is the default).
 
 ### 5.1 Position against the roofline
 
@@ -146,10 +150,10 @@ is about 40 us for R=4 / 32,768: read 14.4 us, cube 3.4 us, vector decode 32.8
 us, post-processing 5.5 us, i.e. vector bound. It excludes the ~100 MB
 workspace round-trip that A2 cannot avoid (Vector cannot write L1, so the
 decoded keys and the scores travel through GM). The current 156.8 us is about
-3.9x that bound, with an effective HBM bandwidth of ~761 GB/s (63% of peak; an
-upper bound, as the L2 serves most of the workspace traffic) and an AIV block
-dominated by the scalar issue pipe (75%) and the vector pipe (56%) rather than
-bandwidth or GEMM. The remaining gap is architectural: the CV exchange through
+3.9x that bound, with a logical GM throughput of ~761 GB/s (includes L2 hits;
+not HBM bandwidth) and an AIV block dominated by the scalar issue pipe (75%)
+and the vector pipe (56%) rather than bandwidth or GEMM (the pipe times overlap,
+so they are reported separately and not summed). The remaining gap is architectural: the CV exchange through
 GM and the per-element vector work are the largest terms. This is not
 roofline-level performance. Directions measured to have no headroom: decode
 double buffering (+7% on device, reverted), removing the per-page
@@ -180,14 +184,17 @@ the current kernel is 1,150.9 us.
 
 ## 7. Accuracy
 
-All tests in `test_example_glm53_kpool_fp8_mqa_logits.py` pass (12/12). The
+All tests in `test_example_glm53_kpool_fp8_mqa_logits.py` pass (14/14). The
 comparison is position-sensitive: the exact `-inf` mask is compared first, then
 the finite logits are checked with `rtol=2^-10`, `atol=2^-16` (the smoke case
 reports max diff 1.953e-3, within tolerance). Metadata (`uint8` bytes, `int32`
 indices) is compared exactly. The cases cover full ranges, partial/empty/
 page-unaligned ranges, invalid page entries, non-multiple `max_num_pools`,
-batched pages (including an odd `pages_per_block` that the host rounds up and
-16 pages per block, i.e. several 2-page post-processing batches), an exhaustive
+batched pages (including `pages_per_block` values that the host rounds up to a
+multiple of 4 and 16 pages per block, i.e. several 2-page post-processing
+batches), invalid page metadata variants (a negative entry, a too-large entry
+and an invalid page-table row) with a NaN scale on the clamped replacement
+page, a zero-physical-page input (all -inf, no launch), an exhaustive
 sweep of every finite E4M3 byte pattern, the empty-input no-launch paths and
 metadata rejection. Test data uses non-negative head
 weights (the gated-indexer regime), where the 32-head sum has no cancellation
@@ -226,8 +233,8 @@ documented tolerance regime.
   512 B logits copy per AIV per batch is issued. The decode loop stages the
   per-pool scales and the `-inf` marks of invalid pages, so the post-processing
   does not read the page table per page. The range mask runs only for a batch
-  that is not fully covered by `[pool_start, pool_end)`, on 64-lane-aligned 1D
-  vectors (whole pages are already aligned, so no padding is needed). The
+  that is not fully covered by `[pool_start, pool_end)`, on 128-lane 1D
+  vectors (two whole pages, so no padding is needed). The
   scales and the reduced logits are read through `reinterpret` aliases that the
   auto sync pass cannot follow, so their hand-offs (MTE2 -> V before the scale
   broadcast, V -> MTE3 before the logits copies) are issued explicitly with
@@ -237,7 +244,8 @@ documented tolerance regime.
   1,288.2 us.
 - Whole-page ownership: each AIV owns `pages_per_block // 2` whole pages
   instead of a 32-pool half of every page. The int16 decode runs once per
-  64x128 page (20 vector ops), the Cube does one 128x32 GEMM per two pages, and
+  64x128 page (20 vector ops at that step; 17 after the decode simplification
+  below), the Cube does one 128x32 GEMM per two pages, and
   the post-processing batches two whole pages (128 lanes). The decode chain
   drops all three constant-mask buffers: the sign is peeled off with
   shift/subtract pairs, the mantissa with shift pairs, and the subnormal
@@ -245,9 +253,10 @@ documented tolerance regime.
   the UB budget. Measured: 211.1 -> 170.4 us (R=4, -19.3%) and
   1,635.1 -> 1,288.2 us (R=32, -21.2%), bit-identical outputs; MTE2 -38.8%,
   MTE3 -58.8%, scalar -15.5%, AIC -17.9% with vector flat.
-- Pair prefetch (current build): each AIV decodes its whole pages in pairs.
+- Pair prefetch: each AIV decodes its whole pages in pairs.
   Page A's key/scale copies are issued first and page B's copies are placed in
-  the middle of page A's 20-op decode chain, so the auto sync puts the
+  the middle of page A's decode chain (between the normal-magnitude assembly
+  and the subnormal candidate), so the auto sync puts the
   MTE2 -> V flag right after A's copies (A's decode only waits for A) and B's
   MTE2 runs under the rest of A's decode. The Cube and the post-processing use
   the same pair granularity, so each workspace still has exactly two
@@ -270,8 +279,22 @@ documented tolerance regime.
   the compare/select and the following repeat-2 add then over-read the
   neighbouring buffers; the whole-page layout happened to absorb that, but the
   pair layout did not (one deterministic NaN case at `pages_per_block = 16`
-  with a partial range). The page-invalid marks are added before the range
-  mask (both add `-inf`, so the order is free).
+  with a partial range). The page-invalid marks are overwritten by a select
+  as well (`compare(mask_b1 >= 0)` + `Select(logits_v, m1, logits_v, -inf)`),
+  so a clamped replacement page holding a NaN scale cannot leak
+  NaN + (-inf) = NaN; the range mask is applied afterwards.
+- Decode chain simplification: the subnormal candidate only needs the
+  sign-free byte itself. For `n < 8` the low three bits are `n`, and the mask
+  `(n - 8) >> 15` discards every other lane (`n >= 8` gives `n * 2^-9`, which is
+  exact in bf16 for `n <= 127`), so the three-op mantissa extraction
+  (`>> 3`, `<< 3`, subtract) is redundant. The chain is now 17 tile ops per
+  page (13 int16, 1 fp16, 3 fp32) and is bit-identical to the 20-op chain for
+  all 254 finite E4M3 codes in the CPU bit model; the three removed ops also
+  move page B's copies three ops earlier in page A's chain.
+- Boundary fixes: `num_blocks == 0` returns an all-`-inf` output without a
+  launch (the kernel would otherwise clamp a page index onto an empty cache);
+  the output-view docstring states the exact contiguity condition
+  (`max_num_pools` equal to the padded width).
 - Decode double buffering via `T.Pipelined`: the earlier redefinition failure
   came from the `T.reinterpretcast` locals inside the pipelined body.  With the
   aliases hoisted out of the loop, a 4-page `T.Pipelined(num_stages=2)` probe

@@ -44,8 +44,8 @@ logits[r,p] = sum_h relu( dot(q[r,h,:], decode(k_cache[blk, off, :])) * scale_ca
 | 组件 | 选择 | 理由 |
 |-----------|--------|--------|
 | 主 kernel | 每个 block 负责一行的 `pages_per_block` 个连续 64-pool 页；两个 AIV 各负责 `pages_per_block // 2` 个**整页**、按页对解码：先发 A 页拷贝，B 页拷贝插在 A 页解码链中段；Cube 与后处理按同样的页对粒度（2 次 128x128 key 读、2 次 128x32 GEMM、2 次 fixpipe、2 次分数拷贝） | 页对把逐页语句再减半，并让 B 页的 MTE2 藏在 A 页解码后面；128x32 GEMM 在 L0 预算内（L0A 32KB、L0C 16KB） |
-| 页批大小 | `pages_per_block` 默认取"每行刚好铺满 AI Core 数"的页数，上限 8（宿主把奇数向上取偶） | 默认 8 来自旧构建的实测最优（优于 1/2/4/16 页）；自动核间同步现在按"每次迭代 2 页"发一对 flag，flag 计数器在 16 页以上会饱和挂死 |
-| 有效性掩码 | kernel 内生成 0 / -inf（范围内且页有效为 0，否则 -inf），归约后相加；无效页在解码时标记，未被 `[pool_start, pool_end)` 完全覆盖的 batch 在按 256B 对齐补齐的 1D 向量上计算范围掩码；完全覆盖的 batch 跳过 | 去掉独立 mask kernel（原占约 25% 设备时间）；fast path 使常见的全区间输入不付掩码开销 |
+| 页批大小 | `pages_per_block` 默认取"每行刚好铺满 AI Core 数"的页数，上限 8；宿主把它向上取到 4 的倍数，最大接受 16 | 默认 8 来自旧构建的实测最优（优于 1/2/4/16 页）；自动核间同步按"每次迭代 2 页"发一对 flag，flag 计数器在超过 16 页时饱和挂死（16 页用例已覆盖，安全） |
+| 有效性掩码 | 归约后在 kernel 内用 Select 把无效 lane 覆盖为 -inf（不是加 -inf 掩码）：无效页在解码时标记，未被 `[pool_start, pool_end)` 完全覆盖的 batch 在 128 lane 的 1D 向量上计算范围掩码；完全覆盖的 batch 跳过范围掩码 | 去掉独立 mask kernel（原占约 25% 设备时间）；fast path 使常见的全区间输入不付掩码开销；Select 直接覆盖被 clamp 的替代页里的 NaN，而不是让 NaN + (-inf) 泄漏 |
 | CV 交互 | 显式 `workspace_keys` / `workspace_scores` GM 缓冲，各一对 producer/consumer；自动核间同步 | `threads=2` 的 vid-reduction 路径会 mis-split 本 kernel 的子区域拷贝与小 compare/broadcast/index（已用 probe 证实） |
 | FP8 路径 | `k_cache` uint8 + kernel 内位级 E4M3 解码 | A2/A3 无 FP8 数据通路；字节与参考 cache 一致 |
 | 宿主适配 | 仅 metadata 校验（无 `.item()`/device 读）；padded 输出 + 视图 | 热路径上不产生 D2H 往返 |
@@ -62,8 +62,9 @@ logits[r,p] = sum_h relu( dot(q[r,h,:], decode(k_cache[blk, off, :])) * scale_ca
 | 4 | 32,768 | 256 | 8 | 156.8 | 1.20 |
 | 32 | 32,768 | 2,048 | 8 | 1,150.9 | 1.10 |
 
-四行都是当前构建，包含 fast-path mask、bit-sign 解码、int16 lane 解码、
-后处理合并、整页方案与页对预取（§8）。R=2 只启动 2 个 block（20 个 AI Core
+四行是页对预取构建（`a1f8e48f`）的实测，包含 fast-path mask、bit-sign 解码、
+int16 lane 解码、后处理合并、整页方案与页对预取（§8）；当前源码的 17 指令
+解码与 Select 掩码在合入前重新复测。R=2 只启动 2 个 block（20 个 AI Core
 中的 2 个，占用率 10%；宿主把它的 1 页/块取整为 4），受 launch/prologue
 支配，所以它的 ns/pool-row 是大 shape 的约 41 倍。相对上一构建（同设备交错
 A/B 两次：172.8 / 1,288.3 us 与 173.1 / 1,288.2 us），页对预取分别快
@@ -109,24 +110,26 @@ Task Duration 是单次带 msprof 串行化的 launch；§4 的图捕获回放�
   而各管道忙时基本不变（vector 6.41 → 6.35、MTE2 2.73 → 2.70、MTE3 1.03 → 1.04、
   scalar 8.63 → 8.57）；AIC block 随之 11.02 → 10.07 us。kernel-only 分别
   −9.4%（R=4）和 −10.7%（R=32），输出逐位一致。
-- kernel 仍然是延迟/发射受限，不是带宽受限：156.8 us 下有效带宽约
-  120 MB / 156.8 us ≈ 761 GB/s，约为 1.2 TB/s HBM 峰值的 63%（这是上限，
-  workspace 流量大部分由 L2 承接）。
+- kernel 仍然是延迟/发射受限，不是带宽受限：156.8 us 下逻辑 GM 流量（含
+  workspace 往返约 119 MB 读写）除以耗时约 761 GB/s。这是含 L2 命中的逻辑
+  吞吐，不是 HBM 带宽，不能据此推出 HBM 时间下限；各管道忙时可重叠
+  （scalar、vector、MTE 并行），不能相加当作单一利用率。
 - 页对预取之后，MTE2 + MTE3 合计 3.74 us（占 AIV block 的 33%）；vector
   为 6.35 us（56%），scalar 8.57 us（75%）。每对页里有一页的 MTE2 藏在
   另一页解码后面；MTE3 仍不重叠（此前双缓冲实测回归 +7%，已回退）。
   Cube 基本空闲（AIC 时间的 3.8%），因为每 2 页才一次 128x32 GEMM，很小。
 - 多页合块是去掉 per-block 开销的关键：同一 kernel 在 1 页/块时 543 us；
-  8 页/块基线 330 us，当前构建 156.8 us（图捕获回放）。再往上受核间 flag
-  计数器限制（16 页会挂死，8 页安全）。
+  8 页/块基线 330 us，页对预取构建 156.8 us（图捕获回放）。再往上受核间 flag
+  计数器限制（超过 16 页会饱和挂死；16 页用例已覆盖且安全，默认 8 页）。
 
 ### 5.1 与 roofline 的距离
 
 本 kernel 的算法自身下限（唯一输入读取、每页一次 64x32x128 GEMM、int16 解码与后处理都取峰值）
 在 R=4 / 32,768 下约为 40 us：读 14.4 us、Cube 3.4 us、向量解码 32.8 us、后处理 5.5 us，属向量受限。
 该下限不含 A2 无法避免的约 100 MB workspace 往返（Vector 不能写 L1，解码后的 key 与分数必须经 GM 交换）。
-当前 156.8 us 约为该下限的 3.9 倍；有效 HBM 带宽约 761 GB/s（峰值的 63%，是上限，workspace 流量大部分由
-L2 承接），AIV block 由 scalar 发射（75%）与 vector（56%）主导，不是带宽或矩阵乘受限。剩余差距来自架构：
+当前 156.8 us 约为该下限的 3.9 倍；逻辑 GM 吞吐约 761 GB/s（含 L2 命中，不是
+HBM 带宽），AIV block 由 scalar 发射（75%）与 vector（56%）主导，不是带宽或
+矩阵乘受限（管道忙时可重叠，分开报告而不相加）。剩余差距来自架构：
 CV 经 GM 交换与逐元素向量工作量是最大的两项。本实现不是 roofline 级高性能。已实测无空间的方向：
 解码双缓冲（真机 +7%，已回退）、消除逐页页表标量读（<2%，已关闭）、去掉逐迭代 `if` 屏障
 （静态 `PIPE_ALL` 19→11，A/B +0.3~1.1%，scalar 不变，已回退——屏障数不是瓶颈）；整页方案的收益来自
@@ -150,12 +153,14 @@ kernel-only 数字为准。R=32 一行仍含上一构建的 1,645.8 us kernel，
 
 ## 7. 精度
 
-`test_example_glm53_kpool_fp8_mqa_logits.py` 全部用例通过（12/12）。比较是
+`test_example_glm53_kpool_fp8_mqa_logits.py` 全部用例通过（14/14）。比较是
 位置敏感的：先严格比较 `-inf` 掩码，再对有限 logits 用 `rtol=2^-10`、
 `atol=2^-16` 校验（冒烟用例 max diff 1.953e-3，容差内）。metadata（`uint8`
 字节、`int32` 索引）按精确比较。用例覆盖全区间、部分/空/非页对齐区间、无效
-页表项、非 64 倍数 `max_num_pools`、多页合块（含被宿主向上取偶的奇数
-`pages_per_block`，以及每 block 16 页即多趟 2 页后处理）、全部有限 E4M3 字节
+页表项、非 64 倍数 `max_num_pools`、多页合块（含被宿主向上取到 4 的倍数的
+`pages_per_block`，以及每 block 16 页即多趟 2 页后处理）、无效页元数据变体
+（负索引、越界正索引、非法页表行）且被 clamp 的替代页含 NaN scale、零物理页
+输入（全 -inf、不 launch）、全部有限 E4M3 字节
 模式的穷举扫描、空输入
 no-launch 路径与负向参数校验。测试数据使用非负头权重（gated indexer 的实际
 形态）：此时 32 头求和没有相消，fp32 容差成立；混合符号权重大数相消会超出该
@@ -187,22 +192,23 @@ no-launch 路径与负向参数校验。测试数据使用非负头权重（gate
   的写 1:1 配对），scale 广播、乘法、ReLU、权重广播、乘法、32 头归约各发
   一次，每个 AIV 每批一次 512 B 的 logits 写回。解码循环顺带暂存每页的
   scale，并给无效页打上 `-inf` 标记，后处理不再逐页读页表。范围掩码只在
-  batch 未被 `[pool_start, pool_end)` 完全覆盖时计算，使用 64 lane 对齐的
-  1D 向量（整页天然对齐，无需补齐）。scale 和归约结果通过 `reinterpret`
+  batch 未被 `[pool_start, pool_end)` 完全覆盖时计算，使用 128 lane 的
+  1D 向量（两个整页，无需补齐）。scale 和归约结果通过 `reinterpret`
   别名读取，自动同步 pass 看不到，因此对应的交接（scale 广播前的
   MTE2 → V、logits 拷贝前的 V → MTE3）用事件 id 0 显式发出；16 页的 block
   分四趟处理，趟间有显式的 MTE3 → V flag。实测（后处理合并这一步）：
   243.1 → 211.7 us（R=4）、1,868.7 → 1,645.8 us（R=32）；整页方案随后降到
   170.4 / 1,288.2 us。
 - 整页方案：每个 AIV 负责 `pages_per_block // 2` 个整页，而不是每页的
-  32-pool 半页。int16 解码每 64x128 整页跑一次（20 条向量指令），Cube 每
+  32-pool 半页。int16 解码每 64x128 整页跑一次（该步为 20 条向量指令，下面
+  的解码简化后为 17 条），Cube 每
   2 页一次 128x32 GEMM，后处理每次 2 个整页（128 lane）。解码链去掉了全部
   3 个常量掩码 buffer：符号位用移位-减法、尾数用两次移位，subnormal 幅度
   暂存进 `key_ub` 本身，使 64-pool 解码仍能装进 UB。实测：211.1 → 170.4 us
   （R=4，−19.3%）、1,635.1 → 1,288.2 us（R=32，−21.2%），输出逐位一致；
   MTE2 −38.8%、MTE3 −58.8%、scalar −15.5%、AIC −17.9%，vector 持平。
-- 页对预取（当前构建）：每个 AIV 按页对解码。先发 A 页的 key/scale 拷贝，
-  B 页拷贝插在 A 页 20 条解码链的中段——auto sync 因此把 MTE2 → V flag 放在
+- 页对预取：每个 AIV 按页对解码。先发 A 页的 key/scale 拷贝，
+  B 页拷贝插在 A 页解码链的中段（正规幅度拼接与次正规候选之间）——auto sync 因此把 MTE2 → V flag 放在
   A 的拷贝之后（A 的解码只等 A），B 的 MTE2 在 A 解码后半段运行。Cube 与
   后处理用同样的页对粒度，每个 workspace 仍是每次迭代 2 个 producer/consumer
   拷贝。宿主把 `pages_per_block` 向上取到 4 的倍数，保证页对对称。实测：
@@ -217,8 +223,19 @@ no-launch 路径与负向参数校验。测试数据使用非负头权重（gate
 - 范围掩码改为两次就地 `Select(logits_v, m1, logits_v, -inf)`，不再用加法
   掩码 buffer：旧的加法形式在 compare/select 后把向量单元留在 count 模式，
   紧随的 repeat-2 add 会越界读写相邻 buffer；整页构建的布局恰好无害，页对
-  构建的布局不再无害（ppb=16 + 部分区间时出现确定性 NaN）。页无效掩码的
-  add 移到范围掩码之前（两者都是加 -inf，顺序无关）。
+  构建的布局不再无害（ppb=16 + 部分区间时出现确定性 NaN）。页无效掩码也改为
+  Select 覆盖（`compare(mask_b1 >= 0)` + `Select(logits_v, m1, logits_v, -inf)`），
+  被 clamp 的替代页含 NaN scale 时不会泄漏 NaN + (-inf) = NaN；范围掩码在其后
+  应用。
+- 解码链简化：次正规候选直接用去符号字节。`n < 8` 时低 3 位就是 `n`，掩码
+  `(n - 8) >> 15` 丢弃其他 lane（`n >= 8` 时候选为 `n * 2^-9`，对 `n <= 127`
+  在 bf16 中精确），因此取尾数的 3 条指令（`>> 3`、`<< 3`、相减）是冗余的。
+  解码链为 17 条 tile 指令/页（13 条 int16、1 条 fp16、3 条 fp32），CPU 位级
+  模型对 254 个有限 E4M3 码与 20 指令链逐位一致；少掉的 3 条指令也让 B 页
+  拷贝在 A 页链中提前 3 条发出。
+- 边界修复：`num_blocks == 0` 时宿主直接返回全 `-inf`（不 launch，避免 kernel
+  把页索引 clamp 到空 cache）；输出视图的 docstring 写明准确的连续性条件
+  （`max_num_pools` 等于 padded 宽度）。
 - `T.Pipelined` 解码双缓冲：此前的 redefinition 失败来自流水循环体内的
   `T.reinterpretcast` 局部声明。把别名提到循环外后，4 页
   `T.Pipelined(num_stages=2)` 探针已能编译并在真机逐位正确。但集成进 kernel
