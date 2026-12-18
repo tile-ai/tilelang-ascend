@@ -39,6 +39,45 @@ def make_str_cont(M, W, dtype):
     return main
 
 
+def make_str_str(M, W, dtype):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, W), dtype),
+        B: T.Tensor((M, W), dtype),
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((M, 1), dtype)
+            if vid == 0:
+                T.copy(A[:, 0:1], ub)
+                T.copy(ub, B[:, 0:1])
+
+    return main
+
+
+def make_cont_str(M, W, dtype):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, 1), dtype),
+        B: T.Tensor((M, W), dtype),
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((M, 1), dtype)
+            if vid == 0:
+                T.copy(A, ub)
+                T.copy(ub, B[:, 0:1])
+
+    return main
+
+
+def _run_explicit(program, src_t, out_shape, dtype):
+    kernel = tilelang.compile(program, target="ascendc", pass_configs=PASS_CONFIGS)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    out = torch.full(out_shape, -7.0, dtype=getattr(torch, dtype), device="npu")
+    kernel(src_t.npu(), out)
+    torch.npu.synchronize()
+    return out.cpu()
+
+
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -47,13 +86,60 @@ def make_str_cont(M, W, dtype):
     ],
 )
 def test_narrow_strided_io_column(dtype):
-    """The new colunm-pack staging of a strided single-column load must
-    compile for the supported 16/32-bit types (regression pin). The numeric
-    result of the strided store stays at the upstream baseline behaviour
-    and is asserted by the strided_copy suite."""
+    """Strided column load -> contiguous store: the (M,1) tile stages
+    through the column pack and the contiguous readback returns the column
+    bit-exactly (the 736293b8 baseline returned the wrong column). The
+    output is explicitly pre-filled and checked as the same tensor."""
     M, W = 32, 64
-    program = make_str_cont(M, W, dtype)
-    tilelang.compile(program, out_idx=[-1], pass_configs=PASS_CONFIGS, target="ascendc")
+    torch_dtype = getattr(torch, dtype)
+    values = ((torch.arange(M, dtype=torch.float32) % 251) - 113).to(torch_dtype)
+    src = torch.full((M, W), -7.0, dtype=torch_dtype)
+    src[:, 0] = values
+    actual = _run_explicit(make_str_cont(M, W, dtype), src, (M, 1), dtype)
+    torch.testing.assert_close(actual[:, 0], values, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_strided_str_sentinel(dtype):
+    """Strided column load -> strided column store: the target column is
+    written bit-exactly and every sentinel column keeps its pre-filled
+    value."""
+    M, W = 32, 64
+    torch_dtype = getattr(torch, dtype)
+    values = ((torch.arange(M, dtype=torch.float32) % 251) - 113).to(torch_dtype)
+    src = torch.full((M, W), -7.0, dtype=torch_dtype)
+    src[:, 0] = values
+    actual = _run_explicit(make_str_str(M, W, dtype), src, (M, W), dtype)
+    expected = torch.full((M, W), -7.0, dtype=torch_dtype)
+    expected[:, 0] = values
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_contiguous_str_sentinel(dtype):
+    """Contiguous (M,1) load -> strided store: the target column is
+    written bit-exactly and every sentinel column keeps its pre-filled
+    value."""
+    M, W = 32, 64
+    torch_dtype = getattr(torch, dtype)
+    values = ((torch.arange(M, dtype=torch.float32) % 251) - 113).to(torch_dtype)
+    src = values.reshape(M, 1)
+    actual = _run_explicit(make_cont_str(M, W, dtype), src, (M, W), dtype)
+    expected = torch.full((M, W), -7.0, dtype=torch_dtype)
+    expected[:, 0] = values
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def make_8bit_str_str(M, W, dtype):

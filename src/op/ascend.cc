@@ -717,11 +717,16 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
         (col_dtype.is_int() || col_dtype.is_uint() || col_dtype.is_float())));
   // The 2D (M,1) form only supports the 16/32-bit types the pack/unpack
   // helpers can carry; other dtypes keep the classic 2D path unchanged.
+  const auto *dst2_rows =
+      dst->shape.size() == 2 ? dst->shape[0].as<IntImmNode>() : nullptr;
   const bool compact_column_load =
       config.gm2ub &&
       (dst->shape.size() == 1 ||
        (dst->shape.size() == 2 && is_one(dst->shape.back()) &&
-        !analyzer->CanProve(strideN == validCol_src) && col_dtype_supported)) &&
+        !analyzer->CanProve(strideN == validCol_src) && col_dtype_supported &&
+        dst2_rows != nullptr && dst2_rows->value > 1 &&
+        dst2_rows->value <= 4095 &&
+        analyzer->CanProve(validRow_src == dst_extents[0]))) &&
       src_active.size() == 2 && is_one(src_extents.back());
   if ((compact_column_store || compact_column_load) &&
       !analyzer->CanProve(
@@ -785,7 +790,8 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                    Integer(0))));
     if (compact_column_load && dst->shape.size() == 2) {
       // The (M,1) dst rows are the source column's rows, not the column
-      // extent of the dst (which is 1).
+      // extent of the dst (which is 1); the full-row gate makes this equal
+      // to the target extent.
       valid_rows = analyzer->Simplify(
           Max(Integer(0),
               Select(valid_cols > Integer(0),
@@ -874,16 +880,14 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     const bool packable_dtype =
         dtype.lanes() == 1 && (dtype.bits() == 16 || dtype.bits() == 32);
     const int64_t row_elements = 256 / dtype.bits();
-    PrimExpr src_rows = Integer(1);
-    for (size_t i = 0; i + 1 < src->shape.size(); ++i) {
-      src_rows = src_rows * src->shape[i];
-    }
-    // Hold the simplified expression alive while the pointer into it is in
-    // use (reading a raw node pointer out of a temporary PrimExpr is UB).
-    PrimExpr src_rows_simplified = analyzer->Simplify(src_rows);
-    const auto *capacity = src_rows_simplified.as<IntImmNode>();
-    const bool packable_capacity =
-        capacity && capacity->value > 0 && capacity->value <= 4095;
+    // Size the scratch by the provable row bound of the copied region, not
+    // by the whole source buffer: a 32-row slice of a (4096,1) tile must
+    // still stage through the pack (the whole-buffer capacity would skip
+    // it and route the compact rows through the slot-stepping classic
+    // form).
+    const auto extent_bound = analyzer->const_int_bound(validRow_dst);
+    const int64_t region_rows = std::max<int64_t>(1, extent_bound->max_value);
+    const bool packable_capacity = region_rows > 0 && region_rows <= 4095;
     // Stage only when the store is definitely strided (a provably-unequal
     // stride can never take the packed flat form) or a folded >2D copy
     // (its DMA rows are 32B slots): a provably-equal stride keeps the
@@ -894,12 +898,12 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
         fold_copy || analyzer->CanProve(strideN != validCol_dst);
     if (definitely_strided && packable_dtype && packable_capacity) {
       Buffer packed =
-          decl_buffer({Integer(capacity->value), Integer(row_elements)}, dtype,
+          decl_buffer({Integer(region_rows), Integer(row_elements)}, dtype,
                       T.FreshBufferName("copy_narrow_rows_ub"), "shared.ub");
       PrimExpr valid_rows = analyzer->Simplify(
           Max(Integer(0),
               Select(validCol_dst > Integer(0),
-                     Min(validRow_dst, Integer(capacity->value)), Integer(0))));
+                     Min(validRow_dst, Integer(region_rows)), Integer(0))));
       auto sync_all = []() {
         return Evaluate(Call(DataType::Handle(), ascend_pipe_barrier(),
                              {StringImm("ALL")}));
@@ -911,14 +915,13 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                                     get_dtype(src) + ">"),
                           src_ptr, packed.access_ptr(2), valid_rows})),
            sync_all(),
-           Evaluate(
-               Call(DataType::Handle(), builtin::call_extern(),
-                    {StringImm("tl::ascend::copy_ub_to_gm<" + get_dtype(src) +
-                               ", " + std::to_string(row_elements) + ", " +
-                               std::to_string(capacity->value) + ">"),
-                     packed.access_ptr(1), dst_ptr, strideN, valid_rows,
-                     validCol_dst, Integer(capacity->value),
-                     Integer(row_elements)})),
+           Evaluate(Call(
+               DataType::Handle(), builtin::call_extern(),
+               {StringImm("tl::ascend::copy_ub_to_gm<" + get_dtype(src) + ", " +
+                          std::to_string(row_elements) + ", " +
+                          std::to_string(region_rows) + ">"),
+                packed.access_ptr(1), dst_ptr, strideN, valid_rows,
+                validCol_dst, Integer(region_rows), Integer(row_elements)})),
            sync_all()});
       return Allocate(packed->data, packed->dtype, packed->shape, const_true(),
                       body);
