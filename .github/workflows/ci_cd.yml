@@ -223,6 +223,7 @@ jobs:
           fi
 
           for file in $changed_files; do
+            [[ "$file" == "ci/operator_test_manifest.yaml" ]] && continue
             # 排除 .agents 目录（skill 配置，无需测试）
             if [[ "$file" =~ ^\.agents/ ]]; then
               echo "Agents skill file: $file - will skip"
