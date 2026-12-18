@@ -300,3 +300,6 @@ mappings:
 
   # examples_experiment/seer_attention
   examples_experiment/seer_attention/block_sparse_attn.py: examples_experiment/seer_attention/test_block_sparse_attn.py
+
+  # examples/flash_kda
+  examples/flash_kda/flash_kda.py: examples/flash_kda/test_flash_kda.py
