@@ -290,32 +290,50 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             coeff_b = T.decl_buffer((rows, num_heads), "float32", data=dnos.data, scope="shared.ub")
 
             # Per-row metadata: one scalar GM read each for the whole block.
+            r0 = T.alloc_var("int32")
+            r0 = row0
+            r1 = T.alloc_var("int32")
+            r1 = row1
             tr = T.alloc_var("int32")
-            tr = page_table_rows[row0]
+            tr = page_table_rows[r0]
+            tr_c = T.alloc_var("int32")
             tr_c = T.max(T.min(tr, num_page_rows - 1), 0)
             tr1 = T.alloc_var("int32")
-            tr1 = page_table_rows[row1]
+            tr1 = page_table_rows[r1]
+            tr1_c = T.alloc_var("int32")
             tr1_c = T.max(T.min(tr1, num_page_rows - 1), 0)
             st = T.alloc_var("int32")
-            st = pool_starts[row0]
+            st = pool_starts[r0]
             en = T.alloc_var("int32")
-            en = pool_ends[row0]
+            en = pool_ends[r0]
             st1 = T.alloc_var("int32")
-            st1 = pool_starts[row1]
+            st1 = pool_starts[r1]
             en1 = T.alloc_var("int32")
-            en1 = pool_ends[row1]
+            en1 = pool_ends[r1]
             shared = T.alloc_var("int32")
             shared = T.if_then_else(tr == tr1, 1, 0)
-
+            hi = T.alloc_var("int32")
             hi = T.min(en, max_num_pools)
+            hi1 = T.alloc_var("int32")
             hi1 = T.min(en1, max_num_pools)
-            inactive0 = (
-                tr < 0 or tr >= num_page_rows or st >= hi or tile0 * tile_pools >= hi or (tile0 + pages_per_block) * tile_pools <= st
+            act0 = T.alloc_var("int32")
+            act0 = T.if_then_else(
+                tr >= 0 and tr < num_page_rows and st < hi and tile0 * tile_pools < hi and (tile0 + pages_per_block) * tile_pools > st,
+                1,
+                0,
             )
-            inactive1 = (
-                tr1 < 0 or tr1 >= num_page_rows or st1 >= hi1 or tile0 * tile_pools >= hi1 or (tile0 + pages_per_block) * tile_pools <= st1
+            act1 = T.alloc_var("int32")
+            act1 = T.if_then_else(
+                tr1 >= 0
+                and tr1 < num_page_rows
+                and st1 < hi1
+                and tile0 * tile_pools < hi1
+                and (tile0 + pages_per_block) * tile_pools > st1,
+                1,
+                0,
             )
-            if inactive0 and inactive1:
+            swp = T.alloc_var("int32")
+            if act0 == 0 and act1 == 0:
                 # Neither row has an active pool in this block: every lane of both
                 # rows is -inf, written without decode, GEMM or post-processing.
                 T.tile.fill(logits_v, -T.infinity("float32"))
@@ -325,7 +343,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(
                         logits_v2d,
                         logits[
-                            row0 : row0 + 1,
+                            r0 : r0 + 1,
                             (tile0 + page0 + 2 * b) * tile_pools : (tile0 + page0 + 2 * b + 2) * tile_pools,
                         ],
                     )
@@ -333,11 +351,34 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(
                         logits_v2d,
                         logits[
-                            row1 : row1 + 1,
+                            r1 : r1 + 1,
                             (tile0 + page0 + 2 * b) * tile_pools : (tile0 + page0 + 2 * b + 2) * tile_pools,
                         ],
                     )
             else:
+                if act0 == 0:
+                    # Only row 1 is active in this block: swap the row roles so the
+                    # active row takes the primary decode path and the inactive
+                    # sibling's decode, GEMM and post-processing are skipped.
+                    swp = r0
+                    r0 = r1
+                    r1 = swp
+                    swp = tr
+                    tr = tr1
+                    tr1 = swp
+                    swp = tr_c
+                    tr_c = tr1_c
+                    tr1_c = swp
+                    swp = st
+                    st = st1
+                    st1 = swp
+                    swp = en
+                    en = en1
+                    en1 = swp
+                    swp = hi
+                    hi = hi1
+                    hi1 = swp
+                    act1 = 0
                 # 1. Decode row0's pages (slot 0) and, when the rows use different
                 #    page-table rows, row1's pages (slot 1).
                 T.tile.fill(mask_all, 0.0)
@@ -416,73 +457,74 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         workspace_keys[cid, jb, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
                     )
 
-                    if shared == 0:
-                        entry1_a = pool_page_table[tr1_c, page_c_a]
-                        blk1_a = T.max(T.min(entry1_a, num_blocks - 1), 0)
-                        entry1_b = pool_page_table[tr1_c, page_c_b]
-                        blk1_b = T.max(T.min(entry1_b, num_blocks - 1), 0)
-                        if tr1 < 0 or tr1 >= num_page_rows or tile_a >= max_pages or entry1_a < 0 or entry1_a >= num_blocks:
-                            T.tile.fill(mask_all1[ja : ja + 1, 0:tile_pools], -T.infinity("float32"))
-                        if tr1 < 0 or tr1 >= num_page_rows or tile_b >= max_pages or entry1_b < 0 or entry1_b >= num_blocks:
-                            T.tile.fill(mask_all1[jb : jb + 1, 0:tile_pools], -T.infinity("float32"))
+                    if act1 == 1:  # noqa: SIM102 - mirrors the Cube-side nesting for flag pairing
+                        if shared == 0:
+                            entry1_a = pool_page_table[tr1_c, page_c_a]
+                            blk1_a = T.max(T.min(entry1_a, num_blocks - 1), 0)
+                            entry1_b = pool_page_table[tr1_c, page_c_b]
+                            blk1_b = T.max(T.min(entry1_b, num_blocks - 1), 0)
+                            if tr1 < 0 or tr1 >= num_page_rows or tile_a >= max_pages or entry1_a < 0 or entry1_a >= num_blocks:
+                                T.tile.fill(mask_all1[ja : ja + 1, 0:tile_pools], -T.infinity("float32"))
+                            if tr1 < 0 or tr1 >= num_page_rows or tile_b >= max_pages or entry1_b < 0 or entry1_b >= num_blocks:
+                                T.tile.fill(mask_all1[jb : jb + 1, 0:tile_pools], -T.infinity("float32"))
 
-                        T.copy(k_cache[blk1_a, 0:tile_pools, 0:head_dim], key_u8)
-                        T.copy(scale_cache[blk1_a : blk1_a + 1, 0:tile_pools], scales1[ja : ja + 1, 0:tile_pools])
+                            T.copy(k_cache[blk1_a, 0:tile_pools, 0:head_dim], key_u8)
+                            T.copy(scale_cache[blk1_a : blk1_a + 1, 0:tile_pools], scales1[ja : ja + 1, 0:tile_pools])
 
-                        # Page A: E4M3 bytes -> BF16 bits in int16 lanes, 17 vector ops.
-                        # Prefetch B between the normal and subnormal paths of A.
-                        T.tile.cast(dbyte_f, key_u8, "CAST_NONE", tile_elems)
-                        T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
-                        T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
-                        T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
-                        T.tile.sub(dnos, dbyte, dtmp)
-                        T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
-                        T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
-                        T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                        T.copy(k_cache[blk1_b, 0:tile_pools, 0:head_dim], key_u8_b)
-                        T.copy(scale_cache[blk1_b : blk1_b + 1, 0:tile_pools], scales1[jb : jb + 1, 0:tile_pools])
-                        # For dnos < 8, dnos == (dnos & 7). The mask discards all
-                        # other lanes, so extracting the mantissa separately is redundant.
-                        T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
-                        T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                        T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
-                        T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
-                        T.tile.bitwise_rshift(dnos, dnos, 15)
-                        T.tile.sub(dbyte, key_ub_i16, dmag)
-                        T.tile.bitwise_and(dbyte, dbyte, dnos)
-                        T.tile.add(dmag, dmag, dbyte)
-                        T.tile.add(key_ub_i16, dtmp, dmag)
-                        T.set_flag("v", "mte3", 0)
-                        T.wait_flag("v", "mte3", 0)
-                        T.copy(
-                            key_ub,
-                            workspace_keys[cid, aiv_pages + ja, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
-                        )
+                            # Page A: E4M3 bytes -> BF16 bits in int16 lanes, 17 vector ops.
+                            # Prefetch B between the normal and subnormal paths of A.
+                            T.tile.cast(dbyte_f, key_u8, "CAST_NONE", tile_elems)
+                            T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
+                            T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
+                            T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
+                            T.tile.sub(dnos, dbyte, dtmp)
+                            T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
+                            T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
+                            T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
+                            T.copy(k_cache[blk1_b, 0:tile_pools, 0:head_dim], key_u8_b)
+                            T.copy(scale_cache[blk1_b : blk1_b + 1, 0:tile_pools], scales1[jb : jb + 1, 0:tile_pools])
+                            # For dnos < 8, dnos == (dnos & 7). The mask discards all
+                            # other lanes, so extracting the mantissa separately is redundant.
+                            T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                            T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                            T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                            T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
+                            T.tile.bitwise_rshift(dnos, dnos, 15)
+                            T.tile.sub(dbyte, key_ub_i16, dmag)
+                            T.tile.bitwise_and(dbyte, dbyte, dnos)
+                            T.tile.add(dmag, dmag, dbyte)
+                            T.tile.add(key_ub_i16, dtmp, dmag)
+                            T.set_flag("v", "mte3", 0)
+                            T.wait_flag("v", "mte3", 0)
+                            T.copy(
+                                key_ub,
+                                workspace_keys[cid, aiv_pages + ja, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
+                            )
 
-                        # Page B: the copies above are already in flight.
-                        T.tile.cast(dbyte_f, key_u8_b, "CAST_NONE", tile_elems)
-                        T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
-                        T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
-                        T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
-                        T.tile.sub(dnos, dbyte, dtmp)
-                        T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
-                        T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
-                        T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                        T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
-                        T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                        T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
-                        T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
-                        T.tile.bitwise_rshift(dnos, dnos, 15)
-                        T.tile.sub(dbyte, key_ub_i16, dmag)
-                        T.tile.bitwise_and(dbyte, dbyte, dnos)
-                        T.tile.add(dmag, dmag, dbyte)
-                        T.tile.add(key_ub_i16, dtmp, dmag)
-                        T.set_flag("v", "mte3", 0)
-                        T.wait_flag("v", "mte3", 0)
-                        T.copy(
-                            key_ub,
-                            workspace_keys[cid, aiv_pages + jb, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
-                        )
+                            # Page B: the copies above are already in flight.
+                            T.tile.cast(dbyte_f, key_u8_b, "CAST_NONE", tile_elems)
+                            T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
+                            T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
+                            T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
+                            T.tile.sub(dnos, dbyte, dtmp)
+                            T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
+                            T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
+                            T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
+                            T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                            T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                            T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                            T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
+                            T.tile.bitwise_rshift(dnos, dnos, 15)
+                            T.tile.sub(dbyte, key_ub_i16, dmag)
+                            T.tile.bitwise_and(dbyte, dbyte, dnos)
+                            T.tile.add(dmag, dmag, dbyte)
+                            T.tile.add(key_ub_i16, dtmp, dmag)
+                            T.set_flag("v", "mte3", 0)
+                            T.wait_flag("v", "mte3", 0)
+                            T.copy(
+                                key_ub,
+                                workspace_keys[cid, aiv_pages + jb, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
+                            )
 
                 if shared != 0:
                     # Row 1 shares row 0's physical pages: reuse its staged scales
@@ -504,8 +546,8 @@ def glm53_kpool_fp8_mqa_logits_kernel(
 
                 # 2. Cube: two 128x32 GEMMs per page pair per row; row 1 reuses the
                 #    loaded keys when it shares row 0's page table row.
-                T.copy(query[row0, 0:num_heads, 0:head_dim], q_l1)
-                T.copy(query[row1, 0:num_heads, 0:head_dim], q_l1_b)
+                T.copy(query[r0, 0:num_heads, 0:head_dim], q_l1)
+                T.copy(query[r1, 0:num_heads, 0:head_dim], q_l1_b)
                 for p in T.serial(pairs):
                     ja = 2 * p
                     jb = 2 * p + 1
@@ -515,18 +557,19 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(scores_l0c, workspace_scores[cid, ja, 0:two_pages, 0:num_heads])
                     T.gemm_v0(key_l1_b, q_l1, scores_l0c_b, transpose_B=True, init=True)
                     T.copy(scores_l0c_b, workspace_scores[cid, jb, 0:two_pages, 0:num_heads])
-                    if shared == 0:
-                        T.copy(workspace_keys[cid, aiv_pages + ja, 0:two_pages, 0:head_dim], key_l1)
-                        T.copy(workspace_keys[cid, aiv_pages + jb, 0:two_pages, 0:head_dim], key_l1_b)
-                    T.gemm_v0(key_l1, q_l1_b, scores_l0c_1, transpose_B=True, init=True)
-                    T.copy(scores_l0c_1, workspace_scores[cid, aiv_pages + ja, 0:two_pages, 0:num_heads])
-                    T.gemm_v0(key_l1_b, q_l1_b, scores_l0c_b1, transpose_B=True, init=True)
-                    T.copy(scores_l0c_b1, workspace_scores[cid, aiv_pages + jb, 0:two_pages, 0:num_heads])
+                    if act1 == 1:
+                        if shared == 0:
+                            T.copy(workspace_keys[cid, aiv_pages + ja, 0:two_pages, 0:head_dim], key_l1)
+                            T.copy(workspace_keys[cid, aiv_pages + jb, 0:two_pages, 0:head_dim], key_l1_b)
+                        T.gemm_v0(key_l1, q_l1_b, scores_l0c_1, transpose_B=True, init=True)
+                        T.copy(scores_l0c_1, workspace_scores[cid, aiv_pages + ja, 0:two_pages, 0:num_heads])
+                        T.gemm_v0(key_l1_b, q_l1_b, scores_l0c_b1, transpose_B=True, init=True)
+                        T.copy(scores_l0c_b1, workspace_scores[cid, aiv_pages + jb, 0:two_pages, 0:num_heads])
 
                 # 3. Vector: per batch, row0 then row1 (ReLU gate, head weights,
                 #    32-head reduce, per-pool scale, masks, write).
-                T.copy(weights[row0, 0:num_heads], w_ub)
-                T.copy(weights[row1, 0:num_heads], w_ub_b)
+                T.copy(weights[r0, 0:num_heads], w_ub)
+                T.copy(weights[r1, 0:num_heads], w_ub_b)
                 T.tile.broadcast(coeff, w_ub, axis=0)
                 T.tile.broadcast(coeff_b, w_ub_b, axis=0)
                 for b in T.serial(batches):
@@ -576,52 +619,63 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
-                    T.copy(logits_v2d, logits[row0 : row0 + 1, base : base + rows])
+                    T.copy(logits_v2d, logits[r0 : r0 + 1, base : base + rows])
                     T.set_flag("mte3", "v", 0)
                     # ---- row 1 ----
-                    T.copy(
-                        workspace_scores[cid, aiv_pages + 2 * b, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
-                        scores[0:tile_pools, 0:num_heads],
-                    )
-                    T.copy(
-                        workspace_scores[cid, aiv_pages + 2 * b + 1, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
-                        scores[tile_pools:rows, 0:num_heads],
-                    )
-                    T.set_flag("mte2", "v", 0)
-                    T.wait_flag("mte2", "v", 0)
-                    T.copy(scales1[2 * b : 2 * b + 1, 0:tile_pools], scales_b[0:1, 0:tile_pools])
-                    T.copy(scales1[2 * b + 1 : 2 * b + 2, 0:tile_pools], scales_b[1:2, 0:tile_pools])
-                    T.copy(mask_all1[2 * b : 2 * b + 1, 0:tile_pools], mask_b[0:1, 0:tile_pools])
-                    T.copy(mask_all1[2 * b + 1 : 2 * b + 2, 0:tile_pools], mask_b[1:2, 0:tile_pools])
-                    if scale_ok1 >= 0.0:
-                        T.tile.relu(scores, scores)
-                        T.tile.mul(scores, scores, coeff_b)
-                        T.wait_flag("mte3", "v", 0)
-                        T.reduce_sum(scores, logits_v, dim=-1)
-                        T.tile.mul(logits_v, logits_v, scales_b1)
-                    else:
-                        T.tile.broadcast(coeff_b, scales_b1, axis=1)
-                        T.tile.mul(scores, scores, coeff_b)
-                        T.tile.relu(scores, scores)
-                        T.tile.broadcast(coeff_b, w_ub_b, axis=0)
-                        T.tile.mul(scores, scores, coeff_b)
-                        T.wait_flag("mte3", "v", 0)
-                        T.reduce_sum(scores, logits_v, dim=-1)
-                    T.tile.compare(m1, mask_b1, T.float32(0), "GE")
-                    T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
-                    if base < st1 or base + rows > en1 or base + rows > max_num_pools:
-                        T.tile.createvecindex(idx, 0)
-                        T.tile.add(idx, idx, T.int32(base))
-                        T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
-                        T.tile.compare(m1, idx_f, T.float32(st1), "GE")
-                        T.tile.compare(m2, idx_f, T.float32(T.min(en1, max_num_pools)), "LT")
+                    if act1 == 1:
+                        T.copy(
+                            workspace_scores[cid, aiv_pages + 2 * b, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
+                            scores[0:tile_pools, 0:num_heads],
+                        )
+                        T.copy(
+                            workspace_scores[cid, aiv_pages + 2 * b + 1, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
+                            scores[tile_pools:rows, 0:num_heads],
+                        )
+                        T.set_flag("mte2", "v", 0)
+                        T.wait_flag("mte2", "v", 0)
+                        T.copy(scales1[2 * b : 2 * b + 1, 0:tile_pools], scales_b[0:1, 0:tile_pools])
+                        T.copy(scales1[2 * b + 1 : 2 * b + 2, 0:tile_pools], scales_b[1:2, 0:tile_pools])
+                        T.copy(mask_all1[2 * b : 2 * b + 1, 0:tile_pools], mask_b[0:1, 0:tile_pools])
+                        T.copy(mask_all1[2 * b + 1 : 2 * b + 2, 0:tile_pools], mask_b[1:2, 0:tile_pools])
+                        if scale_ok1 >= 0.0:
+                            T.tile.relu(scores, scores)
+                            T.tile.mul(scores, scores, coeff_b)
+                            T.wait_flag("mte3", "v", 0)
+                            T.reduce_sum(scores, logits_v, dim=-1)
+                            T.tile.mul(logits_v, logits_v, scales_b1)
+                        else:
+                            T.tile.broadcast(coeff_b, scales_b1, axis=1)
+                            T.tile.mul(scores, scores, coeff_b)
+                            T.tile.relu(scores, scores)
+                            T.tile.broadcast(coeff_b, w_ub_b, axis=0)
+                            T.tile.mul(scores, scores, coeff_b)
+                            T.wait_flag("mte3", "v", 0)
+                            T.reduce_sum(scores, logits_v, dim=-1)
+                        T.tile.compare(m1, mask_b1, T.float32(0), "GE")
                         T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
-                        T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
-                    T.set_flag("v", "mte3", 0)
-                    T.wait_flag("v", "mte3", 0)
-                    T.copy(logits_v2d, logits[row1 : row1 + 1, base : base + rows])
-                    if b + 1 < batches:
-                        T.set_flag("mte3", "v", 0)
+                        if base < st1 or base + rows > en1 or base + rows > max_num_pools:
+                            T.tile.createvecindex(idx, 0)
+                            T.tile.add(idx, idx, T.int32(base))
+                            T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
+                            T.tile.compare(m1, idx_f, T.float32(st1), "GE")
+                            T.tile.compare(m2, idx_f, T.float32(T.min(en1, max_num_pools)), "LT")
+                            T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
+                            T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
+                        T.set_flag("v", "mte3", 0)
+                        T.wait_flag("v", "mte3", 0)
+                        T.copy(logits_v2d, logits[r1 : r1 + 1, base : base + rows])
+                        if b + 1 < batches:
+                            T.set_flag("mte3", "v", 0)
+                    else:
+                        # Row 1 has no active pool in this block: consume row 0's
+                        # logits_v release flag, write -inf and hand logits_v back.
+                        T.wait_flag("mte3", "v", 0)
+                        T.tile.fill(logits_v, -T.infinity("float32"))
+                        T.set_flag("v", "mte3", 0)
+                        T.wait_flag("v", "mte3", 0)
+                        T.copy(logits_v2d, logits[r1 : r1 + 1, base : base + rows])
+                        if b + 1 < batches:
+                            T.set_flag("mte3", "v", 0)
 
     return main
 

@@ -382,6 +382,41 @@ def test_glm53_kpool_logits_asymmetric_pairs(ppb: int) -> None:
     assert torch.isneginf(actual[3]).all()
 
 
+def test_glm53_kpool_logits_asymmetric_windows() -> None:
+    """Pairs with only one active row, shared and separate page tables.
+
+    Pair (0,1): row 0 empty, shared table row -> the active row swaps into the
+    primary slot. Pair (2,3): row 1 empty, shared. Pair (4,5): row 0 empty,
+    separate table rows and an invalid page in the active row. Pair (6,7):
+    row 1 empty, separate table rows.
+    """
+    example = _load_example()
+    example.tilelang.disable_cache()
+
+    inputs = _make_case(
+        8,
+        512,
+        16,
+        table_shape=(6, 8),
+        starts=[0, 5, 0, 0, 0, 9, 0, 0],
+        ends=[0, 500, 300, 0, 0, 512, 512, 0],
+        table_rows=[0, 0, 1, 1, 2, 3, 4, 5],
+        invalid_entry=(3, 7, -1),
+    )
+    actual, expected = _run(example, inputs, 512, pages_per_block=8)
+    _assert_logits(actual, expected)
+    assert torch.isneginf(actual[0]).all()
+    assert torch.isfinite(actual[1, 5:500]).all()
+    assert torch.isneginf(actual[1, :5]).all() and torch.isneginf(actual[1, 500:]).all()
+    assert torch.isfinite(actual[2, :300]).all() and torch.isneginf(actual[2, 300:]).all()
+    assert torch.isneginf(actual[3]).all()
+    assert torch.isneginf(actual[4]).all()
+    assert torch.isfinite(actual[5, 9:448]).all()
+    assert torch.isneginf(actual[5, :9]).all() and torch.isneginf(actual[5, 448:]).all()
+    assert torch.isfinite(actual[6]).all()
+    assert torch.isneginf(actual[7]).all()
+
+
 def test_glm53_kpool_logits_invalid_page_entry() -> None:
     """An invalid page inside the active interval must be overwritten with -inf."""
     example = _load_example()
