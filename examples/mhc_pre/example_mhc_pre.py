@@ -233,12 +233,12 @@ def mhc_pre_split_sinkhorn_apply(
                 T.copy(mixes_shared, workspace[bid, :])
 
                 # pre
-                T.copy(workspace[bid, :hc], tmp_shared)
+                T.copy(workspace[bid, :hc], tmp_shared[:hc])
                 T.tile.sigmoid(pre_shared, tmp_shared)
                 T.tile.add(pre_shared, pre_shared, pre_eps)
 
                 # post (read only hc elements, not hc_pad, to avoid OOB when hc_pad > mix_hc - hc)
-                T.copy(workspace[bid, hc : 2 * hc], tmp_shared)
+                T.copy(workspace[bid, hc : 2 * hc], tmp_shared[:hc])
                 T.tile.sigmoid(post_shared, tmp_shared)
                 T.tile.mul(post_shared, post_shared, hc_post_mult_value)
                 T.copy(post_shared[:hc], post[bid, :hc])
@@ -248,7 +248,7 @@ def mhc_pre_split_sinkhorn_apply(
                 for i in T.unroll(hc):
                     start = 2 * hc + i * hc
                     end = 2 * hc + i * hc + hc
-                    T.copy(workspace[bid, start:end], tmp_shared)
+                    T.copy(workspace[bid, start:end], tmp_shared[:hc])
                     T.copy(tmp_shared, comb_shared[i, :])
 
                 # comb = comb.softmax(-1) + eps
