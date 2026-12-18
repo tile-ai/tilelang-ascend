@@ -150,9 +150,9 @@ def _gather_kernel(N, dtype="float"):
             # silently corrupts AscendC::Gather addressing.
             tab = T.alloc_ub((N * 4,), dtype)
             idx_ub = T.alloc_ub((N,), dtype)
-            offi = T.alloc_ub((N,), "int32")  # byte offsets = idx*16 + c*4
-            # per-segment uint32 views (unrolled bodies share one C++ scope:
-            # a single reused reinterpretcast name redefines the view var)
+            offi = T.alloc_ub((N,), "int32")  # byte offsets = idx * 16 (row pitch)
+            # per-column uint32 views of offi (unrolled bodies share one C++
+            # scope: a single reused reinterpretcast name redefines the view var)
             offv0 = T.alloc_ub((N,), "uint32")
             offv1 = T.alloc_ub((N,), "uint32")
             offv2 = T.alloc_ub((N,), "uint32")
@@ -168,9 +168,13 @@ def _gather_kernel(N, dtype="float"):
             T.set_flag("mte3", "v", 1)
             # --- c = 0 (slot 0) ---
             T.wait_flag("mte3", "v", 0)
+            # idx * 16 is computed once; the per-column offset (c * 4 bytes)
+            # rides in gather's src_base_addr, which AscendC::Gather adds to
+            # every element of src_offset.  Each column still takes its own
+            # reinterpretcast view: that keeps offi live across all four
+            # gathers under memory planning, which is not alias-aware.
             T.tile.cast(offi, idx_ub, "CAST_RINT", N)
             T.tile.mul(offi, offi, 16)
-            T.tile.add(offi, offi, 0)
             T.reinterpretcast(offv0, offi, "uint32_t")
             T.tile.gather(outw2[0, :N], tab, offv0, 0)
             T.set_flag("v", "mte3", 0)
@@ -179,33 +183,24 @@ def _gather_kernel(N, dtype="float"):
             T.set_flag("mte3", "v", 0)
             # --- c = 1 (slot 1; V overlaps c=0's MTE3 write) ---
             T.wait_flag("mte3", "v", 1)
-            T.tile.cast(offi, idx_ub, "CAST_RINT", N)
-            T.tile.mul(offi, offi, 16)
-            T.tile.add(offi, offi, 4)
             T.reinterpretcast(offv1, offi, "uint32_t")
-            T.tile.gather(outw2[1, :N], tab, offv1, 0)
+            T.tile.gather(outw2[1, :N], tab, offv1, 4)
             T.set_flag("v", "mte3", 1)
             T.wait_flag("v", "mte3", 1)
             T.copy(outw2[1, 0:N], coords[1, 0:N])
             T.set_flag("mte3", "v", 1)
             # --- c = 2 (slot 0) ---
             T.wait_flag("mte3", "v", 0)
-            T.tile.cast(offi, idx_ub, "CAST_RINT", N)
-            T.tile.mul(offi, offi, 16)
-            T.tile.add(offi, offi, 8)
             T.reinterpretcast(offv2, offi, "uint32_t")
-            T.tile.gather(outw2[0, :N], tab, offv2, 0)
+            T.tile.gather(outw2[0, :N], tab, offv2, 8)
             T.set_flag("v", "mte3", 0)
             T.wait_flag("v", "mte3", 0)
             T.copy(outw2[0, 0:N], coords[2, 0:N])
             T.set_flag("mte3", "v", 0)
             # --- c = 3 (slot 1) ---
             T.wait_flag("mte3", "v", 1)
-            T.tile.cast(offi, idx_ub, "CAST_RINT", N)
-            T.tile.mul(offi, offi, 16)
-            T.tile.add(offi, offi, 12)
             T.reinterpretcast(offv3, offi, "uint32_t")
-            T.tile.gather(outw2[1, :N], tab, offv3, 0)
+            T.tile.gather(outw2[1, :N], tab, offv3, 12)
             T.set_flag("v", "mte3", 1)
             T.wait_flag("v", "mte3", 1)
             T.copy(outw2[1, 0:N], coords[3, 0:N])
