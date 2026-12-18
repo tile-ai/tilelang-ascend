@@ -719,10 +719,9 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   // helpers can carry; other dtypes keep the classic 2D path unchanged.
   // The staging decision uses the destination TILE's rows on both the load
   // and the store side so their layouts can never disagree: a (4096,1)
-  // tile keeps the classic slot layout end to end (the 736293b8 behaviour
-  // for a 32-row slice of such a tile), and only tiles up to 4095 rows
-  // stage through the column pack / unpack. Genuinely larger regions keep
-  // the classic batched path.
+  // tile keeps the classic slot layout end to end, and only tiles up to
+  // 4095 rows stage through the column pack / unpack. Genuinely larger
+  // regions keep the classic batched path.
   const auto *dst2_rows =
       dst->shape.size() == 2 ? dst->shape[0].as<IntImmNode>() : nullptr;
   const bool compact_column_load =
@@ -1046,7 +1045,11 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
         new_args.push_back(dst->shape[dst->shape.size() - 2]);
       }
     }
-    new_args.push_back(dst->shape[dst->shape.size() - 1]);
+    // The tail-mask physInner: a folded >2D tile reports 2 so the flat
+    // burst helper keeps its classic slot-stepping form for the folded
+    // plane (the folded store reads 32B slots).
+    new_args.push_back(fold_copy ? Integer(2)
+                                 : dst->shape[dst->shape.size() - 1]);
   }
 
   if (config.ub2gm) {

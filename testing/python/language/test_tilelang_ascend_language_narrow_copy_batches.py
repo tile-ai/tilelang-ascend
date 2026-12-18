@@ -1,5 +1,5 @@
 """
-Narrow-row (M,1) compact-layout batch regressions (issue #1641).
+Narrow-row (M,1) compact-layout batch regressions.
 
 copy_gm_to_ub fills contiguous one-element rows with flat 1D bursts; their
 element-aligned batches cover tiles past the 16-bit blockLen limit (those
@@ -103,8 +103,8 @@ def _run_explicit(program, src_t, out_shape, dtype):
 def test_narrow_strided_io_column(dtype):
     """Strided column load -> contiguous store: the (M,1) tile stages
     through the column pack and the contiguous readback returns the column
-    bit-exactly (the 736293b8 baseline returned the wrong column). The
-    output is explicitly pre-filled and checked as the same tensor."""
+    bit-exactly. The output is explicitly pre-filled and checked as the
+    same tensor."""
     M, W = 32, 64
     torch_dtype = getattr(torch, dtype)
     values = ((torch.arange(M, dtype=torch.float32) % 251) - 113).to(torch_dtype)
@@ -146,9 +146,7 @@ def test_narrow_strided_str_sentinel(dtype):
 def test_narrow_big_ub_slice_str_str(dtype):
     """A 32-row strided slice of a (4096,1) tile must stage like any other
     (M,1) region: the load gate uses the region row bound, so the load and
-    the strided store agree on the element-dense layout (the 736293b8
-    baseline passes this shape; the previous buffer-based gate left B[8,0]
-    reading row 2)."""
+    the strided store agree on the element-dense layout."""
     M, W = 32, 64
     torch_dtype = getattr(torch, dtype)
     values = torch.arange(1, M + 1, dtype=torch.float32).to(torch_dtype)
@@ -217,8 +215,7 @@ def test_narrow_partial_valid_strided_store_keeps_classic(dtype):
     """A runtime-valid (17 of 32 rows) strided store of a classic
     slot-pitched tile must keep the classic store; the compact pack reads
     element-dense rows and would spread the first row value across a 32B
-    slot group (the 736293b8 baseline writes only the first row for the
-    scalar-source shape)."""
+    slot group."""
     M, W = 17, 64
     torch_dtype = getattr(torch, dtype)
 
@@ -247,6 +244,38 @@ def test_narrow_partial_valid_strided_store_keeps_classic(dtype):
     expected = torch.full((M, W), -7.0, dtype=torch_dtype)
     expected[:, 0] = values
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_3d_folded_roundtrip(dtype):
+    """A (2,16,1) GM -> UB -> GM roundtrip: the folded plane keeps its
+    classic slot layout on both sides."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((2, 16, 1), dtype),
+        B: T.Tensor((2, 16, 1), dtype),
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((2, 16, 1), dtype)
+            if vid == 0:
+                T.copy(A, ub)
+                T.copy(ub, B)
+
+    kernel = tilelang.compile(main, target="ascendc", pass_configs=PASS_CONFIGS)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    torch_dtype = getattr(torch, dtype)
+    src = torch.arange(32, dtype=torch.float32).to(torch_dtype).reshape(2, 16, 1)
+    out = torch.full((2, 16, 1), -7.0, dtype=torch_dtype, device="npu")
+    kernel(src.npu(), out)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), src, rtol=0, atol=0)
 
 
 def make_wide_slice(M, UBW, dtype):
@@ -289,7 +318,7 @@ def test_narrow_wide_ub_slice_load(M, UBW, dtype):
 
 @pytest.mark.parametrize("M", [256, 1024])
 def test_narrow_bcast_large_m(M):
-    """The compact-layout axis=1 row broadcast across many rows (#1641)."""
+    """The compact-layout axis=1 row broadcast across many rows."""
     N = 32
 
     @T.prim_func

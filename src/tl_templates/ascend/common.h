@@ -513,7 +513,7 @@ copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
   if (maskShapeM == 0 || maskShapeN == 0) {
     return;
   }
-  // Single-element rows (issue #1641): the classic 2D multi-burst form
+  // Single-element rows: the classic 2D multi-burst form
   // steps the UB destination in whole 32B slots, while the readers of an
   // (M,1) tile - CANN Broadcast (2D axis=1), packed flat copy_ub_to_gm
   // bursts and V-pipe ops - all consume one-element rows at their dense
@@ -652,7 +652,7 @@ copy_ub_to_gm(GlobalTensor<T> dstTensor, LocalTensor<T> srcTensor,
   const uint64_t total = static_cast<uint64_t>(maskShapeM) * blockLen;
   const bool flat = packed && total <= 65535;
   // A packed (M,1) tile whose slab exceeds the 16-bit blockLen limit:
-  // copy_gm_to_ub fills it with element-aligned flat bursts (issue #1641),
+  // copy_gm_to_ub fills it with element-aligned flat bursts,
   // and the multi-burst form would step the UB source in whole 32B blocks
   // past the compact rows. Play the same element-aligned flat bursts back.
   if (srcN == 1 && maskShapeN == 1 && realdstN == 1 && total > 65535 &&
