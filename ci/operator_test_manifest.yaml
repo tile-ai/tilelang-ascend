@@ -156,6 +156,9 @@ mappings:
   # examples/mhc_post
   examples/mhc_post/example_mhc_post.py: examples/mhc_post/test_example_mhc_post.py
 
+  # examples/mhc_pre
+  examples/mhc_pre/example_mhc_pre.py: examples/mhc_pre/test_example_mhc_pre.py
+
   # examples/moe_token_permute
   examples/moe_token_permute/moe_token_permute.py: examples/moe_token_permute/test_moe_token_permute.py
   examples/moe_token_permute/moe_token_permute_grad.py: examples/moe_token_permute/test_moe_token_permute_grad.py
