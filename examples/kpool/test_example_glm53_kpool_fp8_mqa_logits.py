@@ -7,6 +7,7 @@ top of the FP32 numeric tolerance.
 """
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -608,3 +609,27 @@ def test_glm53_kpool_logits_rejects_bad_metadata() -> None:
         example.glm53_kpool_fp8_mqa_logits(**{**args, "max_num_pools": -1})
     with pytest.raises(ValueError, match="requires num_heads=32"):
         example.glm53_kpool_fp8_mqa_logits(**{**args, "num_heads": 16})
+
+
+def test_glm53_kpool_logits_ub_budget() -> None:
+    """Keep both kernels under AscendC's 184 KB user-UB limit at pages_per_block=16.
+
+    The memory planner's own budget is 191.75 KB, but AscendC keeps its
+    temporary buffers at TMP_UB_OFFSET = 184 KB (Select's scalar mode writes
+    the scalar there), so any user buffer above 184 KB can be overwritten at
+    run time (seen with pages_per_block=12, where row 1's scales sat at 184 KB).
+    """
+    example = _load_example()
+    example.tilelang.disable_cache()
+    sizes = {"half": 2, "bfloat16_t": 2, "int16_t": 2, "uint8_t": 1, "float": 4, "int": 4}
+    for kernel in (
+        example.glm53_kpool_fp8_mqa_logits_kernel_single,
+        example.glm53_kpool_fp8_mqa_logits_kernel,
+    ):
+        source = kernel(4, 1536, 48, 2, 24, 16).get_kernel_source()
+        ends = [
+            int(offset) + int(count) * sizes[dtype]
+            for dtype, count, offset in re.findall(r"ascend_ub\.GetWithOffset<(\w+)>\((\d+), (\d+)\)", source)
+        ]
+        assert ends
+        assert max(ends) <= 184 * 1024

@@ -209,6 +209,8 @@ def glm53_kpool_fp8_mqa_logits_kernel(
     blocks_per_row = (num_tiles + pages_per_block - 1) // pages_per_block
     padded_pools = blocks_per_row * pages_per_block * tile_pools
     tile_elems = tile_pools * head_dim
+    half_pools = tile_pools // 2
+    half_elems = half_pools * head_dim
     aiv_pages = pages_per_block // 2
     pairs = aiv_pages // 2
     # One post-processing batch = one decode pair = two whole pages (128 lanes).
@@ -264,14 +266,11 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             mask_all = T.alloc_ub((aiv_pages, tile_pools), "float32")  # 0 / -inf per pool lane (row0)
             mask_all1 = T.alloc_ub((aiv_pages, tile_pools), "float32")  # row1
             scales_b = T.alloc_ub((batch, tile_pools), "float32")
-            scales_b1 = T.alloc_ub((rows,), "float32")
-            T.reinterpretcast(scales_b1, scales_b, "float")
+            scales_b1 = T.decl_buffer((rows,), "float32", data=scales_b.data, scope="shared.ub")
             mask_b = T.alloc_ub((batch, tile_pools), "float32")
-            mask_b1 = T.alloc_ub((rows,), "float32")
-            T.reinterpretcast(mask_b1, mask_b, "float")
+            mask_b1 = T.decl_buffer((rows,), "float32", data=mask_b.data, scope="shared.ub")
             logits_v = T.alloc_ub((rows,), "float32")
-            logits_v2d = T.alloc_ub((1, rows), "float32")  # 2D view of ``logits_v``
-            T.reinterpretcast(logits_v2d, logits_v, "float")
+            logits_v2d = T.decl_buffer((1, rows), "float32", data=logits_v.data, scope="shared.ub")
             idx = T.alloc_ub((rows_pad,), "int32")
             idx_f = T.alloc_ub((rows_pad,), "float32")
             m1 = T.alloc_ub((rows_pad,), "uint8")
@@ -280,15 +279,17 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             scales_min = T.alloc_ub((1, 1), "float32")
 
             # E4M3 decode temporaries (one whole 64-pool page).
-            dbyte_f = T.alloc_ub((tile_pools, head_dim), "float16")
             dbyte = T.alloc_ub((tile_pools, head_dim), "int16")
             dmag = T.alloc_ub((tile_pools, head_dim), "int16")
             dnos = T.alloc_ub((tile_pools, head_dim), "int16")
-            dman = T.alloc_ub((tile_pools, head_dim), "int16")
             dtmp = T.alloc_ub((tile_pools, head_dim), "int16")
-            sub_candidate_f = T.alloc_ub((tile_pools, head_dim), "float32")
-            key_ub_i16 = T.alloc_ub((tile_pools, head_dim), "int16")  # int16 view of key_ub
-            T.reinterpretcast(key_ub_i16, key_ub, "int16_t")
+            # Half a page of fp32 scratch (16 KB) for the subnormal candidate; the
+            # fp16 byte-cast buffer reuses the same bytes (disjoint live ranges).
+            # The total UB must stay below AscendC's 184 KB user limit, where the
+            # Select temporary buffer lives (TMP_UB_OFFSET).
+            sub_candidate_f = T.alloc_ub((half_pools, head_dim), "float32")
+            dbyte_f = T.decl_buffer((tile_pools, head_dim), "float16", data=sub_candidate_f.data, scope="shared.ub")
+            key_ub_i16 = T.decl_buffer((tile_pools, head_dim), "int16", data=key_ub.data, scope="shared.ub")
 
             # Per-row metadata: one scalar GM read each for the whole block.
             tr = T.alloc_var("int32")
@@ -376,14 +377,17 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(scale_cache[blk_b : blk_b + 1, 0:tile_pools], scales[jb : jb + 1, 0:tile_pools])
                     # For dnos < 8, dnos == (dnos & 7). The mask discards all
                     # other lanes, so extracting the mantissa separately is redundant.
-                    T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                    T.tile.cast(sub_candidate_f, dnos[0:half_pools, 0:head_dim], "CAST_NONE", half_elems)
                     T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                    T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                    T.tile.cast(key_ub[0:half_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
+                    T.tile.cast(sub_candidate_f, dnos[half_pools:tile_pools, 0:head_dim], "CAST_NONE", half_elems)
+                    T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                    T.tile.cast(key_ub[half_pools:tile_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
                     T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
                     T.tile.bitwise_rshift(dnos, dnos, 15)
-                    T.tile.sub(dman, key_ub_i16, dmag)
-                    T.tile.bitwise_and(dman, dman, dnos)
-                    T.tile.add(dmag, dmag, dman)
+                    T.tile.sub(dbyte, key_ub_i16, dmag)
+                    T.tile.bitwise_and(dbyte, dbyte, dnos)
+                    T.tile.add(dmag, dmag, dbyte)
                     T.tile.add(key_ub_i16, dtmp, dmag)
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
@@ -401,14 +405,17 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
                     T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
                     T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                    T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                    T.tile.cast(sub_candidate_f, dnos[0:half_pools, 0:head_dim], "CAST_NONE", half_elems)
                     T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                    T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                    T.tile.cast(key_ub[0:half_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
+                    T.tile.cast(sub_candidate_f, dnos[half_pools:tile_pools, 0:head_dim], "CAST_NONE", half_elems)
+                    T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                    T.tile.cast(key_ub[half_pools:tile_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
                     T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
                     T.tile.bitwise_rshift(dnos, dnos, 15)
-                    T.tile.sub(dman, key_ub_i16, dmag)
-                    T.tile.bitwise_and(dman, dman, dnos)
-                    T.tile.add(dmag, dmag, dman)
+                    T.tile.sub(dbyte, key_ub_i16, dmag)
+                    T.tile.bitwise_and(dbyte, dbyte, dnos)
+                    T.tile.add(dmag, dmag, dbyte)
                     T.tile.add(key_ub_i16, dtmp, dmag)
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
@@ -444,14 +451,17 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         T.copy(scale_cache[blk1_b : blk1_b + 1, 0:tile_pools], scales1[jb : jb + 1, 0:tile_pools])
                         # For dnos < 8, dnos == (dnos & 7). The mask discards all
                         # other lanes, so extracting the mantissa separately is redundant.
-                        T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                        T.tile.cast(sub_candidate_f, dnos[0:half_pools, 0:head_dim], "CAST_NONE", half_elems)
                         T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                        T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                        T.tile.cast(key_ub[0:half_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
+                        T.tile.cast(sub_candidate_f, dnos[half_pools:tile_pools, 0:head_dim], "CAST_NONE", half_elems)
+                        T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                        T.tile.cast(key_ub[half_pools:tile_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
                         T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
                         T.tile.bitwise_rshift(dnos, dnos, 15)
-                        T.tile.sub(dman, key_ub_i16, dmag)
-                        T.tile.bitwise_and(dman, dman, dnos)
-                        T.tile.add(dmag, dmag, dman)
+                        T.tile.sub(dbyte, key_ub_i16, dmag)
+                        T.tile.bitwise_and(dbyte, dbyte, dnos)
+                        T.tile.add(dmag, dmag, dbyte)
                         T.tile.add(key_ub_i16, dtmp, dmag)
                         T.set_flag("v", "mte3", 0)
                         T.wait_flag("v", "mte3", 0)
@@ -469,14 +479,17 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
                         T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
                         T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                        T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                        T.tile.cast(sub_candidate_f, dnos[0:half_pools, 0:head_dim], "CAST_NONE", half_elems)
                         T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                        T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                        T.tile.cast(key_ub[0:half_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
+                        T.tile.cast(sub_candidate_f, dnos[half_pools:tile_pools, 0:head_dim], "CAST_NONE", half_elems)
+                        T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                        T.tile.cast(key_ub[half_pools:tile_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
                         T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
                         T.tile.bitwise_rshift(dnos, dnos, 15)
-                        T.tile.sub(dman, key_ub_i16, dmag)
-                        T.tile.bitwise_and(dman, dman, dnos)
-                        T.tile.add(dmag, dmag, dman)
+                        T.tile.sub(dbyte, key_ub_i16, dmag)
+                        T.tile.bitwise_and(dbyte, dbyte, dnos)
+                        T.tile.add(dmag, dmag, dbyte)
                         T.tile.add(key_ub_i16, dtmp, dmag)
                         T.set_flag("v", "mte3", 0)
                         T.wait_flag("v", "mte3", 0)
@@ -695,6 +708,8 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
     blocks_per_row = (num_tiles + pages_per_block - 1) // pages_per_block
     padded_pools = blocks_per_row * pages_per_block * tile_pools
     tile_elems = tile_pools * head_dim
+    half_pools = tile_pools // 2
+    half_elems = half_pools * head_dim
     aiv_pages = pages_per_block // 2
     pairs = aiv_pages // 2
     # One post-processing batch = one decode pair = two whole pages (128 lanes).
@@ -740,14 +755,11 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
             scales = T.alloc_ub((aiv_pages, tile_pools), "float32")
             mask_all = T.alloc_ub((aiv_pages, tile_pools), "float32")  # 0 / -inf per pool lane
             scales_b = T.alloc_ub((batch, tile_pools), "float32")
-            scales_b1 = T.alloc_ub((rows,), "float32")
-            T.reinterpretcast(scales_b1, scales_b, "float")
+            scales_b1 = T.decl_buffer((rows,), "float32", data=scales_b.data, scope="shared.ub")
             mask_b = T.alloc_ub((batch, tile_pools), "float32")
-            mask_b1 = T.alloc_ub((rows,), "float32")
-            T.reinterpretcast(mask_b1, mask_b, "float")
+            mask_b1 = T.decl_buffer((rows,), "float32", data=mask_b.data, scope="shared.ub")
             logits_v = T.alloc_ub((rows,), "float32")
-            logits_v2d = T.alloc_ub((1, rows), "float32")  # 2D view of ``logits_v``
-            T.reinterpretcast(logits_v2d, logits_v, "float")
+            logits_v2d = T.decl_buffer((1, rows), "float32", data=logits_v.data, scope="shared.ub")
             idx = T.alloc_ub((rows_pad,), "int32")
             idx_f = T.alloc_ub((rows_pad,), "float32")
             m1 = T.alloc_ub((rows_pad,), "uint8")
@@ -756,15 +768,17 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
             scales_min = T.alloc_ub((1, 1), "float32")
 
             # E4M3 decode temporaries (one whole 64-pool page).
-            dbyte_f = T.alloc_ub((tile_pools, head_dim), "float16")
             dbyte = T.alloc_ub((tile_pools, head_dim), "int16")
             dmag = T.alloc_ub((tile_pools, head_dim), "int16")
             dnos = T.alloc_ub((tile_pools, head_dim), "int16")
-            dman = T.alloc_ub((tile_pools, head_dim), "int16")
             dtmp = T.alloc_ub((tile_pools, head_dim), "int16")
-            sub_candidate_f = T.alloc_ub((tile_pools, head_dim), "float32")
-            key_ub_i16 = T.alloc_ub((tile_pools, head_dim), "int16")  # int16 view of key_ub
-            T.reinterpretcast(key_ub_i16, key_ub, "int16_t")
+            # Half a page of fp32 scratch (16 KB) for the subnormal candidate; the
+            # fp16 byte-cast buffer reuses the same bytes (disjoint live ranges).
+            # The total UB must stay below AscendC's 184 KB user limit, where the
+            # Select temporary buffer lives (TMP_UB_OFFSET).
+            sub_candidate_f = T.alloc_ub((half_pools, head_dim), "float32")
+            dbyte_f = T.decl_buffer((tile_pools, head_dim), "float16", data=sub_candidate_f.data, scope="shared.ub")
+            key_ub_i16 = T.decl_buffer((tile_pools, head_dim), "int16", data=key_ub.data, scope="shared.ub")
 
             # Per-row metadata: one scalar GM read each for the whole block.
             tr = T.alloc_var("int32")
@@ -831,14 +845,17 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
                     T.copy(scale_cache[blk_b : blk_b + 1, 0:tile_pools], scales[jb : jb + 1, 0:tile_pools])
                     # For dnos < 8, dnos == (dnos & 7). The mask discards all
                     # other lanes, so extracting the mantissa separately is redundant.
-                    T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                    T.tile.cast(sub_candidate_f, dnos[0:half_pools, 0:head_dim], "CAST_NONE", half_elems)
                     T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                    T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                    T.tile.cast(key_ub[0:half_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
+                    T.tile.cast(sub_candidate_f, dnos[half_pools:tile_pools, 0:head_dim], "CAST_NONE", half_elems)
+                    T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                    T.tile.cast(key_ub[half_pools:tile_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
                     T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
                     T.tile.bitwise_rshift(dnos, dnos, 15)
-                    T.tile.sub(dman, key_ub_i16, dmag)
-                    T.tile.bitwise_and(dman, dman, dnos)
-                    T.tile.add(dmag, dmag, dman)
+                    T.tile.sub(dbyte, key_ub_i16, dmag)
+                    T.tile.bitwise_and(dbyte, dbyte, dnos)
+                    T.tile.add(dmag, dmag, dbyte)
                     T.tile.add(key_ub_i16, dtmp, dmag)
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
@@ -856,14 +873,17 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
                     T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
                     T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
                     T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                    T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+                    T.tile.cast(sub_candidate_f, dnos[0:half_pools, 0:head_dim], "CAST_NONE", half_elems)
                     T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                    T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+                    T.tile.cast(key_ub[0:half_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
+                    T.tile.cast(sub_candidate_f, dnos[half_pools:tile_pools, 0:head_dim], "CAST_NONE", half_elems)
+                    T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+                    T.tile.cast(key_ub[half_pools:tile_pools, 0:head_dim], sub_candidate_f, "CAST_RINT", half_elems)
                     T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
                     T.tile.bitwise_rshift(dnos, dnos, 15)
-                    T.tile.sub(dman, key_ub_i16, dmag)
-                    T.tile.bitwise_and(dman, dman, dnos)
-                    T.tile.add(dmag, dmag, dman)
+                    T.tile.sub(dbyte, key_ub_i16, dmag)
+                    T.tile.bitwise_and(dbyte, dbyte, dnos)
+                    T.tile.add(dmag, dmag, dbyte)
                     T.tile.add(key_ub_i16, dtmp, dmag)
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
