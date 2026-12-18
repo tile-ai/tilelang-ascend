@@ -822,6 +822,12 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                     pad_val,
                     Integer(max_rows),
                     Integer(row_elements)};
+      // Record the element-dense layout for the destination: the narrow
+      // store consults this to pick the matching read path.
+      if (T.buffer_layout_kind != nullptr && dst->shape.size() == 2 &&
+          is_one(dst->shape.back())) {
+        (*T.buffer_layout_kind)[dst->data.get()] = 1;
+      }
       // Pass an aligned base and a separate logical offset: a slice can begin
       // inside a 32B block, and unpack must preserve the preceding lanes.
       PrimExpr dst_offset = dst_new_buffer.OffsetOf(dst_new_indices).back();
@@ -878,14 +884,18 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   // rows correctly and is left untouched.
   const auto *src_last_imm =
       src->shape.size() >= 2 ? src->shape.back().as<IntImmNode>() : nullptr;
+  // The compact pack reads element-dense rows; only fire when the
+  // producer actually wrote them that way (the flat bursts or the column
+  // staging recorded kind 1 for this buffer). Classic slot producers
+  // (partial/tail loads, 8-bit, oversized tiles, V-pipe unknowns) keep
+  // the classic store. Folded copies keep their slot semantics too.
+  const bool src_compact_kind =
+      T.buffer_layout_kind != nullptr &&
+      T.buffer_layout_kind->count(src->data.get()) != 0 &&
+      T.buffer_layout_kind->at(src->data.get()) == 1;
   bool narrow_rows_store =
       config.ub2gm && src_last_imm != nullptr && src_last_imm->value == 1 &&
-      (target_model == "ascendc" || target_model == "auto") &&
-      // The compact pack reads element-dense rows, which only the full-tile
-      // producers write (the contiguous flat bursts and the static full-row
-      // column staging). A partial-valid store of a classic slot-pitched
-      // tile (e.g. a runtime-valid tail) must keep the classic store.
-      (fold_copy || analyzer->CanProve(validRow_dst == src->shape[0]));
+      (target_model == "ascendc" || target_model == "auto") && src_compact_kind;
   if (narrow_rows_store && !analyzer->CanProve(validRow_dst <= Integer(1))) {
     const DataType dtype = src->dtype;
     const bool packable_dtype =
@@ -939,6 +949,18 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     }
   }
 
+  if (T.buffer_layout_kind != nullptr && config.gm2ub &&
+      dst->shape.size() == 2 && is_one(dst->shape.back())) {
+    // Record the layout this load produces for the tile: the template's
+    // flat bursts fire for contiguous >=16-bit (M,1) tiles (the column
+    // staging above already recorded 1 and returned early), everything
+    // else stays on the classic slot form.
+    const bool contiguous = analyzer->CanProve(strideN == validCol_src);
+    const int kind =
+        (contiguous && src->dtype.lanes() == 1 && src->dtype.bits() >= 16) ? 1
+                                                                           : 0;
+    (*T.buffer_layout_kind)[dst->data.get()] = kind;
+  }
   Array<PrimExpr> new_args;
   new_args.push_back(StringImm(ss.str()));
   new_args.push_back(src_ptr);

@@ -235,13 +235,17 @@ def test_narrow_partial_valid_strided_store_keeps_classic(dtype):
 
     kernel = tilelang.compile(main, target="ascendc", pass_configs=PASS_CONFIGS)
     assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
-    src = torch.full((M, W), -7.0, dtype=torch_dtype)
-    src[0, 0] = 5.0
+    # Distinguishable data everywhere: the source rows carry 1..17 in
+    # column 0 and -19 elsewhere, so a missed write cannot hide behind an
+    # equal pre-fill.
+    values = torch.arange(1, M + 1, dtype=torch.float32).to(torch_dtype)
+    src = torch.full((M, W), -19.0, dtype=torch_dtype)
+    src[:, 0] = values
     out = torch.full((M, W), -7.0, dtype=torch_dtype, device="npu")
     kernel(src.npu(), out)
     torch.npu.synchronize()
     expected = torch.full((M, W), -7.0, dtype=torch_dtype)
-    expected[0, 0] = 5.0
+    expected[:, 0] = values
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
