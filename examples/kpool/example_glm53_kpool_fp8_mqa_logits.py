@@ -1176,19 +1176,28 @@ def glm53_kpool_fp8_mqa_logits_reference(
         device=query.device,
     )
     page_size = k_cache.shape[1]
+    num_page_rows, table_width = pool_page_table.shape
+    if k_cache.shape[0] == 0:
+        return output
     for row in range(query.shape[0]):
-        start = int(pool_starts[row])
-        end = int(pool_ends[row])
-        if start == end:
+        table_row = int(page_table_rows[row])
+        start = max(0, int(pool_starts[row]))
+        end = min(int(pool_ends[row]), max_num_pools, table_width * page_size)
+        if not 0 <= table_row < num_page_rows or start >= end:
             continue
         logical = torch.arange(start, end, dtype=torch.long, device=query.device)
-        blocks = pool_page_table[int(page_table_rows[row]), logical // page_size].long()
+        blocks = pool_page_table[table_row, logical // page_size].long()
+        valid = (blocks >= 0) & (blocks < k_cache.shape[0])
+        logical = logical[valid]
+        if logical.numel() == 0:
+            continue
+        blocks = blocks[valid]
         offsets = logical % page_size
-        # Index the uint8 view first (CPU advanced indexing has no FP8 kernel).
+        # Filter invalid blocks before indexing, including negative Python indices.
         keys = k_cache[blocks, offsets].view(torch.float8_e4m3fn).float()
         scales = scale_cache[blocks, offsets].float()
         per_head = torch.einsum("nd,hd->nh", keys, query[row].float())
-        output[row, start:end] = (per_head.mul(scales[:, None]).clamp_min(0.0) * weights[row][None, :]).sum(dim=1)
+        output[row, logical] = (per_head.mul(scales[:, None]).clamp_min(0.0) * weights[row][None, :]).sum(dim=1)
     return output
 
 

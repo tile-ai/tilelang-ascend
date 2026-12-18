@@ -47,11 +47,11 @@ def _make_case(
     invalid_entry: tuple[int, int, int] | None = None,
     seed: int = 20261020,
 ):
-    """Deterministic inputs on CPU; returns (inputs, expected) via the example golden."""
+    """Create deterministic CPU inputs. The runner computes expected logits."""
     torch.manual_seed(seed)
     query = (torch.randn(num_rows, GLM53_INDEX_HEADS, GLM53_HEAD_DIM) * 0.5).to(torch.bfloat16)
-    # Non-negative head weights (the gated indexer regime): the 32 head terms
-    # then add without cancellation, so the fp32 tolerance holds.
+    # Non-negative head weights: the 32 head terms add without cancellation,
+    # so the fp32 tolerance holds.
     weights = torch.rand(num_rows, GLM53_INDEX_HEADS) + 0.1
     raw = torch.rand(num_blocks, GLM53_PAGE_SIZE, GLM53_HEAD_DIM) * E4M3_MAX
     k_cache = raw.to(torch.float8_e4m3fn).view(torch.uint8)
@@ -164,7 +164,7 @@ def test_glm53_kpool_logits_partial_ranges() -> None:
     _assert_logits(actual, expected)
     assert not torch.isfinite(actual[0, :7]).any()
     assert not torch.isfinite(actual[0, 500:]).any()
-    assert not torch.isfinite(actual[2]).all()  # empty range row
+    assert torch.isneginf(actual[2]).all()  # empty range row
 
 
 def test_glm53_kpool_logits_partial_range_multi_block() -> None:
@@ -231,6 +231,47 @@ def test_glm53_kpool_logits_scale_paths() -> None:
     assert torch.isfinite(check(inputs)).all()
 
 
+@pytest.mark.parametrize("num_rows", [2, 4])
+def test_glm53_kpool_logits_signed_weight_cancellation(num_rows: int) -> None:
+    """Strongly cancelling signed weights differ from the per-head reference only by fp32 rounding.
+
+    Head 0/1 dots of 32,256 and 3,584 with weights 1/16 and -9/16 and scale 0.2
+    make the exact logit zero: the post-reduce path returns 0 while the per-head
+    reference rounds to 3.05e-5, beyond rtol=2**-10 / atol=2**-16.  Both orders
+    are checked against the fp32 rounding bound of the head terms instead of the
+    regular tolerance.  R=2 runs the single-row kernel, R=4 the paired kernel.
+    """
+    example = _load_example()
+    example.tilelang.disable_cache()
+
+    inputs = _make_case(
+        num_rows,
+        64,
+        2,
+        table_shape=(2, 1),
+        starts=[0] * num_rows,
+        ends=[64] * num_rows,
+        table_rows=[row % 2 for row in range(num_rows)],
+    )
+    inputs["query"] = torch.zeros_like(inputs["query"])
+    inputs["query"][:, 0, :] = 9.0
+    inputs["query"][:, 1, :] = 1.0
+    inputs["weights"] = torch.zeros_like(inputs["weights"])
+    inputs["weights"][:, 0] = 1.0 / 16.0
+    inputs["weights"][:, 1] = -9.0 / 16.0
+    inputs["k_cache"] = torch.full(inputs["k_cache"].shape, 28.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    inputs["scale_cache"] = torch.full_like(inputs["scale_cache"], 0.2)
+
+    actual, expected = _run(example, inputs, 64)
+    assert torch.isfinite(actual).all()
+    keys = inputs["k_cache"][0].view(torch.float8_e4m3fn).float()
+    per_head = torch.einsum("nd,hd->nh", keys, inputs["query"].float()[0]) * inputs["scale_cache"].float()[0][:, None]
+    terms = per_head.clamp_min(0.0) * inputs["weights"].float()[0][None, :]
+    bound = 4.0 * 2.0**-24 * terms.abs().sum(dim=1)
+    assert ((actual - expected).abs() <= bound).all()
+    assert (actual.abs() <= bound).all()
+
+
 def test_glm53_kpool_logits_skipped_blocks() -> None:
     """Blocks with no active pool lane write -inf without decoding or GEMM.
 
@@ -250,27 +291,7 @@ def test_glm53_kpool_logits_skipped_blocks() -> None:
         ends=[2048, 512, 500, 2048],
         table_rows=[0, 1, 2, 99],
     )
-    actual = example.glm53_kpool_fp8_mqa_logits(
-        *(t.npu() for t in inputs.values()),
-        max_num_pools=2048,
-        pages_per_block=16,
-    ).cpu()
-
-    valid_inputs = dict(inputs)
-    valid_inputs["page_table_rows"] = torch.tensor([0, 1, 2, 0], dtype=torch.int32)
-    expected = example.glm53_kpool_fp8_mqa_logits_reference(
-        valid_inputs["query"],
-        valid_inputs["k_cache"],
-        valid_inputs["scale_cache"],
-        valid_inputs["weights"],
-        valid_inputs["pool_page_table"],
-        valid_inputs["page_table_rows"],
-        valid_inputs["pool_starts"],
-        valid_inputs["pool_ends"],
-        max_num_pools=2048,
-    )
-    expected[3, :] = -torch.inf
-
+    actual, expected = _run(example, inputs, 2048, pages_per_block=16)
     _assert_logits(actual, expected)
     assert torch.isfinite(actual[0]).all()
     assert torch.isfinite(actual[1, :512]).all()
@@ -336,13 +357,32 @@ def test_glm53_kpool_logits_mixed_row_pairs() -> None:
     assert not torch.isfinite(actual[5]).any()
 
 
-def test_glm53_kpool_logits_invalid_page_entry() -> None:
-    """An invalid page-table entry for an in-range page must mark that page -inf.
+@pytest.mark.parametrize("ppb", [8, 12])
+def test_glm53_kpool_logits_asymmetric_pairs(ppb: int) -> None:
+    """Keep the active sibling intact across several batches and block boundaries."""
+    example = _load_example()
+    example.tilelang.disable_cache()
+    inputs = _make_case(
+        4,
+        1536,
+        48,
+        table_shape=(2, 24),
+        starts=[0, 1, 3, 301],
+        ends=[1536, 1521, 1500, 301],
+        table_rows=[-1, 0, 1, 1],
+        invalid_entry=(1, 17, -1),
+    )
+    actual, expected = _run(example, inputs, 1536, pages_per_block=ppb)
+    _assert_logits(actual, expected)
+    assert torch.isneginf(actual[0]).all()
+    assert torch.isfinite(actual[1, 1:1521]).all()
+    assert torch.isneginf(actual[2, 1088:1152]).all()
+    assert torch.isfinite(actual[2, 1152:1500]).all()
+    assert torch.isneginf(actual[3]).all()
 
-    Upstream rejects such metadata on the host; this port keeps the device-side
-    guard as a safety net, so the expectation is built by hand: same case with
-    a valid entry, with the invalid page's lanes replaced by -inf.
-    """
+
+def test_glm53_kpool_logits_invalid_page_entry() -> None:
+    """An invalid page inside the active interval must be overwritten with -inf."""
     example = _load_example()
     example.tilelang.disable_cache()
 
@@ -355,17 +395,9 @@ def test_glm53_kpool_logits_invalid_page_entry() -> None:
         ends=[256, 256],
         invalid_entry=(1, 1, -1),
     )
-    actual, _ = _run(example, inputs, 256)
-
-    valid_inputs = dict(inputs)
-    valid_table = inputs["pool_page_table"].clone()
-    valid_table[1, 1] = 1
-    valid_inputs["pool_page_table"] = valid_table
-    _, expected = _run(example, valid_inputs, 256)
-    expected[1, 64:128] = -torch.inf
-
+    actual, expected = _run(example, inputs, 256)
     _assert_logits(actual, expected)
-    assert not torch.isfinite(actual[1, 64:128]).any()
+    assert torch.isneginf(actual[1, 64:128]).all()
     assert torch.isfinite(actual[0]).all()
 
 
@@ -395,44 +427,13 @@ def test_glm53_kpool_logits_invalid_page_variants() -> None:
     scale[0] = float("nan")
     inputs["scale_cache"] = scale
 
-    actual = example.glm53_kpool_fp8_mqa_logits(
-        *(t.npu() for t in inputs.values()),
-        max_num_pools=256,
-    ).cpu()
-
-    valid_inputs = dict(inputs)
-    valid_inputs["pool_page_table"] = torch.tensor(
-        [
-            [1, 2, 1, 1],
-            [1, 1, 2, 3],
-            [0, 1, 2, 3],
-            [1, 2, 1, 1],
-        ],
-        dtype=torch.int32,
-    )
-    valid_inputs["page_table_rows"] = torch.tensor([0, 1, 3, 0], dtype=torch.int32)
-    valid_scale = scale.clone()
-    valid_scale[0] = 1.0
-    valid_inputs["scale_cache"] = valid_scale
-    expected = example.glm53_kpool_fp8_mqa_logits_reference(
-        valid_inputs["query"],
-        valid_inputs["k_cache"],
-        valid_inputs["scale_cache"],
-        valid_inputs["weights"],
-        valid_inputs["pool_page_table"],
-        valid_inputs["page_table_rows"],
-        valid_inputs["pool_starts"],
-        valid_inputs["pool_ends"],
-        max_num_pools=256,
-    )
-    expected[0, 128:192] = -torch.inf
-    expected[1, 64:128] = -torch.inf
-    expected[2, :] = -torch.inf
-    expected[3, :] = -torch.inf
-
+    actual, expected = _run(example, inputs, 256)
     _assert_logits(actual, expected)
     assert torch.isfinite(actual[0, :128]).all()
     assert torch.isfinite(actual[1, :64]).all()
+    assert torch.isneginf(actual[0, 128:192]).all()
+    assert torch.isneginf(actual[1, 64:128]).all()
+    assert torch.isneginf(actual[2:]).all()
 
 
 def test_glm53_kpool_logits_zero_blocks() -> None:
@@ -502,19 +503,9 @@ def test_glm53_kpool_logits_sixteen_pages_multiple_post_batches() -> None:
         ends=[1024, 900],
         invalid_entry=(1, 9, -1),
     )
-    actual, _ = _run(example, inputs, 1024, pages_per_block=16)
-
-    # The raw reference indexes the page table directly (PyTorch wraps -1), so the
-    # invalid page is evaluated by hand: same case with a valid entry, with that
-    # page's lanes replaced by -inf (same pattern as the single-page invalid test).
-    valid_inputs = dict(inputs)
-    valid_table = inputs["pool_page_table"].clone()
-    valid_table[1, 9] = 25
-    valid_inputs["pool_page_table"] = valid_table
-    _, expected = _run(example, valid_inputs, 1024, pages_per_block=16)
-    expected[1, 576:640] = -torch.inf
-
+    actual, expected = _run(example, inputs, 1024, pages_per_block=16)
     _assert_logits(actual, expected)
+    assert torch.isneginf(actual[1, 576:640]).all()
 
 
 def test_glm53_kpool_logits_all_e4m3_codes() -> None:
