@@ -60,34 +60,38 @@ page table backing every page (the pattern used by the upstream tests).
 
 | R (rows) | max_num_pools | grid (blocks) | pages/block | kernel-only (us) | ns / pool-row |
 |----------|---------------|---------------|-------------|------------------|---------------|
-| 2 | 128 | 2 | 4 | 11.5 | 44.9 |
-| 8 | 1,024 | 16 | 8 | 18.4 | 2.25 |
-| 4 | 32,768 | 256 | 8 | 141.6 | 1.08 |
-| 32 | 32,768 | 2,048 | 8 | 1,051.9 | 1.00 |
+| 2 | 128 | 2 | 4 | 11.7 | 45.7 |
+| 8 | 1,024 | 16 | 4 | 17.6 | 2.15 |
+| 4 | 32,768 | 128 | 8 | 139.2 | 1.06 |
+| 32 | 32,768 | 1,024 | 8 | 989.3 | 0.94 |
 
-All four rows are the current build (skip inactive blocks + scale after the
-head reduce + pair prefetch + 17-op decode + select masks), which includes the
-fast-path mask, bit-sign decode, int16-lane decode, batched
-post-processing, whole-page ownership and the pair prefetch (§8). The R=2 shape
-launches only 2 blocks (2 of 20 AI Cores, 10% occupancy; the host rounds its 1
-page/block up to 4) and is bound by the launch/prologue, which is why its
-ns/pool-row is ~44x the large shapes'. Against the previous build (`98d3a9f6`,
-scale after reduce), measured interleaved on the same device: R=4 142.2 ->
-141.6 us (-0.4%) and R=32 1,054.5 -> 1,051.9 us (-0.2%), bit-identical
-(`max_diff=0`): a full-range input has no inactive block, so the skip branch is
-not taken and the full-range cost is unchanged. The previous two steps were
--1.8% to -2.4% (R=4) / -2.1% to -2.2% (R=32) for the scale move and -6.8% to
--7.4% for the 17-op decode + select masks. Against this PR's first version
-(664.9 / 4,978.9 us) the current build is 4.70x / 4.73x faster, and against the
-8-pages/block pre-optimization baseline (330.5 / 2,557.5 us) 57.2% / 58.9%
-faster. Run-to-run variance is below 2%.
+Rows 8, 4 and 32 run the paired kernel (one block owns the same pool-page tile
+of two consecutive rows; the R=8 shape uses the host default of 4 pages per
+block); the R=2 shape runs the single-row kernel (a paired 2-row batch would be
+a single block doing both rows serially, §4.2). All four rows include the row
+pairing (where applicable), the inactive-block skip, the scale after the head
+reduce, the pair prefetch, the 17-op decode and the select masks (§8). The R=2
+shape launches only 2 blocks (2 of 20 AI Cores, 10% occupancy; the host rounds
+its 1 page/block up to 4) and is bound by the launch/prologue, which is why its
+ns/pool-row is ~49x the R=32 shape's. Against the previous build (`405575d2`),
+measured interleaved on the same device with independent page tables: R=4
+144.1 -> 139.2 us (-3.4%) and R=32 1,054.6 -> 989.3 us (-6.2%), bit-identical
+(`max_diff=0`); R=2 11.7 us and R=8 17.6 us. The earlier steps were -6.8% to
+-7.4% (17-op decode + select masks, vs `a1f8e48f`), -1.8% to -2.4% / -2.1% to
+-2.2% (scale after reduce, R=4/R=32) and -0.4% / -0.2% (inactive-block skip,
+full ranges). Against this PR's first version (664.9 / 4,978.9 us) the current
+build is 4.78x / 5.03x faster, and against the 8-pages/block pre-optimization
+baseline (330.5 / 2,557.5 us) 57.9% / 61.3% faster. Run-to-run variance of the
+large shapes is below 2%; the launch-bound small shapes vary by a few percent
+across sessions.
 
 ### 4.1 Inactive-block scenarios (skip branch taken)
 
 The kernel skips a whole block (all lanes `-inf`) when the row's `[st, en)`
 range does not intersect the block's pool span, when `st >= min(en,
-max_num_pools)`, or when the page-table row is invalid. Measured interleaved on
-the same device (kernel-only, graph replay):
+max_num_pools)`, or when the page-table row is invalid (in the paired kernel,
+only when both rows of the pair are inactive). Measured when the skip branch was
+added (kernel-only, graph replay; the current build keeps the same branch):
 
 | scenario | blocks active | previous build | current build | change |
 |----------|---------------|----------------|---------------|--------|
@@ -100,6 +104,35 @@ case does not reach the ideal 4x because the 256 blocks still run through the
 grid: each skipped block still pays its prologue (metadata reads), one
 `-inf` fill and the 512 B logits writes per batch (~44% of a full block's
 cost), and the active blocks are spread across the 20 AI Cores.
+
+### 4.2 Row pairing and shared page-table scenarios
+
+Even row counts of at least 4 pair two consecutive rows per block. Rows whose
+`page_table_rows` entries are equal map to the same physical pages, so their
+keys and scales are decoded once and the Cube key loads are shared; pairs with
+different page-table rows decode row 1 into a second workspace slot (the grid
+halves, which also amortises the per-block overhead). Odd row counts and
+batches of 1-2 rows use the single-row kernel. Measured interleaved on the same
+device against `405575d2` (kernel-only, graph replay, bit-identical outputs
+`max_diff=0`):
+
+| scenario | page tables | previous build | current build | change |
+|----------|-------------|----------------|---------------|--------|
+| R=4, 32,768 pools, ppb=8 | independent rows | 144.1 us | **139.2 us** | **-3.4%** |
+| R=32, 32,768 pools, ppb=8 | independent rows | 1,054.6 us | **989.3 us** | **-6.2%** |
+| R=4, 32,768 pools, ppb=8 | all rows share one table row | 143.8 us | **99.6 us** | **-30.8% (1.44x)** |
+| R=32, 32,768 pools, ppb=8 | all rows share one table row | 1,049.1 us | **678.0 us** | **-35.4% (1.55x)** |
+| R=8, 1,024 pools, ppb=4 (default) | all rows share one table row | 24.0 us | **17.8 us** | **-26.1% (1.35x)** |
+
+Sharing a page-table row halves the decode and Cube key-load work per row
+(1.44-1.55x at the large shapes, 1.35x at R=8 / 1,024). With independent page
+tables the gain comes from the halved grid and the amortised per-block
+overhead (-3.4% at R=4, -6.2% at R=32). A paired R=2 batch would be a single
+block doing both rows serially, measured 14.3 us against 11.5 us for the
+single-row kernel, so R<=2 and odd row counts keep the single-row kernel (R=2:
+11.7 us here). At R=8 / 1,024 with ppb=8 a shared pair leaves only 8 blocks
+for 20 AI Cores and gains nothing (19.7 -> 20.0 us); the host default picks
+ppb=4 (16 blocks) for that shape.
 
 ## 5. Performance Analysis
 
@@ -119,9 +152,10 @@ msprof (`op`, R=4 / 32,768 pools, 512 AIVs, one launch, mean per AIV block):
 | AIC cube | 0.48 us (2.9%) | 0.48 us (3.5%) | 0.48 us (3.6%) | 0.38 us (3.5%) | 0.38 us (3.8%) | 0.38 us (4.1%) | 0.38 us (4.2%) |
 
 The Task Duration row is one profiled launch (collected on the scale-after-
-reduce build; the current build's full-range path is the same, §4.1); the
-graph-replay numbers in §4 are ~3% lower (141.6 us) because the profiled
-launch includes the msprof serialization.
+reduce build, before the inactive-block skip and row pairing; §4.2 shows the
+current build's graph-replay numbers); the graph-replay numbers in §4 are ~4%
+lower (139.2 us) because the profiled launch includes the msprof
+serialization.
 
 - The int16 decode moved exactly the vector lane: −3.15 us per AIV block
   (−29.5%) with MTE2/MTE3 unchanged, i.e. the GM traffic did not move (as
@@ -161,9 +195,9 @@ launch includes the msprof serialization.
   a negative or NaN scale takes the original per-head path (same kernel, one
   `if (0 <= scale_ok)`), so the numerical contract is unchanged. Kernel-only:
   -1.8% / -2.4% (R=4) and -2.2% / -2.1% (R=32) in two interleaved A/B runs.
-- The kernel is still latency/issue bound, not bandwidth bound: at 141.6 us the
+- The kernel is still latency/issue bound, not bandwidth bound: at 139.2 us the
   logical GM traffic (~119.3 MB read + write, including the workspace round-trip)
-  divided by the time is ~842 GB/s. This is a logical throughput that includes
+  divided by the time is ~857 GB/s. This is a logical throughput that includes
   L2 hits, not HBM bandwidth, so it does not set an HBM time floor. The pipe
   busy times overlap (scalar, vector and MTE run concurrently) and must not be
   summed into one utilization figure.
@@ -175,7 +209,7 @@ launch includes the msprof serialization.
   128x32 GEMM per two pages is tiny.
 - Batching pages is what removed the per-block overhead: at one page per block
   the original kernel takes 543 us; at 8 pages per block the pre-optimization
-  build was 330 us and the current build is 141.6 us (graph replay). Larger
+  build was 330 us and the current build is 139.2 us (graph replay). Larger
   batches are capped by the cross-core flag counter (more than 16 pages
   saturate it; 16 pages are tested and safe and 8 is the default).
 
@@ -186,8 +220,8 @@ GEMM per page, the int16 decode and the post-processing at their peak rates)
 is about 40 us for R=4 / 32,768: read 14.4 us, cube 3.4 us, vector decode 32.8
 us, post-processing 5.5 us, i.e. vector bound. It excludes the ~100 MB
 workspace round-trip that A2 cannot avoid (Vector cannot write L1, so the
-decoded keys and the scores travel through GM). The current 141.6 us is about
-3.5x that bound, with a logical GM throughput of ~842 GB/s (includes L2 hits;
+decoded keys and the scores travel through GM). The current 139.2 us is about
+3.5x that bound, with a logical GM throughput of ~857 GB/s (includes L2 hits;
 not HBM bandwidth) and an AIV block dominated by the scalar issue pipe (76%)
 and the vector pipe (51%) rather than bandwidth or GEMM (the pipe times overlap,
 so they are reported separately and not summed). The remaining gap is architectural: the CV exchange through
@@ -210,18 +244,18 @@ vector element ops.
 | 4 | 32,768 | 354 |
 | 32 | 32,768 | 2,565 |
 
-For the small shapes E2E is host-bound: the kernel itself is 11.5-18.2 us and
+For the small shapes E2E is host-bound: the kernel itself is 11.7-17.6 us and
 one call costs ~350-400 us on this stack (validation + JIT dispatch + workspace
 allocation + launch).  The host adapter performs metadata-only validation (no
 device reads), so the wall clock contains no D2H round-trip beyond the launch
 path itself.  This table is the baseline host measurement; it is host-bound and
 not re-benchmarked per kernel change, so the kernel-only rows above are the
 performance gate.  The R=32 row still embeds the previous 1,645.8 us kernel;
-the current kernel is 1,051.9 us.
+the current kernel is 989.3 us.
 
 ## 7. Accuracy
 
-All tests in `test_example_glm53_kpool_fp8_mqa_logits.py` pass (17/17). The
+All tests in `test_example_glm53_kpool_fp8_mqa_logits.py` pass (19/19). The
 comparison is position-sensitive: the exact `-inf` mask is compared first, then
 the finite logits are checked with `rtol=2^-10`, `atol=2^-16` (the smoke case
 reports max diff 1.953e-3, within tolerance). Metadata (`uint8` bytes, `int32`
@@ -230,7 +264,10 @@ page-unaligned ranges, invalid page entries, non-multiple `max_num_pools`,
 batched pages (including `pages_per_block` values that the host rounds up to a
 multiple of 4 and 16 pages per block, i.e. several 2-page post-processing
 batches), skipped blocks (boundary blocks plus skipped blocks that write four
-`-inf` batches, an empty-range row and an invalid page-table row), a partial
+`-inf` batches, an empty-range row and an invalid page-table row), row pairs
+sharing a page-table row with different ranges, mixed shared/separate pairs
+(one pair skipped, a negative-scale fallback), the single-row kernel for odd
+and 1-2 row batches, a partial
 range with two blocks per row (every masked 128-lane batch
 exact, the regression case for the select-mask ordering below), a scale-path
 matrix (positive non-power-of-two scales, mixed-sign weights, six orders of
@@ -364,6 +401,21 @@ remain outside the documented tolerance regime.
   window at R=4 / 32,768 is 2.0x faster (64/256 blocks active) and empty rows
   are 2.25x faster; at R=8 / 1,024 / ppb=8 a 25% window leaves both blocks per
   row intersecting, so nothing is skipped (+1.1%, noise).
+- Row pairing and shared page-table decode (review §3 row 3): one block owns
+  the same pool-page tile of two consecutive rows for even row counts of at
+  least 4; odd row counts and batches of 1-2 rows use the single-row kernel.
+  Rows whose `page_table_rows` entries are equal map to the same physical
+  pages, so the keys and scales are decoded once and the Cube key loads are
+  reused; the row-1 key loads/decode sit in an `if shared == 0` branch on both
+  the AIC and the AIV, so the auto cross-core sync pairs the same sync points
+  on both sides and skipped copies also skip their flags. Row 1 runs after row
+  0 in each batch with its own weights, scale path and range mask; its scales
+  and invalid-page marks are copies of row 0's when shared. Measured against
+  `405575d2`: independent rows -3.4% (R=4) / -6.2% (R=32) from the halved
+  grid; shared page-table rows 1.44x (R=4) / 1.55x (R=32) / 1.35x
+  (R=8 / 1,024) since the decode and key loads half. A paired R=2 batch would
+  be one block doing both rows serially (14.3 us vs 11.5 us), so R<=2 and odd
+  row counts keep the single-row kernel.
 - Boundary fixes: `num_blocks == 0` returns an all-`-inf` output without a
   launch (the kernel would otherwise clamp a page index onto an empty cache);
   the output-view docstring states the exact contiguity condition
