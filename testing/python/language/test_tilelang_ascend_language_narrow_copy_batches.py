@@ -54,6 +54,21 @@ def make_str_str(M, W, dtype):
     return main
 
 
+def make_big_ub_str_str(M, W, dtype):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, W), dtype),
+        B: T.Tensor((M, W), dtype),
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((4096, 1), dtype)
+            if vid == 0:
+                T.copy(A[:, 0:1], ub[0:M, 0:1])
+                T.copy(ub[0:M, 0:1], B[:, 0:1])
+
+    return main
+
+
 def make_cont_str(M, W, dtype):
     @T.prim_func
     def main(
@@ -116,6 +131,30 @@ def test_narrow_strided_str_sentinel(dtype):
     src = torch.full((M, W), -7.0, dtype=torch_dtype)
     src[:, 0] = values
     actual = _run_explicit(make_str_str(M, W, dtype), src, (M, W), dtype)
+    expected = torch.full((M, W), -7.0, dtype=torch_dtype)
+    expected[:, 0] = values
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_big_ub_slice_str_str(dtype):
+    """A 32-row strided slice of a (4096,1) tile must stage like any other
+    (M,1) region: the load gate uses the region row bound, so the load and
+    the strided store agree on the element-dense layout (the 736293b8
+    baseline passes this shape; the previous buffer-based gate left B[8,0]
+    reading row 2)."""
+    M, W = 32, 64
+    torch_dtype = getattr(torch, dtype)
+    values = torch.arange(1, M + 1, dtype=torch.float32).to(torch_dtype)
+    src = torch.full((M, W), -7.0, dtype=torch_dtype)
+    src[:, 0] = values
+    actual = _run_explicit(make_big_ub_str_str(M, W, dtype), src, (M, W), dtype)
     expected = torch.full((M, W), -7.0, dtype=torch_dtype)
     expected[:, 0] = values
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

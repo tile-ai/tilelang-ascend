@@ -717,15 +717,18 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
         (col_dtype.is_int() || col_dtype.is_uint() || col_dtype.is_float())));
   // The 2D (M,1) form only supports the 16/32-bit types the pack/unpack
   // helpers can carry; other dtypes keep the classic 2D path unchanged.
-  const auto *dst2_rows =
-      dst->shape.size() == 2 ? dst->shape[0].as<IntImmNode>() : nullptr;
+  // The row bound for the staging decision is the COPY REGION's rows
+  // (dst_extents[0]), not the destination buffer's: a 32-row slice of a
+  // (4096,1) tile must stage like any other 32-row (M,1) region, while a
+  // genuinely larger region keeps the classic batched path.
+  const auto *reg2_rows = dst_extents[0].as<IntImmNode>();
   const bool compact_column_load =
       config.gm2ub &&
       (dst->shape.size() == 1 ||
        (dst->shape.size() == 2 && is_one(dst->shape.back()) &&
         !analyzer->CanProve(strideN == validCol_src) && col_dtype_supported &&
-        dst2_rows != nullptr && dst2_rows->value > 1 &&
-        dst2_rows->value <= 4095 &&
+        reg2_rows != nullptr && reg2_rows->value > 1 &&
+        reg2_rows->value <= 4095 &&
         analyzer->CanProve(validRow_src == dst_extents[0]))) &&
       src_active.size() == 2 && is_one(src_extents.back());
   if ((compact_column_store || compact_column_load) &&
