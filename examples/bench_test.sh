@@ -106,7 +106,7 @@ fi
 
 # ================= 配置区 =================
 MAX_JOBS=8  # 同时并行执行的任务数，建议根据 NPU 负载调整
-# 显存峰值接近整卡容量的脚本，并发时会互相挤掉显存，匹配到的用一把锁串行执行
+# 显存峰值接近整卡容量的脚本：先在阶段一之外被单独收集，普通任务全部结束后逐个串行执行
 EXCLUSIVE_PATTERN='^(\./(sparse_flash_attention/example_sparse_flash_attn_(mask|mask_pa|dynamic_shape)\.py|mha_sink_fwd_bhsd/test_mha_sink_fwd_bhsd\.py|pipeline/sparse_flash_attn_gqa_pipeline(_pto)?\.py|torch_tl_ascend/test_example\.sh)|\.\./examples_experiment/(deepseek_v32/sparse_mla_fwd_pipelined/test_sparse_mla_fwd_pipelined\.py|mha_sink_bwd_bhsd/test_mha_sink_bwd_bhsd\.py))$'
 export TILELANG_AUTO_TUNING_CPU_COUNTS=4 # for autotuner
 export TILELANG_AUTO_TUNING_MAX_CPU_COUNT=4 # for autotuner
@@ -440,71 +440,88 @@ if [ ${#all_scripts[@]} -eq 0 ]; then
     exit $operator_exit_code
 fi
 
-# 2. 并行执行逻辑
+# 2. 两阶段执行逻辑
+# 阶段一：普通用例按 MAX_JOBS 并发；阶段二：高显存用例（EXCLUSIVE_PATTERN）
+# 逐个串行。高显存用例不与任何其它 Example 并发（也不互相并发），避免多份
+# 数十 GiB 级别的峰值显存叠加导致 NPU OOM。
 # 注意：我们通过文件描述符或子进程退出码来统计结果
 temp_dir=$(mktemp -d) # 创建临时目录仅用于存放结果标记文件，不存日志
 
-for script in "${all_scripts[@]}"; do
-    total_scripts=$((total_scripts + 1))
+run_one_task() {
+    local script="$1" ord="$2"
+    local output exit_code last_line current_script_ref
+    local task_info task_dir task_cmd display_name script_dir script_name safe_name
 
-    # 启动后台子进程
-    {
-        # 判断是否为自定义任务
-        if [[ "$script" == CUSTOM_TASK::* ]]; then
-            # 提取任务信息（去掉前缀后按 | 分割: 目录|命令|显示名称）
-            task_info=${script#CUSTOM_TASK::}
-            task_dir=$(echo "$task_info" | cut -d'|' -f1)
-            task_cmd=$(echo "$task_info" | cut -d'|' -f2)
-            display_name=$(echo "$task_info" | cut -d'|' -f3)
+    # 判断是否为自定义任务
+    if [[ "$script" == CUSTOM_TASK::* ]]; then
+        # 提取任务信息（去掉前缀后按 | 分割: 目录|命令|显示名称）
+        task_info=${script#CUSTOM_TASK::}
+        task_dir=$(echo "$task_info" | cut -d'|' -f1)
+        task_cmd=$(echo "$task_info" | cut -d'|' -f2)
+        display_name=$(echo "$task_info" | cut -d'|' -f3)
 
-            # 在指定目录下执行指定命令
-            output=$(cd "$task_dir" && eval "$task_cmd" 2>&1)
-            exit_code=$?
-            current_script_ref="$display_name"
-        else
-            # 原有普通脚本执行逻辑
-            script_dir=$(dirname "$script")
-            script_name=$(basename "$script")
-            current_script_ref="$script"
+        # 在指定目录下执行指定命令
+        output=$(cd "$task_dir" && eval "$task_cmd" 2>&1)
+        exit_code=$?
+        current_script_ref="$display_name"
+    else
+        # 原有普通脚本执行逻辑
+        script_dir=$(dirname "$script")
+        script_name=$(basename "$script")
+        current_script_ref="$script"
 
-            exclusive=()
-            [[ "$script" =~ $EXCLUSIVE_PATTERN ]] && exclusive=(flock "$temp_dir/exclusive.lock")
-
-            # 执行脚本并捕获输出到变量，不在磁盘生成日志文件
-            if [[ "$script" == *.py ]]; then
-                if [ "$ENABLE_COVERAGE" = true ]; then
-                    # 使用 coverage run 统计 examples 执行的 Python 代码覆盖率
-                    # 每个脚本使用独立的 coverage 文件名，避免并行冲突
-                    safe_name=$(echo "$script" | sed 's/[\/\.]/_/g')
-                    output=$(cd "$script_dir" && COVERAGE_FILE="${PROJECT_ROOT}/coverage_data/.coverage_${safe_name}" "${exclusive[@]}" coverage run --rcfile="${PROJECT_ROOT}/.coveragerc" "$script_name" 2>&1)
-                    exit_code=$?
-                else
-                    output=$(cd "$script_dir" && "${exclusive[@]}" python "$script_name" 2>&1)
-                    exit_code=$?
-                fi
+        # 执行脚本并捕获输出到变量，不在磁盘生成日志文件
+        if [[ "$script" == *.py ]]; then
+            if [ "$ENABLE_COVERAGE" = true ]; then
+                # 使用 coverage run 统计 examples 执行的 Python 代码覆盖率
+                # 每个脚本使用独立的 coverage 文件名，避免并行冲突
+                safe_name=$(echo "$script" | sed 's/[\/\.]/_/g')
+                output=$(cd "$script_dir" && COVERAGE_FILE="${PROJECT_ROOT}/coverage_data/.coverage_${safe_name}" coverage run --rcfile="${PROJECT_ROOT}/.coveragerc" "$script_name" 2>&1)
+                exit_code=$?
             else
-                output=$(cd "$script_dir" && "${exclusive[@]}" bash "$script_name" 2>&1)
+                output=$(cd "$script_dir" && python "$script_name" 2>&1)
                 exit_code=$?
             fi
-        fi
-
-        # 结果判定逻辑
-        # 1. 进程必须正常退出
-        # 2. 任务还必须匹配 KERNEL OUTPUT MATCH 或 TEST PASSED!
-        last_line=$(echo "$output" | tail -n 1)
-        if (( exit_code == 0 )) && {
-            [[ "$output" =~ [Kk][Ee][Rr][Nn][Ee][Ll][[:space:]][Oo][Uu][Tt][Pp][Uu][Tt][[:space:]][Mm][Aa][Tt][Cc][Hh] ]] ||
-            [[ "$output" =~ [Tt][Ee][Ss][Tt][[:space:]][Pp][Aa][Ss][Ss][Ee][Dd][!] ]]
-        }; then
-            echo "[PASSED] $current_script_ref"
-            touch "$temp_dir/pass_$total_scripts"
         else
-            echo "[FAILED] $current_script_ref (Exit: $exit_code)"
-            echo "  Last line: $last_line"
-            # 失败时打印最后5行方便调试
-            echo "$output" | tail -n 5 | sed 's/^/  /'
+            output=$(cd "$script_dir" && bash "$script_name" 2>&1)
+            exit_code=$?
         fi
-    } &
+    fi
+
+    # 结果判定逻辑
+    # 1. 进程必须正常退出
+    # 2. 任务还必须匹配 KERNEL OUTPUT MATCH 或 TEST PASSED!
+    last_line=$(echo "$output" | tail -n 1)
+    if (( exit_code == 0 )) && {
+        [[ "$output" =~ [Kk][Ee][Rr][Nn][Ee][Ll][[:space:]][Oo][Uu][Tt][Pp][Uu][Tt][[:space:]][Mm][Aa][Tt][Cc][Hh] ]] ||
+        [[ "$output" =~ [Tt][Ee][Ss][Tt][[:space:]][Pp][Aa][Ss][Ss][Ee][Dd][!] ]]
+    }; then
+        echo "[PASSED] $current_script_ref"
+        touch "$temp_dir/pass_$ord"
+    else
+        echo "[FAILED] $current_script_ref (Exit: $exit_code)"
+        echo "  Last line: $last_line"
+        # 失败时打印最后5行方便调试
+        echo "$output" | tail -n 5 | sed 's/^/  /'
+    fi
+}
+
+# 任务分类：按 EXCLUSIVE_PATTERN 分组，两组内部均保持原有收集顺序
+NORMAL_TASKS=()
+EXCLUSIVE_TASKS=()
+for script in "${all_scripts[@]}"; do
+    if [[ "$script" =~ $EXCLUSIVE_PATTERN ]]; then
+        EXCLUSIVE_TASKS+=("$script")
+    else
+        NORMAL_TASKS+=("$script")
+    fi
+done
+echo "Task split: ${#NORMAL_TASKS[@]} normal + ${#EXCLUSIVE_TASKS[@]} memory-exclusive"
+
+# 阶段一：普通用例并发执行（动态补充，MAX_JOBS 上限）
+for script in "${NORMAL_TASKS[@]}"; do
+    total_scripts=$((total_scripts + 1))
+    run_one_task "$script" "$total_scripts" &
 
     # 并发控制
     if [[ $(jobs -r -p | wc -l) -ge $MAX_JOBS ]]; then
@@ -512,7 +529,13 @@ for script in "${all_scripts[@]}"; do
     fi
 done
 
-wait # 等待所有任务完成
+wait # 等待所有普通任务完成，再进入高显存串行阶段
+
+# 阶段二：高显存用例逐个串行执行；此阶段只有一个顶层 Example 在运行
+for script in "${EXCLUSIVE_TASKS[@]}"; do
+    total_scripts=$((total_scripts + 1))
+    run_one_task "$script" "$total_scripts"
+done
 
 # 3. 统计结果
 passed_scripts=$(ls "$temp_dir" | grep "pass_" | wc -l)
