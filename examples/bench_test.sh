@@ -106,6 +106,8 @@ fi
 
 # ================= 配置区 =================
 MAX_JOBS=8  # 同时并行执行的任务数，建议根据 NPU 负载调整
+# 显存峰值接近整卡容量的脚本，并发时会互相挤掉显存，匹配到的用一把锁串行执行
+EXCLUSIVE_PATTERN='^(\./(sparse_flash_attention/example_sparse_flash_attn_(mask|mask_pa|dynamic_shape)\.py|mha_sink_fwd_bhsd/test_mha_sink_fwd_bhsd\.py|pipeline/sparse_flash_attn_gqa_pipeline(_pto)?\.py|torch_tl_ascend/test_example\.sh)|\.\./examples_experiment/(deepseek_v32/sparse_mla_fwd_pipelined/test_sparse_mla_fwd_pipelined\.py|mha_sink_bwd_bhsd/test_mha_sink_bwd_bhsd\.py))$'
 export TILELANG_AUTO_TUNING_CPU_COUNTS=4 # for autotuner
 export TILELANG_AUTO_TUNING_MAX_CPU_COUNT=4 # for autotuner
 
@@ -465,20 +467,23 @@ for script in "${all_scripts[@]}"; do
             script_name=$(basename "$script")
             current_script_ref="$script"
 
+            exclusive=()
+            [[ "$script" =~ $EXCLUSIVE_PATTERN ]] && exclusive=(flock "$temp_dir/exclusive.lock")
+
             # 执行脚本并捕获输出到变量，不在磁盘生成日志文件
             if [[ "$script" == *.py ]]; then
                 if [ "$ENABLE_COVERAGE" = true ]; then
                     # 使用 coverage run 统计 examples 执行的 Python 代码覆盖率
                     # 每个脚本使用独立的 coverage 文件名，避免并行冲突
                     safe_name=$(echo "$script" | sed 's/[\/\.]/_/g')
-                    output=$(cd "$script_dir" && COVERAGE_FILE="${PROJECT_ROOT}/coverage_data/.coverage_${safe_name}" coverage run --rcfile="${PROJECT_ROOT}/.coveragerc" "$script_name" 2>&1)
+                    output=$(cd "$script_dir" && COVERAGE_FILE="${PROJECT_ROOT}/coverage_data/.coverage_${safe_name}" "${exclusive[@]}" coverage run --rcfile="${PROJECT_ROOT}/.coveragerc" "$script_name" 2>&1)
                     exit_code=$?
                 else
-                    output=$(cd "$script_dir" && python "$script_name" 2>&1)
+                    output=$(cd "$script_dir" && "${exclusive[@]}" python "$script_name" 2>&1)
                     exit_code=$?
                 fi
             else
-                output=$(cd "$script_dir" && bash "$script_name" 2>&1)
+                output=$(cd "$script_dir" && "${exclusive[@]}" bash "$script_name" 2>&1)
                 exit_code=$?
             fi
         fi
