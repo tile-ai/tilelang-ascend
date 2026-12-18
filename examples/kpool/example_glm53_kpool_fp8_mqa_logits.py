@@ -1035,20 +1035,20 @@ def _validate_inputs(
         raise ValueError("all tensors must be contiguous")
 
 
-_CUBE_CORE_NUM: int | None = None
+CUBE_CORE_NUM: int | None = None
 
 
 def _cube_core_num() -> int:
     """Physical AI Core count of the current device (fallback: 910B3 = 20)."""
-    global _CUBE_CORE_NUM
-    if _CUBE_CORE_NUM is None:
+    global CUBE_CORE_NUM
+    if CUBE_CORE_NUM is None:
         try:
             import torch_npu
 
-            _CUBE_CORE_NUM = int(torch_npu.npu.get_device_properties(0).cube_core_num)
+            CUBE_CORE_NUM = int(torch_npu.npu.get_device_properties(0).cube_core_num)
         except Exception:
-            _CUBE_CORE_NUM = 20
-    return _CUBE_CORE_NUM
+            CUBE_CORE_NUM = 20
+    return CUBE_CORE_NUM
 
 
 def _default_pages_per_block(num_rows: int, num_tiles: int, paired: bool) -> int:
