@@ -566,8 +566,10 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         T.gemm_v0(key_l1_b, q_l1_b, scores_l0c_b1, transpose_B=True, init=True)
                         T.copy(scores_l0c_b1, workspace_scores[cid, aiv_pages + jb, 0:two_pages, 0:num_heads])
 
-                # 3. Vector: per batch, row0 then row1 (ReLU gate, head weights,
-                #    32-head reduce, per-pool scale, masks, write).
+                # 3. Vector: row 0 for every batch, then row 1 for every batch when
+                #    it is active in this block (ReLU gate, head weights, 32-head
+                #    reduce, per-pool scale, masks, write).  The row 1 loop sits
+                #    behind a single act1 branch so the hot loops stay branch-free.
                 T.copy(weights[r0, 0:num_heads], w_ub)
                 T.copy(weights[r1, 0:num_heads], w_ub_b)
                 T.tile.broadcast(coeff, w_ub, axis=0)
@@ -621,8 +623,9 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.wait_flag("v", "mte3", 0)
                     T.copy(logits_v2d, logits[r0 : r0 + 1, base : base + rows])
                     T.set_flag("mte3", "v", 0)
-                    # ---- row 1 ----
-                    if act1 == 1:
+                if act1 == 1:
+                    for b in T.serial(batches):
+                        # ---- row 1 ----
                         T.copy(
                             workspace_scores[cid, aiv_pages + 2 * b, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
                             scores[0:tile_pools, 0:num_heads],
@@ -653,6 +656,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                             T.reduce_sum(scores, logits_v, dim=-1)
                         T.tile.compare(m1, mask_b1, T.float32(0), "GE")
                         T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
+                        base = (tile0 + page0 + 2 * b) * tile_pools
                         if base < st1 or base + rows > en1 or base + rows > max_num_pools:
                             T.tile.createvecindex(idx, 0)
                             T.tile.add(idx, idx, T.int32(base))
@@ -666,16 +670,21 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         T.copy(logits_v2d, logits[r1 : r1 + 1, base : base + rows])
                         if b + 1 < batches:
                             T.set_flag("mte3", "v", 0)
-                    else:
-                        # Row 1 has no active pool in this block: consume row 0's
-                        # logits_v release flag, write -inf and hand logits_v back.
-                        T.wait_flag("mte3", "v", 0)
-                        T.tile.fill(logits_v, -T.infinity("float32"))
-                        T.set_flag("v", "mte3", 0)
-                        T.wait_flag("v", "mte3", 0)
-                        T.copy(logits_v2d, logits[r1 : r1 + 1, base : base + rows])
-                        if b + 1 < batches:
-                            T.set_flag("mte3", "v", 0)
+                else:
+                    # Row 1 has no active pool in this block: wait for row 0's
+                    # logits_v copy to drain, then write -inf for every batch.
+                    T.wait_flag("mte3", "v", 0)
+                    T.tile.fill(logits_v, -T.infinity("float32"))
+                    T.set_flag("v", "mte3", 0)
+                    T.wait_flag("v", "mte3", 0)
+                    for b in T.serial(batches):
+                        T.copy(
+                            logits_v2d,
+                            logits[
+                                r1 : r1 + 1,
+                                (tile0 + page0 + 2 * b) * tile_pools : (tile0 + page0 + 2 * b + 2) * tile_pools,
+                            ],
+                        )
 
     return main
 
