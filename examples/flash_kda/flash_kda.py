@@ -407,8 +407,8 @@ def flash_kda_kernel(N, H, T_total, NT_max, D=128, BT=16, scale=1.0, lower_bound
                         # (5 tile ops/row vs 32 scalar-loop ops + row copies;
                         # the old scalar form measured 36% of total runtime)
                         T.copy(m_eye, Xinv)
-                        T.set_flag("mte2", "v", 30)
-                        T.wait_flag("mte2", "v", 30)
+                        T.set_flag("mte2", "v", 6)
+                        T.wait_flag("mte2", "v", 6)
                         T.pipe_barrier("v")
                         for ii in T.serial(1, BT):
                             T.tile.transpose(xinvT, Xinv)  # xinvT[j,r]=Xinv[r,j]

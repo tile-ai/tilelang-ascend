@@ -52,7 +52,7 @@ S_next = S ⊙ exp(g_total) + ΔS
 
 ## 4. 性能
 
-Shape：D=128、BT=16、bf16；10 次同步重复的 wall clock 中位数。
+Shape：D=128、BT=16、bf16；10 次同步重复的 wall clock 算术平均值（kernel warmup 3、golden warmup 1、golden 重复 3 次）。
 
 | T | H | PyTorch 参考 | FlashKDA kernel | 加速比 |
 |---|---|------------------|-----------------|---------|
@@ -99,14 +99,17 @@ golden 的逐 (序列, 头) Python 循环与 T×H 线性增长，kernel 优势�
 ## 6. 复现
 
 ```bash
-# 正确性（L0 + 官方 12 用例）
-python test_flash_kda.py
+# 正确性（L0 六用例，随 PR 提交）
+pytest test_flash_kda.py
 
 # 性能（全部 shape）
 python bench.py
 # 性能 + PyTorch 参考基线
 python bench.py --golden
 ```
+
+官方 12 用例（g/bias 极端扫描）与 fp64 golden 交叉验证不在此 PR 范围内
+（依赖本地 NPU 环境及额外脚本）；结果见 §7。
 
 ## 7. 精度
 

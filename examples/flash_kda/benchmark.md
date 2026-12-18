@@ -55,7 +55,7 @@ S_next = S ⊙ exp(g_total) + ΔS
 
 ## 4. Performance
 
-Shapes: D=128, BT=16, bf16; median wall-clock of 10 synchronized repeats.
+Shapes: D=128, BT=16, bf16; arithmetic mean of 10 synchronized repeats (kernel warmup 3; golden warmup 1, 3 repeats).
 
 | T | H | PyTorch reference | FlashKDA kernel | speedup |
 |---|---|------------------|-----------------|---------|
@@ -108,14 +108,18 @@ Readings:
 ## 6. Reproduce
 
 ```bash
-# correctness (L0 + official 12 cases)
-python test_flash_kda.py
+# correctness (6 L0 cases, included in this PR)
+pytest test_flash_kda.py
 
 # performance (all shapes)
 python bench.py
 # performance + PyTorch reference baseline
 python bench.py --golden
 ```
+
+The official 12-case sweep (extreme g/bias values) and the fp64 golden cross-validation
+are outside this PR's scope (they require local NPU environment and additional
+scripts); results summarized in §7.
 
 ## 7. Accuracy
 

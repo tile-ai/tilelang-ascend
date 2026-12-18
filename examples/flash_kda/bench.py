@@ -85,23 +85,22 @@ def main():
     mod = __import__(args.module)
     fwd = mod.flash_kda_fwd
 
+    all_ok = True
     for T, H in [(128, 2), (256, 4), (512, 8), (1024, 16), (2048, 32), (8192, 96)]:
         try:
             bench(f"{args.module}", fwd, T, H)
         except Exception as e:
             print(f"[{args.module}] T={T} H={H}: FAILED {e}")
-            break
+            all_ok = False
+            raise
 
     if args.golden:
         for T, H in [(128, 2), (512, 8), (1024, 16), (2048, 32), (8192, 96)]:
-            try:
-                bench_golden(T, H)
-            except Exception as e:
-                print(f"[golden_pytorch] T={T} H={H}: FAILED {e}")
-                break
+            bench_golden(T, H)
+
+    if all_ok:
+        print("TEST PASSED!")
 
 
 if __name__ == "__main__":
     main()
-
-print("TEST PASSED!")

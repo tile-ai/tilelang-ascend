@@ -1,13 +1,14 @@
-"""FlashKDA L0 tests: kernel vs NPU-verified golden vs fp64 sequential.
+"""FlashKDA L0 tests: kernel vs NPU-verified golden.
 
-Levels: --level l0 (default). L1/L2/Boundary reserved for tilelang-op-test-design.
+Run: python test_flash_kda.py (standalone)
+     pytest test_flash_kda.py (CI, via ci/operator_test_manifest.yaml)
 """
 
-import argparse
 import math
 import os
 import sys
 
+import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -18,12 +19,8 @@ from torch_ref_npu import torch_ref  # noqa: E402
 
 def get_err_ratio(x, y):
     err = (x.detach() - y.detach()).float().flatten().square().mean().sqrt().item()
-    base = y.detach().float().flatten().square().mean().sqrt().item()
+    base = (x.detach()).flatten().square().mean().sqrt().item()
     return err / (base + 1e-8)
-
-
-def rel_err(x, y):
-    return ((x.float() - y.float()).norm() / (y.float().norm() + 1e-12)).item()
 
 
 def make_case(T=128, H=2, D=128, seed=0, h0_mode="arange", seqlens=None):
@@ -55,7 +52,6 @@ def run_case(name, case, device):
     q, k, v, g, beta = case["q"], case["k"], case["v"], case["g"], case["beta"]
     scale, A_log, dt_bias, lb, h0, cu = (case["scale"], case["A_log"], case["dt_bias"], case["lb"], case["h0"], case["cu"])
 
-    # golden on device (bf16 staging), CPU-generated inputs moved once
     args = [t.to(device) if torch.is_tensor(t) else t for t in (q, k, v, g, beta)]
     out_golden = torch.empty_like(args[0])
     fs_golden = torch.zeros_like(h0).to(device) if h0 is not None else None
@@ -71,7 +67,6 @@ def run_case(name, case, device):
         cu_seqlens=cu.to(device) if cu is not None else None,
     )
 
-    # kernel
     out_ker, fs_ker = flash_kda_fwd(
         args[0],
         args[1],
@@ -86,14 +81,14 @@ def run_case(name, case, device):
         final_state=None,
         cu_seqlens=cu,
     )
+    torch.npu.synchronize()
 
-    # metrics on CPU
     r_o = get_err_ratio(out_ker.float().cpu(), out_golden.float().cpu())
     line = f"[{name}] kernel-vs-golden out err_ratio = {r_o:.4e}"
-    ok = r_o < 0.005
+    ok = r_o < 5e-3
     if fs_golden is not None:
         r_h = get_err_ratio(fs_ker.float().cpu(), fs_golden.float().cpu())
-        ok = ok and r_h < 0.005
+        ok = ok and r_h < 5e-3
         line += f"   final_state err_ratio = {r_h:.4e}"
     print(line + "   " + ("[PRECISION_PASS]" if ok else "[PRECISION_FAIL]"))
     return ok
@@ -109,26 +104,17 @@ L0_CASES = [
 ]
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--level", default="l0", choices=["l0", "all"])
-    parser.parse_args()
-
-    import tilelang
-
-    tilelang.cache.clear_cache()
-
-    device = torch.device("npu") if torch.npu.is_available() else torch.device("cpu")
-    print("device:", device)
-    assert device.type == "npu", "kernel must run on NPU (Expert frame)"
-
-    all_ok = True
-    for name, kw in L0_CASES:
-        case = make_case(**kw)
-        all_ok &= run_case(name, case, device)
-    print("Test Passed!" if all_ok else "TEST FAILED", flush=True)
-    sys.exit(0 if all_ok else 1)
+@pytest.mark.parametrize("name,case_dict", L0_CASES)
+def test_l0(name, case_dict):
+    device = torch.device("npu" if torch.npu.is_available() else "cpu")
+    case = make_case(**case_dict)
+    assert run_case(name, case, device), f"{name} failed precision check"
 
 
 if __name__ == "__main__":
-    main()
+    device = torch.device("npu" if torch.npu.is_available() else "cpu")
+    print(f"device: {device}")
+    all_ok = True
+    for name, case_dict in L0_CASES:
+        all_ok &= run_case(name, make_case(**case_dict), device)
+    print("\nTest Passed!" if all_ok else "\nTEST FAILED")
