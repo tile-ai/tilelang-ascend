@@ -56,6 +56,12 @@ struct LowerArgs {
   bool disable_tma_lower;
   int resource_scope;
   FreshBufferNameCallback FreshBufferName;
+  // Per-pass record of the layout each UB buffer was last written with:
+  // 1 = element-dense (compact) rows (the flat bursts / column staging),
+  // 0 = classic 32B-slot rows (everything else). Populated by the copy
+  // lowering for its destinations and consulted by the narrow store to
+  // pick the matching read path. Owned by the lowering pass.
+  std::unordered_map<const VarNode *, int> *buffer_layout_kind = nullptr;
 };
 
 struct LayoutInferArgs {

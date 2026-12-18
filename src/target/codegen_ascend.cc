@@ -2790,12 +2790,22 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
         var_names.push_back(PrintExpr(expr));
       }
     }
+    // copy_gm_to_ub takes the destination buffer's full inner width as its
+    // trailing physInner argument (the tail-mask physical dim): a (M,1)
+    // tile reports 1 while a single-column slice of a wider tile reports
+    // the tile width, letting the template keep the classic slot-stepping
+    // form for the slice.
+    if (op_name.find("copy_gm_to_ub<") != std::string::npos) {
+      if (op->args.size() >= 9) {
+        var_names.push_back(PrintExpr(op->args[8]));
+      }
+    }
 
     this->PrintIndent();
     this->stream << op_name << "(" << dst_var_id << "[" << dst_offset << "], "
                  << src_var_id << "[" << src_offset << "]";
 
-    for (int i = 0; i < extra_args; ++i) {
+    for (size_t i = 0; i < var_names.size(); ++i) {
       this->stream << ", " << var_names[i];
     }
 

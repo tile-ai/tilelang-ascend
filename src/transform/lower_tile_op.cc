@@ -518,7 +518,7 @@ private:
     auto lowered = tile_op->Lower(
         LowerArgs{target_, thread_bounds, thread_var_->var, callback,
                   layout_map_, buffer_remap_, disable_tma_lower,
-                  resource_scope_, fresh_buffer_name},
+                  resource_scope_, fresh_buffer_name, &buffer_layout_kind_},
         analyzer_);
     return IRMutatorWithAnalyzer::VisitStmt(lowered);
   }
@@ -542,6 +542,9 @@ private:
   NameSupply buffer_name_supply_{""};
   Map<Var, Buffer> buffer_data_to_buffer_;
   Map<Buffer, Layout> layout_map_;
+  // Destination UB buffer -> the layout kind its last copy producer wrote
+  // (1 = element-dense compact rows, 0 = classic 32B-slot rows).
+  std::unordered_map<const VarNode *, int> buffer_layout_kind_;
   Map<Buffer, Buffer> buffer_remap_;
   // This is a workaround for cpu backend,
   // we need to define a thread_var for the serial loop.
