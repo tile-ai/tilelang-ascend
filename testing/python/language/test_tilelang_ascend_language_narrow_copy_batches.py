@@ -206,6 +206,45 @@ def test_narrow_strided_8bit_load_compiles(dtype):
     tilelang.compile(program, out_idx=[-1], pass_configs=PASS_CONFIGS, target="ascendc")
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_partial_valid_strided_store_keeps_classic(dtype):
+    """A runtime-valid (17 of 32 rows) strided store of a classic
+    slot-pitched tile must keep the classic store; the compact pack reads
+    element-dense rows and would spread the first row value across a 32B
+    slot group (the 736293b8 baseline writes only the first row for the
+    scalar-source shape)."""
+    M, W = 17, 64
+    torch_dtype = getattr(torch, dtype)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, W), dtype),
+        B: T.Tensor((M, W), dtype),
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((32, 1), dtype)
+            if vid == 0:
+                T.copy(A[0, 0], ub, pad_value=0.0)
+                T.copy(ub[0:M, 0:1], B[:, 0:1])
+
+    kernel = tilelang.compile(main, target="ascendc", pass_configs=PASS_CONFIGS)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    src = torch.full((M, W), -7.0, dtype=torch_dtype)
+    src[0, 0] = 5.0
+    out = torch.full((M, W), -7.0, dtype=torch_dtype, device="npu")
+    kernel(src.npu(), out)
+    torch.npu.synchronize()
+    expected = torch.full((M, W), -7.0, dtype=torch_dtype)
+    expected[0, 0] = 5.0
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
 def make_wide_slice(M, UBW, dtype):
     @T.prim_func
     def main(

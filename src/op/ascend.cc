@@ -717,18 +717,21 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
         (col_dtype.is_int() || col_dtype.is_uint() || col_dtype.is_float())));
   // The 2D (M,1) form only supports the 16/32-bit types the pack/unpack
   // helpers can carry; other dtypes keep the classic 2D path unchanged.
-  // The row bound for the staging decision is the COPY REGION's rows
-  // (dst_extents[0]), not the destination buffer's: a 32-row slice of a
-  // (4096,1) tile must stage like any other 32-row (M,1) region, while a
-  // genuinely larger region keeps the classic batched path.
-  const auto *reg2_rows = dst_extents[0].as<IntImmNode>();
+  // The staging decision uses the destination TILE's rows on both the load
+  // and the store side so their layouts can never disagree: a (4096,1)
+  // tile keeps the classic slot layout end to end (the 736293b8 behaviour
+  // for a 32-row slice of such a tile), and only tiles up to 4095 rows
+  // stage through the column pack / unpack. Genuinely larger regions keep
+  // the classic batched path.
+  const auto *dst2_rows =
+      dst->shape.size() == 2 ? dst->shape[0].as<IntImmNode>() : nullptr;
   const bool compact_column_load =
       config.gm2ub &&
       (dst->shape.size() == 1 ||
        (dst->shape.size() == 2 && is_one(dst->shape.back()) &&
         !analyzer->CanProve(strideN == validCol_src) && col_dtype_supported &&
-        reg2_rows != nullptr && reg2_rows->value > 1 &&
-        reg2_rows->value <= 4095 &&
+        dst2_rows != nullptr && dst2_rows->value > 1 &&
+        dst2_rows->value <= 4095 &&
         analyzer->CanProve(validRow_src == dst_extents[0]))) &&
       src_active.size() == 2 && is_one(src_extents.back());
   if ((compact_column_store || compact_column_load) &&
@@ -877,7 +880,12 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       src->shape.size() >= 2 ? src->shape.back().as<IntImmNode>() : nullptr;
   bool narrow_rows_store =
       config.ub2gm && src_last_imm != nullptr && src_last_imm->value == 1 &&
-      (target_model == "ascendc" || target_model == "auto");
+      (target_model == "ascendc" || target_model == "auto") &&
+      // The compact pack reads element-dense rows, which only the full-tile
+      // producers write (the contiguous flat bursts and the static full-row
+      // column staging). A partial-valid store of a classic slot-pitched
+      // tile (e.g. a runtime-valid tail) must keep the classic store.
+      (fold_copy || analyzer->CanProve(validRow_dst == src->shape[0]));
   if (narrow_rows_store && !analyzer->CanProve(validRow_dst <= Integer(1))) {
     const DataType dtype = src->dtype;
     const bool packable_dtype =
