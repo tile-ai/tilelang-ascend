@@ -543,10 +543,15 @@ def group_norm(x, gamma, beta, num_groups, epsilon=1e-5):
     block_num_base = N * num_groups
     if s_num > 1:
         max_split = CORE_NUM // block_num_base
-        split_factor = max(1, min(max_split, 20))
+        # Every core of a group runs the whole Pass-1 statistics pass over the
+        # group, so never launch more cores per group than there are s-blocks
+        # to hand out: a surplus core only redoes mean/var and writes nothing.
+        split_factor = max(1, min(max_split, 20, s_num))
     else:
         split_factor = 1
     if split_factor > 2:
+        block_S_db = block_S
+        s_num_db = s_num
         # the split>2 serial path never touches data_buf_db (dead-code
         # eliminated) — recompute block_S with the lighter footprint
         bs3 = _find_block_S(S, cpg, dtype_str, split3=True)
@@ -555,7 +560,14 @@ def group_norm(x, gamma, beta, num_groups, epsilon=1e-5):
             s_num = (S + block_S - 1) // block_S
             S_padded = s_num * block_S
             max_split = CORE_NUM // block_num_base
-            split_factor = max(1, min(max_split, 20))
+            split_factor = max(1, min(max_split, 20, s_num))
+            if split_factor <= 2:
+                # The lighter block_S leaves too few s-blocks for the split>2
+                # path: fall back to the double-buffered path, whose block_S
+                # must keep the all-buffers-live footprint.
+                block_S = block_S_db
+                s_num = s_num_db
+                S_padded = s_num * block_S
     s_num_v0 = (s_num + split_factor - 1) // split_factor
     s_num_v1 = s_num // split_factor
 
