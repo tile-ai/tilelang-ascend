@@ -290,50 +290,27 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             coeff_b = T.decl_buffer((rows, num_heads), "float32", data=dnos.data, scope="shared.ub")
 
             # Per-row metadata: one scalar GM read each for the whole block.
-            r0 = T.alloc_var("int32")
-            r0 = row0
-            r1 = T.alloc_var("int32")
-            r1 = row1
             tr = T.alloc_var("int32")
-            tr = page_table_rows[r0]
-            tr_c = T.alloc_var("int32")
-            tr_c = T.max(T.min(tr, num_page_rows - 1), 0)
+            tr = page_table_rows[row0]
             tr1 = T.alloc_var("int32")
-            tr1 = page_table_rows[r1]
-            tr1_c = T.alloc_var("int32")
-            tr1_c = T.max(T.min(tr1, num_page_rows - 1), 0)
+            tr1 = page_table_rows[row1]
             st = T.alloc_var("int32")
-            st = pool_starts[r0]
+            st = pool_starts[row0]
             en = T.alloc_var("int32")
-            en = pool_ends[r0]
+            en = pool_ends[row0]
             st1 = T.alloc_var("int32")
-            st1 = pool_starts[r1]
+            st1 = pool_starts[row1]
             en1 = T.alloc_var("int32")
-            en1 = pool_ends[r1]
+            en1 = pool_ends[row1]
             shared = T.alloc_var("int32")
             shared = T.if_then_else(tr == tr1, 1, 0)
-            hi = T.alloc_var("int32")
-            hi = T.min(en, max_num_pools)
-            hi1 = T.alloc_var("int32")
+            hi0 = T.min(en, max_num_pools)
             hi1 = T.min(en1, max_num_pools)
-            act0 = T.alloc_var("int32")
-            act0 = T.if_then_else(
-                tr >= 0 and tr < num_page_rows and st < hi and tile0 * tile_pools < hi and (tile0 + pages_per_block) * tile_pools > st,
-                1,
-                0,
+            inact0 = tr < 0 or tr >= num_page_rows or st >= hi0 or tile0 * tile_pools >= hi0 or (tile0 + pages_per_block) * tile_pools <= st
+            inact1 = (
+                tr1 < 0 or tr1 >= num_page_rows or st1 >= hi1 or tile0 * tile_pools >= hi1 or (tile0 + pages_per_block) * tile_pools <= st1
             )
-            act1 = T.alloc_var("int32")
-            act1 = T.if_then_else(
-                tr1 >= 0
-                and tr1 < num_page_rows
-                and st1 < hi1
-                and tile0 * tile_pools < hi1
-                and (tile0 + pages_per_block) * tile_pools > st1,
-                1,
-                0,
-            )
-            swp = T.alloc_var("int32")
-            if act0 == 0 and act1 == 0:
+            if inact0 and inact1:
                 # Neither row has an active pool in this block: every lane of both
                 # rows is -inf, written without decode, GEMM or post-processing.
                 T.tile.fill(logits_v, -T.infinity("float32"))
@@ -343,7 +320,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(
                         logits_v2d,
                         logits[
-                            r0 : r0 + 1,
+                            row0 : row0 + 1,
                             (tile0 + page0 + 2 * b) * tile_pools : (tile0 + page0 + 2 * b + 2) * tile_pools,
                         ],
                     )
@@ -351,34 +328,27 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(
                         logits_v2d,
                         logits[
-                            r1 : r1 + 1,
+                            row1 : row1 + 1,
                             (tile0 + page0 + 2 * b) * tile_pools : (tile0 + page0 + 2 * b + 2) * tile_pools,
                         ],
                     )
             else:
-                if act0 == 0:
-                    # Only row 1 is active in this block: swap the row roles so the
-                    # active row takes the primary decode path and the inactive
-                    # sibling's decode, GEMM and post-processing are skipped.
-                    swp = r0
-                    r0 = r1
-                    r1 = swp
-                    swp = tr
-                    tr = tr1
-                    tr1 = swp
-                    swp = tr_c
-                    tr_c = tr1_c
-                    tr1_c = swp
-                    swp = st
-                    st = st1
-                    st1 = swp
-                    swp = en
-                    en = en1
-                    en1 = swp
-                    swp = hi
-                    hi = hi1
-                    hi1 = swp
-                    act1 = 0
+                # Row roles as plain expressions (no mutable scalars, so no extra
+                # pipeline barriers): when only row 1 is active in this block the
+                # two rows are swapped so the active row takes the primary decode,
+                # GEMM and post-processing path and the inactive sibling is skipped.
+                sw = T.if_then_else(inact0, 1, 0)
+                r0 = T.if_then_else(sw == 1, row1, row0)
+                r1 = T.if_then_else(sw == 1, row0, row1)
+                tr_a = T.if_then_else(sw == 1, tr1, tr)
+                tr_b = T.if_then_else(sw == 1, tr, tr1)
+                tr_a_c = T.max(T.min(tr_a, num_page_rows - 1), 0)
+                tr_b_c = T.max(T.min(tr_b, num_page_rows - 1), 0)
+                st_a = T.if_then_else(sw == 1, st1, st)
+                en_a = T.if_then_else(sw == 1, en1, en)
+                st_b = T.if_then_else(sw == 1, st, st1)
+                en_b = T.if_then_else(sw == 1, en, en1)
+                row1_on = T.if_then_else(inact0, 0, T.if_then_else(inact1, 0, 1))
                 # 1. Decode row0's pages (slot 0) and, when the rows use different
                 #    page-table rows, row1's pages (slot 1).
                 T.tile.fill(mask_all, 0.0)
@@ -388,15 +358,15 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     jb = 2 * p + 1
                     tile_a = tile0 + page0 + ja
                     page_c_a = T.max(T.min(tile_a, max_pages - 1), 0)
-                    entry_a = pool_page_table[tr_c, page_c_a]
+                    entry_a = pool_page_table[tr_a_c, page_c_a]
                     blk_a = T.max(T.min(entry_a, num_blocks - 1), 0)
                     tile_b = tile0 + page0 + jb
                     page_c_b = T.max(T.min(tile_b, max_pages - 1), 0)
-                    entry_b = pool_page_table[tr_c, page_c_b]
+                    entry_b = pool_page_table[tr_a_c, page_c_b]
                     blk_b = T.max(T.min(entry_b, num_blocks - 1), 0)
-                    if tr < 0 or tr >= num_page_rows or tile_a >= max_pages or entry_a < 0 or entry_a >= num_blocks:
+                    if tr_a < 0 or tr_a >= num_page_rows or tile_a >= max_pages or entry_a < 0 or entry_a >= num_blocks:
                         T.tile.fill(mask_all[ja : ja + 1, 0:tile_pools], -T.infinity("float32"))
-                    if tr < 0 or tr >= num_page_rows or tile_b >= max_pages or entry_b < 0 or entry_b >= num_blocks:
+                    if tr_a < 0 or tr_a >= num_page_rows or tile_b >= max_pages or entry_b < 0 or entry_b >= num_blocks:
                         T.tile.fill(mask_all[jb : jb + 1, 0:tile_pools], -T.infinity("float32"))
 
                     T.copy(k_cache[blk_a, 0:tile_pools, 0:head_dim], key_u8)
@@ -457,15 +427,15 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         workspace_keys[cid, jb, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
                     )
 
-                    if act1 == 1:  # noqa: SIM102 - mirrors the Cube-side nesting for flag pairing
+                    if row1_on == 1:  # noqa: SIM102 - mirrors the Cube-side nesting for flag pairing
                         if shared == 0:
-                            entry1_a = pool_page_table[tr1_c, page_c_a]
+                            entry1_a = pool_page_table[tr_b_c, page_c_a]
                             blk1_a = T.max(T.min(entry1_a, num_blocks - 1), 0)
-                            entry1_b = pool_page_table[tr1_c, page_c_b]
+                            entry1_b = pool_page_table[tr_b_c, page_c_b]
                             blk1_b = T.max(T.min(entry1_b, num_blocks - 1), 0)
-                            if tr1 < 0 or tr1 >= num_page_rows or tile_a >= max_pages or entry1_a < 0 or entry1_a >= num_blocks:
+                            if tr_b < 0 or tr_b >= num_page_rows or tile_a >= max_pages or entry1_a < 0 or entry1_a >= num_blocks:
                                 T.tile.fill(mask_all1[ja : ja + 1, 0:tile_pools], -T.infinity("float32"))
-                            if tr1 < 0 or tr1 >= num_page_rows or tile_b >= max_pages or entry1_b < 0 or entry1_b >= num_blocks:
+                            if tr_b < 0 or tr_b >= num_page_rows or tile_b >= max_pages or entry1_b < 0 or entry1_b >= num_blocks:
                                 T.tile.fill(mask_all1[jb : jb + 1, 0:tile_pools], -T.infinity("float32"))
 
                             T.copy(k_cache[blk1_a, 0:tile_pools, 0:head_dim], key_u8)
@@ -557,7 +527,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(scores_l0c, workspace_scores[cid, ja, 0:two_pages, 0:num_heads])
                     T.gemm_v0(key_l1_b, q_l1, scores_l0c_b, transpose_B=True, init=True)
                     T.copy(scores_l0c_b, workspace_scores[cid, jb, 0:two_pages, 0:num_heads])
-                    if act1 == 1:
+                    if row1_on == 1:
                         if shared == 0:
                             T.copy(workspace_keys[cid, aiv_pages + ja, 0:two_pages, 0:head_dim], key_l1)
                             T.copy(workspace_keys[cid, aiv_pages + jb, 0:two_pages, 0:head_dim], key_l1_b)
@@ -569,7 +539,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                 # 3. Vector: row 0 for every batch, then row 1 for every batch when
                 #    it is active in this block (ReLU gate, head weights, 32-head
                 #    reduce, per-pool scale, masks, write).  The row 1 loop sits
-                #    behind a single act1 branch so the hot loops stay branch-free.
+                #    behind a single row1_on branch so the hot loops stay branch-free.
                 T.copy(weights[r0, 0:num_heads], w_ub)
                 T.copy(weights[r1, 0:num_heads], w_ub_b)
                 T.tile.broadcast(coeff, w_ub, axis=0)
@@ -611,19 +581,19 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.tile.compare(m1, mask_b1, T.float32(0), "GE")
                     T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                     base = (tile0 + page0 + 2 * b) * tile_pools
-                    if base < st or base + rows > en or base + rows > max_num_pools:
+                    if base < st_a or base + rows > en_a or base + rows > max_num_pools:
                         T.tile.createvecindex(idx, 0)
                         T.tile.add(idx, idx, T.int32(base))
                         T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
-                        T.tile.compare(m1, idx_f, T.float32(st), "GE")
-                        T.tile.compare(m2, idx_f, T.float32(T.min(en, max_num_pools)), "LT")
+                        T.tile.compare(m1, idx_f, T.float32(st_a), "GE")
+                        T.tile.compare(m2, idx_f, T.float32(T.min(en_a, max_num_pools)), "LT")
                         T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                         T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
                     T.copy(logits_v2d, logits[r0 : r0 + 1, base : base + rows])
                     T.set_flag("mte3", "v", 0)
-                if act1 == 1:
+                if row1_on == 1:
                     for b in T.serial(batches):
                         # ---- row 1 ----
                         T.copy(
@@ -657,12 +627,12 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         T.tile.compare(m1, mask_b1, T.float32(0), "GE")
                         T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                         base = (tile0 + page0 + 2 * b) * tile_pools
-                        if base < st1 or base + rows > en1 or base + rows > max_num_pools:
+                        if base < st_b or base + rows > en_b or base + rows > max_num_pools:
                             T.tile.createvecindex(idx, 0)
                             T.tile.add(idx, idx, T.int32(base))
                             T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
-                            T.tile.compare(m1, idx_f, T.float32(st1), "GE")
-                            T.tile.compare(m2, idx_f, T.float32(T.min(en1, max_num_pools)), "LT")
+                            T.tile.compare(m1, idx_f, T.float32(st_b), "GE")
+                            T.tile.compare(m2, idx_f, T.float32(T.min(en_b, max_num_pools)), "LT")
                             T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                             T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                         T.set_flag("v", "mte3", 0)
