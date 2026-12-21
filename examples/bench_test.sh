@@ -97,9 +97,25 @@ fi
 if [ -n "$EXPERIMENT_DIRS" ]; then
     IFS=' ' read -ra EXP_DIR_ARRAY <<< "$EXPERIMENT_DIRS"
 fi
-# 统一去除增量目录参数开头多余的 ./ 前缀，避免拼接出 ././xxx 导致排他锁模式匹配失败
-DIR_ARRAY=("${DIR_ARRAY[@]#./}")
-EXP_DIR_ARRAY=("${EXP_DIR_ARRAY[@]#./}")
+# 归一化增量目录参数：去除重复的 ./ 前缀、重复斜杠与末尾的 / 或 /.，并过滤空项，
+# 避免拼接出 ././xxx 导致排他锁模式匹配失败、或空项意外扩大收集范围
+normalize_dirs() {
+    local -n arr="$1"
+    local d out=()
+    for d in "${arr[@]}"; do
+        while [[ "$d" == ./* ]]; do d=${d#./}; done
+        while [[ "$d" == *//* ]]; do d=${d//\/\//\/}; done
+        while [[ "$d" == */ || "$d" == */. ]]; do
+            [[ "$d" == */ ]] && d=${d%/}
+            [[ "$d" == */. ]] && d=${d%/.}
+        done
+        [ -n "$d" ] || continue
+        out+=("$d")
+    done
+    arr=("${out[@]}")
+}
+normalize_dirs DIR_ARRAY
+normalize_dirs EXP_DIR_ARRAY
 if [ -n "$TEST_DIRS" ] || [ -n "$EXPERIMENT_DIRS" ]; then
     echo "Running incremental tests - examples: [${DIR_ARRAY[*]}] experiment: [${EXP_DIR_ARRAY[*]}]"
 else
@@ -375,10 +391,10 @@ if [ "$ENABLE_COVERAGE" = true ] || [ "$ENABLE_CPP_COVERAGE" = true ]; then
     OPERATOR_TESTS=()
     OPERATOR_SCOPE_ARGS=()
     if [ -n "$TEST_DIRS" ]; then
-        OPERATOR_SCOPE_ARGS+=(--dirs $TEST_DIRS)
+        OPERATOR_SCOPE_ARGS+=(--dirs "${DIR_ARRAY[@]}")
     fi
     if [ -n "$EXPERIMENT_DIRS" ]; then
-        OPERATOR_SCOPE_ARGS+=(--experiment-dirs $EXPERIMENT_DIRS)
+        OPERATOR_SCOPE_ARGS+=(--experiment-dirs "${EXP_DIR_ARRAY[@]}")
     fi
     if [ -f "$OPERATOR_TEST_RESOLVER" ]; then
         while IFS= read -r operator_test; do
