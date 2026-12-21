@@ -68,7 +68,7 @@ Device-side notes:
     through a 1D alias of the 2D buffer and the reduced logits through a 2D
     alias, which the auto sync pass cannot follow, so both hand-offs (MTE2 ->
     V before the scale broadcast, V -> MTE3 before the logits copies) are
-    issued explicitly with event id 0.  A two-step reduce_min over the staged
+    issued explicitly with event id 0.  One flat-row reduce_min over the staged
     scales, read back once per block, selects the fast path (scale after the
     head reduce, head-weight broadcast hoisted out of the batch loop); the
     general path keeps the per-head scale broadcast for negative/NaN scales.
@@ -271,8 +271,10 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             idx_f = T.alloc_ub((rows_pad,), "float32")
             m1 = T.alloc_ub((rows_pad,), "uint8")
             m2 = T.alloc_ub((rows_pad,), "uint8")
-            scales_min_row = T.alloc_ub((aiv_pages, 1), "float32")
             scales_min = T.alloc_ub((1, 1), "float32")
+            scales_min1 = T.alloc_ub((1, 1), "float32")
+            scales_flat = T.decl_buffer((1, aiv_pages * tile_pools), "float32", data=scales.data, scope="shared.ub")
+            scales1_flat = T.decl_buffer((1, aiv_pages * tile_pools), "float32", data=scales1.data, scope="shared.ub")
 
             # E4M3 decode temporaries (one whole 64-pool page).
             dbyte = T.alloc_ub((tile_pools, head_dim), "int16")
@@ -502,17 +504,18 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(scales, scales1)
                     T.copy(mask_all, mask_all1)
 
-                # Per-row negative-scale detection (a NaN also takes the general path).
-                T.reduce_min(scales, scales_min_row, dim=-1)
-                T.reduce_min(scales_min_row, scales_min, dim=0)
+                # Per-row negative-scale detection (a NaN also takes the general path):
+                # one flat-row min over the whole staged scales buffer (the two-step
+                # [aiv_pages, 1] form went through the padded adv-API ReduceMin, which
+                # read past the buffer and only saw the first page).
+                T.reduce_min(scales_flat, scales_min, dim=-1)
+                T.reduce_min(scales1_flat, scales_min1, dim=-1)
                 scale_ok = T.alloc_var("float32")
                 with T.Scope("V"):
                     scale_ok = scales_min[0, 0]
-                T.reduce_min(scales1, scales_min_row, dim=-1)
-                T.reduce_min(scales_min_row, scales_min, dim=0)
                 scale_ok1 = T.alloc_var("float32")
                 with T.Scope("V"):
-                    scale_ok1 = scales_min[0, 0]
+                    scale_ok1 = scales_min1[0, 0]
 
                 # 2. Cube: two 128x32 GEMMs per page pair per row; row 1 reuses the
                 #    loaded keys when it shares row 0's page table row.
@@ -780,8 +783,8 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
             idx_f = T.alloc_ub((rows_pad,), "float32")
             m1 = T.alloc_ub((rows_pad,), "uint8")
             m2 = T.alloc_ub((rows_pad,), "uint8")
-            scales_min_row = T.alloc_ub((aiv_pages, 1), "float32")
             scales_min = T.alloc_ub((1, 1), "float32")
+            scales_flat = T.decl_buffer((1, aiv_pages * tile_pools), "float32", data=scales.data, scope="shared.ub")
 
             # E4M3 decode temporaries (one whole 64-pool page).
             dbyte = T.alloc_ub((tile_pools, head_dim), "int16")
@@ -906,9 +909,11 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
                 # Non-negative per-pool scales allow the scale multiply after the
                 # 32-head reduce: sum_h w_h relu(s x_h) = s * sum_h w_h relu(x_h).
                 # Detect any negative scale once per block (a NaN also fails the
-                # >= 0 test and takes the general per-head branch).
-                T.reduce_min(scales, scales_min_row, dim=-1)
-                T.reduce_min(scales_min_row, scales_min, dim=0)
+                # >= 0 test and takes the general per-head branch); one flat-row min
+                # over the whole staged buffer (the two-step [aiv_pages, 1] form went
+                # through the padded adv-API ReduceMin, which read past the buffer and
+                # only saw the first page).
+                T.reduce_min(scales_flat, scales_min, dim=-1)
 
                 # 2. Cube: one 128x32 GEMM per page, two pages per iteration.
                 T.copy(query[row, 0:num_heads, 0:head_dim], q_l1)

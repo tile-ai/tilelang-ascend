@@ -231,6 +231,21 @@ def test_glm53_kpool_logits_scale_paths() -> None:
     inputs["scale_cache"] = scale
     assert torch.isfinite(check(inputs)).all()
 
+    # A negative scale on a later page of the block (page 1, not page 0) must be
+    # detected as well: the block-level min has to cover every staged page.
+    inputs = _make_case(2, 128, 4, table_shape=(2, 2), starts=[0, 0], ends=[128, 128])
+    scale = inputs["scale_cache"].clone()
+    scale[1, :32] = -scale[1, :32]  # block 1 -> row 0 page 1 (AIV 0 second page)
+    inputs["scale_cache"] = scale
+    assert torch.isfinite(check(inputs)).all()
+
+    # Same for the paired kernel (R=4): a negative scale on row 0/1's page 1.
+    inputs = _make_case(4, 128, 4, table_shape=(2, 2), starts=[0] * 4, ends=[128] * 4, table_rows=[0, 0, 1, 1])
+    scale = inputs["scale_cache"].clone()
+    scale[1, :32] = -scale[1, :32]
+    inputs["scale_cache"] = scale
+    assert torch.isfinite(check(inputs)).all()
+
 
 @pytest.mark.parametrize("num_rows", [2, 4])
 def test_glm53_kpool_logits_signed_weight_cancellation(num_rows: int) -> None:
