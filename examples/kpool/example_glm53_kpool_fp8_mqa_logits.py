@@ -21,7 +21,7 @@ cover the reinterpret aliases that automatic synchronization may miss.
 One flat minimum over the block's staged scales selects the nonnegative
 scale-after-reduce path; negative or NaN scales keep the per-head order.
 The UB allocation stays below the 184 KB user limit of the target.
-See benchmark_fp8_mqa_logits.md for the layout and measured tradeoffs.
+See benchmark_fp8_mqa_logits.md for the execution model and measurements.
 """
 
 import torch
@@ -56,12 +56,49 @@ MAX_PAGES_PER_BLOCK = 16
 # whole-page decode buffers.
 POST_BATCH_PAGES = 2
 
+
+def _check_head_geometry(num_heads: int, head_dim: int) -> None:
+    if num_heads != GLM53_INDEX_HEADS:
+        raise ValueError(f"GLM-5.3 indexer requires num_heads={GLM53_INDEX_HEADS}, got {num_heads}")
+    if head_dim != GLM53_HEAD_DIM:
+        raise ValueError(f"GLM-5.3 indexer requires head_dim={GLM53_HEAD_DIM}, got {head_dim}")
+
+
 PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: True,
     tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: True,
     tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_SYNC: True,
     tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: True,
 }
+
+
+@T.macro
+def _decode_normal_half(key_u8, dbyte_f, dbyte, dnos, dtmp, dmag, tile_elems):
+    # E4M3 bytes -> BF16 bits in int16 lanes: sign and normal magnitude.
+    T.tile.cast(dbyte_f, key_u8, "CAST_NONE", tile_elems)
+    T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
+    T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
+    T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
+    T.tile.sub(dnos, dbyte, dtmp)
+    T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
+    T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
+    T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
+
+
+@T.macro
+def _decode_subnormal_half(dnos, dtmp, dmag, dbyte, sub_candidate_f, key_ub, key_ub_i16, tile_elems):
+    # Subnormal candidate, mask merge and sign.  For dnos < 8, dnos == (dnos & 7);
+    # the mask discards all other lanes, so extracting the mantissa separately is
+    # redundant.
+    T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
+    T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
+    T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
+    T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
+    T.tile.bitwise_rshift(dnos, dnos, 15)
+    T.tile.sub(dbyte, key_ub_i16, dmag)
+    T.tile.bitwise_and(dbyte, dbyte, dnos)
+    T.tile.add(dmag, dmag, dbyte)
+    T.tile.add(key_ub_i16, dtmp, dmag)
 
 
 @tilelang.jit(out_idx=[8], workspace_idx=[9, 10], pass_configs=PASS_CONFIGS)
@@ -85,10 +122,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
     """
     if page_size != GLM53_PAGE_SIZE:
         raise ValueError(f"GLM-5.3 k-pool requires page_size={GLM53_PAGE_SIZE}, got {page_size}")
-    if num_heads != GLM53_INDEX_HEADS:
-        raise ValueError(f"GLM-5.3 indexer requires num_heads={GLM53_INDEX_HEADS}, got {num_heads}")
-    if head_dim != GLM53_HEAD_DIM:
-        raise ValueError(f"GLM-5.3 indexer requires head_dim={GLM53_HEAD_DIM}, got {head_dim}")
+    _check_head_geometry(num_heads, head_dim)
     if num_rows <= 0 or num_rows % 2:
         raise ValueError(f"the paired kernel requires a positive even num_rows, got {num_rows}")
     if pages_per_block < 4 or pages_per_block > MAX_PAGES_PER_BLOCK or pages_per_block % 4:
@@ -103,7 +137,7 @@ def glm53_kpool_fp8_mqa_logits_kernel(
     aiv_pages = pages_per_block // 2
     pairs = aiv_pages // 2
     # One post-processing batch = one decode pair = two whole pages (128 lanes).
-    batch = 2
+    batch = POST_BATCH_PAGES
     batches = pairs
     rows = batch * tile_pools
     rows_pad = ((rows + 63) // 64) * 64
@@ -265,29 +299,11 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     T.copy(k_cache[blk_a, 0:tile_pools, 0:head_dim], key_u8)
                     T.copy(scale_cache[blk_a : blk_a + 1, 0:tile_pools], scales[ja : ja + 1, 0:tile_pools])
 
-                    # Page A: E4M3 bytes -> BF16 bits in int16 lanes, 17 vector ops.
-                    # Prefetch B between the normal and subnormal paths of A.
-                    T.tile.cast(dbyte_f, key_u8, "CAST_NONE", tile_elems)
-                    T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
-                    T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
-                    T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
-                    T.tile.sub(dnos, dbyte, dtmp)
-                    T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
-                    T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
-                    T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
+                    # Page A; the copies of B below overlap its subnormal half.
+                    _decode_normal_half(key_u8, dbyte_f, dbyte, dnos, dtmp, dmag, tile_elems)
                     T.copy(k_cache[blk_b, 0:tile_pools, 0:head_dim], key_u8_b)
                     T.copy(scale_cache[blk_b : blk_b + 1, 0:tile_pools], scales[jb : jb + 1, 0:tile_pools])
-                    # For dnos < 8, dnos == (dnos & 7). The mask discards all
-                    # other lanes, so extracting the mantissa separately is redundant.
-                    T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
-                    T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                    T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
-                    T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
-                    T.tile.bitwise_rshift(dnos, dnos, 15)
-                    T.tile.sub(dbyte, key_ub_i16, dmag)
-                    T.tile.bitwise_and(dbyte, dbyte, dnos)
-                    T.tile.add(dmag, dmag, dbyte)
-                    T.tile.add(key_ub_i16, dtmp, dmag)
+                    _decode_subnormal_half(dnos, dtmp, dmag, dbyte, sub_candidate_f, key_ub, key_ub_i16, tile_elems)
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
                     T.copy(
@@ -296,23 +312,8 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     )
 
                     # Page B: the copies above are already in flight.
-                    T.tile.cast(dbyte_f, key_u8_b, "CAST_NONE", tile_elems)
-                    T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
-                    T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
-                    T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
-                    T.tile.sub(dnos, dbyte, dtmp)
-                    T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
-                    T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
-                    T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                    T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
-                    T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                    T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
-                    T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
-                    T.tile.bitwise_rshift(dnos, dnos, 15)
-                    T.tile.sub(dbyte, key_ub_i16, dmag)
-                    T.tile.bitwise_and(dbyte, dbyte, dnos)
-                    T.tile.add(dmag, dmag, dbyte)
-                    T.tile.add(key_ub_i16, dtmp, dmag)
+                    _decode_normal_half(key_u8_b, dbyte_f, dbyte, dnos, dtmp, dmag, tile_elems)
+                    _decode_subnormal_half(dnos, dtmp, dmag, dbyte, sub_candidate_f, key_ub, key_ub_i16, tile_elems)
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
                     T.copy(
@@ -334,29 +335,11 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                             T.copy(k_cache[blk1_a, 0:tile_pools, 0:head_dim], key_u8)
                             T.copy(scale_cache[blk1_a : blk1_a + 1, 0:tile_pools], scales1[ja : ja + 1, 0:tile_pools])
 
-                            # Page A: E4M3 bytes -> BF16 bits in int16 lanes, 17 vector ops.
-                            # Prefetch B between the normal and subnormal paths of A.
-                            T.tile.cast(dbyte_f, key_u8, "CAST_NONE", tile_elems)
-                            T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
-                            T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
-                            T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
-                            T.tile.sub(dnos, dbyte, dtmp)
-                            T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
-                            T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
-                            T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
+                            # Page A; the copies of B below overlap its subnormal half.
+                            _decode_normal_half(key_u8, dbyte_f, dbyte, dnos, dtmp, dmag, tile_elems)
                             T.copy(k_cache[blk1_b, 0:tile_pools, 0:head_dim], key_u8_b)
                             T.copy(scale_cache[blk1_b : blk1_b + 1, 0:tile_pools], scales1[jb : jb + 1, 0:tile_pools])
-                            # For dnos < 8, dnos == (dnos & 7). The mask discards all
-                            # other lanes, so extracting the mantissa separately is redundant.
-                            T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
-                            T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                            T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
-                            T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
-                            T.tile.bitwise_rshift(dnos, dnos, 15)
-                            T.tile.sub(dbyte, key_ub_i16, dmag)
-                            T.tile.bitwise_and(dbyte, dbyte, dnos)
-                            T.tile.add(dmag, dmag, dbyte)
-                            T.tile.add(key_ub_i16, dtmp, dmag)
+                            _decode_subnormal_half(dnos, dtmp, dmag, dbyte, sub_candidate_f, key_ub, key_ub_i16, tile_elems)
                             T.set_flag("v", "mte3", 0)
                             T.wait_flag("v", "mte3", 0)
                             T.copy(
@@ -365,23 +348,8 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                             )
 
                             # Page B: the copies above are already in flight.
-                            T.tile.cast(dbyte_f, key_u8_b, "CAST_NONE", tile_elems)
-                            T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
-                            T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
-                            T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
-                            T.tile.sub(dnos, dbyte, dtmp)
-                            T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
-                            T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
-                            T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                            T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
-                            T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                            T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
-                            T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
-                            T.tile.bitwise_rshift(dnos, dnos, 15)
-                            T.tile.sub(dbyte, key_ub_i16, dmag)
-                            T.tile.bitwise_and(dbyte, dbyte, dnos)
-                            T.tile.add(dmag, dmag, dbyte)
-                            T.tile.add(key_ub_i16, dtmp, dmag)
+                            _decode_normal_half(key_u8_b, dbyte_f, dbyte, dnos, dtmp, dmag, tile_elems)
+                            _decode_subnormal_half(dnos, dtmp, dmag, dbyte, sub_candidate_f, key_ub, key_ub_i16, tile_elems)
                             T.set_flag("v", "mte3", 0)
                             T.wait_flag("v", "mte3", 0)
                             T.copy(
@@ -572,10 +540,7 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
     """
     if page_size != GLM53_PAGE_SIZE:
         raise ValueError(f"GLM-5.3 k-pool requires page_size={GLM53_PAGE_SIZE}, got {page_size}")
-    if num_heads != GLM53_INDEX_HEADS:
-        raise ValueError(f"GLM-5.3 indexer requires num_heads={GLM53_INDEX_HEADS}, got {num_heads}")
-    if head_dim != GLM53_HEAD_DIM:
-        raise ValueError(f"GLM-5.3 indexer requires head_dim={GLM53_HEAD_DIM}, got {head_dim}")
+    _check_head_geometry(num_heads, head_dim)
     if pages_per_block < 4 or pages_per_block > MAX_PAGES_PER_BLOCK or pages_per_block % 4:
         raise ValueError(f"pages_per_block must be a multiple of 4 in [4, {MAX_PAGES_PER_BLOCK}], got {pages_per_block}")
 
@@ -588,7 +553,7 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
     aiv_pages = pages_per_block // 2
     pairs = aiv_pages // 2
     # One post-processing batch = one decode pair = two whole pages (128 lanes).
-    batch = 2
+    batch = POST_BATCH_PAGES
     batches = pairs
     rows = batch * tile_pools
     rows_pad = ((rows + 63) // 64) * 64
@@ -704,29 +669,11 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
                     T.copy(k_cache[blk_a, 0:tile_pools, 0:head_dim], key_u8)
                     T.copy(scale_cache[blk_a : blk_a + 1, 0:tile_pools], scales[ja : ja + 1, 0:tile_pools])
 
-                    # Page A: E4M3 bytes -> BF16 bits in int16 lanes, 17 vector ops.
-                    # Prefetch B between the normal and subnormal paths of A.
-                    T.tile.cast(dbyte_f, key_u8, "CAST_NONE", tile_elems)
-                    T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
-                    T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
-                    T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
-                    T.tile.sub(dnos, dbyte, dtmp)
-                    T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
-                    T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
-                    T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
+                    # Page A; the copies of B below overlap its subnormal half.
+                    _decode_normal_half(key_u8, dbyte_f, dbyte, dnos, dtmp, dmag, tile_elems)
                     T.copy(k_cache[blk_b, 0:tile_pools, 0:head_dim], key_u8_b)
                     T.copy(scale_cache[blk_b : blk_b + 1, 0:tile_pools], scales[jb : jb + 1, 0:tile_pools])
-                    # For dnos < 8, dnos == (dnos & 7). The mask discards all
-                    # other lanes, so extracting the mantissa separately is redundant.
-                    T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
-                    T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                    T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
-                    T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
-                    T.tile.bitwise_rshift(dnos, dnos, 15)
-                    T.tile.sub(dbyte, key_ub_i16, dmag)
-                    T.tile.bitwise_and(dbyte, dbyte, dnos)
-                    T.tile.add(dmag, dmag, dbyte)
-                    T.tile.add(key_ub_i16, dtmp, dmag)
+                    _decode_subnormal_half(dnos, dtmp, dmag, dbyte, sub_candidate_f, key_ub, key_ub_i16, tile_elems)
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
                     T.copy(
@@ -735,23 +682,8 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
                     )
 
                     # Page B: the copies above are already in flight.
-                    T.tile.cast(dbyte_f, key_u8_b, "CAST_NONE", tile_elems)
-                    T.tile.cast(dbyte, dbyte_f, "CAST_RINT", tile_elems)
-                    T.tile.bitwise_rshift(dtmp, dbyte, E4M3_SIGN_BIT)
-                    T.tile.bitwise_lshift(dtmp, dtmp, E4M3_SIGN_BIT)
-                    T.tile.sub(dnos, dbyte, dtmp)
-                    T.tile.bitwise_lshift(dtmp, dtmp, BF16_SIGN_SHIFT)
-                    T.tile.bitwise_lshift(dmag, dnos, E4M3_TO_BF16_SHIFT)
-                    T.tile.add(dmag, dmag, T.int16(BF16_EXP_BIAS_BITS))
-                    T.tile.cast(sub_candidate_f, dnos, "CAST_NONE", tile_elems)
-                    T.tile.mul(sub_candidate_f, sub_candidate_f, E4M3_SUBNORMAL_SCALE)
-                    T.tile.cast(key_ub, sub_candidate_f, "CAST_RINT", tile_elems)
-                    T.tile.add(dnos, dnos, T.int16(-E4M3_SUBNORMAL_CODE_LIMIT))
-                    T.tile.bitwise_rshift(dnos, dnos, 15)
-                    T.tile.sub(dbyte, key_ub_i16, dmag)
-                    T.tile.bitwise_and(dbyte, dbyte, dnos)
-                    T.tile.add(dmag, dmag, dbyte)
-                    T.tile.add(key_ub_i16, dtmp, dmag)
+                    _decode_normal_half(key_u8_b, dbyte_f, dbyte, dnos, dtmp, dmag, tile_elems)
+                    _decode_subnormal_half(dnos, dtmp, dmag, dbyte, sub_candidate_f, key_ub, key_ub_i16, tile_elems)
                     T.set_flag("v", "mte3", 0)
                     T.wait_flag("v", "mte3", 0)
                     T.copy(
@@ -870,10 +802,7 @@ def _validate_inputs(
     head_dim: int,
 ) -> None:
     """Metadata-only validation (shapes/dtypes/device/contiguity)."""
-    if num_heads != GLM53_INDEX_HEADS:
-        raise ValueError(f"GLM-5.3 indexer requires num_heads={GLM53_INDEX_HEADS}, got {num_heads}")
-    if head_dim != GLM53_HEAD_DIM:
-        raise ValueError(f"GLM-5.3 indexer requires head_dim={GLM53_HEAD_DIM}, got {head_dim}")
+    _check_head_geometry(num_heads, head_dim)
     if max_num_pools < 0:
         raise ValueError(f"max_num_pools must be nonnegative, got {max_num_pools}")
     if query.ndim != 3:
