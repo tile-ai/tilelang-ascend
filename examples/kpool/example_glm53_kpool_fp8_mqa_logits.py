@@ -1,97 +1,27 @@
-"""GLM-5.3 paged FP8 pooled-history logits (fp8_mqa_logits) for Ascend NPU.
+"""GLM-5.3 pooled-history logits on Ascend A2/A3.
 
-For every query row the kernel walks the row's valid pool range
-``[pool_start, pool_end)``, gathers the pooled keys from a caller-owned paged
-cache through ``pool_page_table``, dequantizes the E4M3 bytes with the same
-bit-level scheme the compressor writes, scores the 32 indexer heads
-(``keys @ query^T``), applies the cached per-pool scale, ReLU-gates the head
-scores, weights them and reduces them to one FP32 logit per pool.  Pools
-outside the range or backed by an invalid page emit ``-inf``.  Non-negative
-per-pool scales (the compressor contract) are applied after the 32-head
-reduce, since ``sum_h w_h relu(s x_h) = s * sum_h w_h relu(x_h)`` for
-``s >= 0``; blocks holding any negative (or NaN) scale keep the per-head
-order instead.  Even row counts of at least 4 are processed in pairs: one
-block owns the same pool-page tile of two consecutive rows.  When both rows of
-a pair share the same ``page_table_rows`` entry, their physical pages are
-identical, so the keys and scales are decoded once and reused for both rows'
-GEMMs; otherwise row 1's pages are decoded into a second workspace slot.  Odd
-row counts and batches of 1-2 rows use the single-row kernel variant
-(``..._kernel_single``).  A block whose pool span is inactive for its row (no
-lane in ``[pool_start, min(pool_end, max_num_pools))``, including empty-range
-rows and rows with an invalid page-table row) writes ``-inf`` without decoding,
-GEMM or post-processing.
+Each valid pool returns sum_h w[h] * ReLU(dot(q[h], key) * scale).
+The caller provides BF16 queries with per-head query scales folded into
+the FP32 weights. Keys use finite E4M3FN codes stored as uint8. The decoder
+constructs BF16 values in int16 lanes. For subnormals the sign-free byte
+already holds the mantissa. Invalid pages and out-of-range pools give -inf.
 
-Cache contract (Ascend port): the reference consumes FP8 tensors.  Ascend A2/A3
-has no FP8 data path, so this port keeps the very same E4M3 byte patterns in a
-``uint8`` ``k_cache`` (written by ``example_glm53_kpool_compress.py``) plus the
-FP32 ``scale_cache``, and decodes them in-kernel.  ``query`` is BF16: the E4M3
-query values load losslessly into BF16, and the caller folds the per-head query
-scale into ``weights`` exactly like the reference.
+The adapter launches one kernel per nonempty call with a nonempty cache.
+Even batches of at least four rows use pairs. Equal page-table row IDs
+let both queries reuse the decoded keys. A pair with one active row
+processes that row only and writes -inf for the other; a pair with both
+rows inactive skips all compute. Small or odd batches use a single-row
+kernel.
 
-One kernel, replacing the reference's host-side ``torch.full(-inf)`` prefill:
-``..._kernel`` does gather -> E4M3 decode -> ``T.gemm_v0`` -> scale/ReLU/
-weights -> head reduce, then overwrites the lanes outside the range or backed
-by an invalid page with ``-inf`` before the write (a select, not an additive
-``-inf`` mask, so a clamped replacement page holding NaN cannot leak).  The
-post-processing handles a batch of pages on one ``[batch * 64, 32]`` score
-tile instead of page by page, so its vector ops are issued once per batch
-and the score copies run back to back.  A page whose table row, tile or
-entry is invalid is marked ``-inf`` while the keys are decoded; a batch that
-is not fully inside ``[pool_start, pool_end)`` additionally evaluates the
-range mask on 128-lane 1D vectors, and fully covered batches skip it.
-
-Device-side notes:
-
-  - One block owns ``pages_per_block`` consecutive 64-pool cache pages of a
-    pair of rows (default: enough pages to cover the device's AI Cores once per
-    row pair, capped at 8; the host rounds it up to a multiple of 4 and accepts
-    up to 16).  Each of the two AIVs owns ``pages_per_block // 2`` whole pages
-    of each row and decodes them in pairs: page A's copies are issued first and
-    page B's copies are placed in the middle of page A's decode chain, so B's
-    MTE2 runs under the rest of A's decode.  Row 0's pages go to workspace slot
-    ``ja`` and, when the rows do not share a page-table row, row 1's pages are
-    decoded the same way into slot ``aiv_pages + ja``.  The Cube and the score
-    post-processing use the same page-pair granularity: per pair it runs the
-    two 128x32 GEMMs (ja, jb) for row 0 and then the two for row 1, reusing the
-    loaded keys when the rows share their page-table row.
-  - The E4M3 decode assembles the BF16 bit pattern of each key directly in int16
-    lanes: the normal magnitude is shift / add, the subnormal (fp32, since
-    int16 -> bf16 and bf16 arithmetic are unavailable) case is merged with an
-    arithmetic-shift mask instead of a compare/select (AscendC Compare/Select
-    only take half/float here), then the sign bits are added: 17 tile operations
-    per whole 64x128 page.  The sign bits are peeled off early so the
-    byte buffer dies before the fp32 subnormal path.  For subnormal codes
-    the sign-free byte already equals the mantissa.  The other lanes of
-    this candidate are discarded by the existing mask.
-  - The decode loop also stages the per-pool scales of the block and the
-    ``-inf`` marks of invalid pages; the post-processing reads the scales
-    through a 1D alias of the 2D buffer and the reduced logits through a 2D
-    alias, which the auto sync pass cannot follow, so both hand-offs (MTE2 ->
-    V before the scale broadcast, V -> MTE3 before the logits copies) are
-    issued explicitly with event id 0.  One flat-row reduce_min over the staged
-    scales, read back once per block, selects the fast path (scale after the
-    head reduce, head-weight broadcast hoisted out of the batch loop); the
-    general path keeps the per-head scale broadcast for negative/NaN scales.
-  - The Cube/Vector exchange runs through explicit ``workspace_keys`` /
-    ``workspace_scores`` GM buffers laid out as ``[grid, 2 * aiv_pages, 128, *]``
-    (two pages per Cube iteration, slot ``ja`` for row 0 and ``aiv_pages + ja``
-    for row 1; the auto cross-core sync pairs the row 1 key copies on both
-    sides under the same ``if shared == 0`` condition, so skipped copies also
-    skip their flags on both sides).  This follows
-    ``examples/developer_mode/sparse_flash_attn_developer.py``; the
-    ``threads=2`` vid-reduction path mis-splits this kernel's sub-region
-    copies and small compare/broadcast/index ops (confirmed with probes).
-    Workspace buffer names must contain ``workspace`` (the sync pass detects
-    them by name).
-  - The kernel writes whole static-extent tiles into the
-    ``blocks_per_row * pages_per_block * 64`` padded output; the host adapter
-    returns the ``[:, :max_num_pools]`` view (1D UB slices are not usable as
-    copy operands on this target).
-
-Mode: Developer pass_configs (auto CV combine/sync + auto sync + memory
-planning) with ``alloc_L1``/``alloc_L0C``/``alloc_ub`` and explicit
-``workspace_idx``, following
-``examples/developer_mode/sparse_flash_attn_developer.py``.
+Each AIV decodes whole pages in pairs, starting the second page's copies
+during the first decode. The AIC reads two pages per 128x32 GEMM through
+workspace_keys and returns FP32 scores through workspace_scores. Keep the
+workspace names for automatic cross-core synchronization. Explicit flags
+cover the reinterpret aliases that automatic synchronization may miss.
+One flat minimum over the block's staged scales selects the nonnegative
+scale-after-reduce path; negative or NaN scales keep the per-head order.
+The UB allocation stays below the 184 KB user limit of the target.
+See benchmark_fp8_mqa_logits.md for the layout and measured tradeoffs.
 """
 
 import torch
@@ -146,51 +76,12 @@ def glm53_kpool_fp8_mqa_logits_kernel(
     num_heads: int = GLM53_INDEX_HEADS,
     head_dim: int = GLM53_HEAD_DIM,
 ):
-    """Build the paged pooled-history logits kernel (whole pages, pair prefetch).
+    """Process one page block for each of two consecutive query rows.
 
-    Inputs:
-      query           [num_rows, num_heads, head_dim] bf16
-      k_cache         [num_blocks, page_size, head_dim] u8   (E4M3 bytes)
-      scale_cache     [num_blocks, page_size] f32
-      weights         [num_rows, num_heads] f32
-      pool_page_table [num_page_rows, max_pages] i32
-      page_table_rows [num_rows] i32
-      pool_starts     [num_rows] i32
-      pool_ends       [num_rows] i32
-    Output:
-      logits          [num_rows, blocks_per_row * pages_per_block * POOL_TILE] f32
-    Workspaces (allocated by the adapter):
-      workspace_keys   [grid, 2 * aiv_pages, 2 * tile_pools, head_dim] bf16
-      workspace_scores [grid, 2 * aiv_pages, 2 * tile_pools, num_heads] f32
-
-    One block owns ``pages_per_block`` consecutive 64-pool pages of one row and
-    each AIV owns ``aiv_pages = pages_per_block // 2`` whole pages, decoded in
-    pairs.  Per pair, page A's key/scale copies are issued first and page B's
-    copies are placed between page A's normal-magnitude assembly and its
-    subnormal candidate: the auto sync puts the MTE2 -> V flag right after A's
-    copies (so A's decode only waits for A) and the one for B before B's decode,
-    which lets B's MTE2 run under the rest of A's decode.  The Cube (two 128x128
-    key loads, two 128x32 GEMMs, two fixpipes) and the post-processing (two
-    score copies) use the same pair granularity, so the auto cross-core sync
-    still pairs two producer copies with two consumer copies per workspace per
-    iteration.
-
-    Rows are paired (row0 = 2 * (cid // blocks_per_row), row1 = row0 + 1;
-    num_rows is even).  When ``tr0 == tr1`` (the same page-table row, hence the
-    same physical pages) the decode and the Cube key loads happen once and
-    serve both rows; otherwise row 1 decodes and loads its own pages through
-    the ``shared == 0`` branches.  Row 1's scales and invalid-page marks are
-    copies of row 0's when shared.
-
-    The decoder uses 17 tile operations per 64-pool page; it stages the
-    subnormal candidate in ``key_ub`` and uses the original mask and sign logic.
-
-    A block with no active pool lane for either row of its pair (each row's
-    [tile0*64, (tile0+pages_per_block)*64) span misses its
-    [pool_start, min(pool_end, max_num_pools)) or its page-table row is invalid)
-    skips the decode, Cube and post-processing loops and writes ``-inf`` for
-    both rows; the AIC and the two AIVs evaluate the same scalar conditions, so
-    the generated cross-core flags stay paired.
+    The workspaces have shape [grid, 2 * aiv_pages, 128, D or H]. Row 1
+    uses the second half for its scores. It also uses the second half for
+    keys when the rows have different page-table IDs. Both sides of that
+    transfer must use the same condition to keep cross-core flags paired.
     """
     if page_size != GLM53_PAGE_SIZE:
         raise ValueError(f"GLM-5.3 k-pool requires page_size={GLM53_PAGE_SIZE}, got {page_size}")
@@ -674,46 +565,10 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
     num_heads: int = GLM53_INDEX_HEADS,
     head_dim: int = GLM53_HEAD_DIM,
 ):
-    """Build the paged pooled-history logits kernel (whole pages, pair prefetch).
+    """Process one row per block, including small batches and odd row counts.
 
-    Inputs:
-      query           [num_rows, num_heads, head_dim] bf16
-      k_cache         [num_blocks, page_size, head_dim] u8   (E4M3 bytes)
-      scale_cache     [num_blocks, page_size] f32
-      weights         [num_rows, num_heads] f32
-      pool_page_table [num_page_rows, max_pages] i32
-      page_table_rows [num_rows] i32
-      pool_starts     [num_rows] i32
-      pool_ends       [num_rows] i32
-    Output:
-      logits          [num_rows, blocks_per_row * pages_per_block * POOL_TILE] f32
-    Workspaces (allocated by the adapter):
-      workspace_keys   [grid, aiv_pages, 2 * tile_pools, head_dim] bf16
-      workspace_scores [grid, aiv_pages, 2 * tile_pools, num_heads] f32
-
-    Single-row kernel variant (used for odd row counts and batches of 1-2
-    rows; the paired kernel handles even row counts of at least 4).
-
-    One block owns ``pages_per_block`` consecutive 64-pool pages of one row and
-    each AIV owns ``aiv_pages = pages_per_block // 2`` whole pages, decoded in
-    pairs.  Per pair, page A's key/scale copies are issued first and page B's
-    copies are placed between page A's normal-magnitude assembly and its
-    subnormal candidate: the auto sync puts the MTE2 -> V flag right after A's
-    copies (so A's decode only waits for A) and the one for B before B's decode,
-    which lets B's MTE2 run under the rest of A's decode.  The Cube (two 128x128
-    key loads, two 128x32 GEMMs, two fixpipes) and the post-processing (two
-    score copies) use the same pair granularity, so the auto cross-core sync
-    still pairs two producer copies with two consumer copies per workspace per
-    iteration.
-
-    The decoder uses 17 tile operations per 64-pool page; it stages the
-    subnormal candidate in ``key_ub`` and uses the original mask and sign logic.
-
-    A block with no active pool lane (its [tile0*64, (tile0+pages_per_block)*64)
-    span misses [pool_start, min(pool_end, max_num_pools)), or with an invalid
-    page-table row) skips the decode, Cube and post-processing loops and writes
-    ``-inf``; both the AIC and the two AIVs evaluate the same scalar condition,
-    so the generated cross-core flags stay paired.
+    The workspaces have shape [grid, aiv_pages, 128, D or H]. All three
+    cores skip the compute branch when this block has no active pools.
     """
     if page_size != GLM53_PAGE_SIZE:
         raise ValueError(f"GLM-5.3 k-pool requires page_size={GLM53_PAGE_SIZE}, got {page_size}")
@@ -828,9 +683,7 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
                         ],
                     )
             else:
-                # 1. Decode this AIV's pages in pairs: both key/scale copies of the pair
-                # are issued first, then the two pages are decoded and written.  The
-                # second page's MTE2 therefore overlaps the first page's decode.
+                # Start page B's copies partway through the decode of page A.
                 T.tile.fill(mask_all, 0.0)
                 for p in T.serial(pairs):
                     ja = 2 * p
@@ -1115,19 +968,14 @@ def glm53_kpool_fp8_mqa_logits(
 
     Returns a ``[num_rows, max_num_pools]`` FP32 tensor where pools outside
     ``[pool_starts[r], pool_ends[r])`` or backed by an invalid page are ``-inf``.
-    ``max_num_pools`` is required (the reference derives it with a device
-    reduction; this port keeps the host path free of device reads).  The
-    returned tensor is a view of the padded kernel output, whose row width is
-    ``ceil(num_tiles / pages_per_block) * pages_per_block * 64``; for
-    ``num_rows > 1`` the view is contiguous only when ``max_num_pools`` equals
-    that padded width (i.e. ``num_tiles`` is a multiple of ``pages_per_block``).
-    Even row counts of at least 4 use the paired kernel (one kernel block owns
-    a pair of consecutive rows; rows of a pair that share the same
-    ``page_table_rows`` entry decode their keys once); odd row counts and
-    batches of 1-2 rows use the single-row kernel.  ``pages_per_block`` batches
-    consecutive 64-pool pages into one kernel block (default: enough pages to
-    cover the device's AI Cores once per row or row pair).  The kernel decodes
-    whole pages in pairs, so the value is rounded up to the next multiple of 4.
+    The host reads only metadata. Even batches of at least four rows use the
+    paired kernel. The other batches use the single-row kernel. The adapter
+    rounds pages_per_block up to a multiple of four, up to 16. For multiple
+    nonempty rows from the kernel, the view is contiguous when max_num_pools
+    is a multiple of 64 * effective_pages_per_block.
+
+    Use finite E4M3FN key bytes and fold the query scale into weights. The
+    non-negative scale path can change rounding for cancelling head terms.
     """
     _validate_inputs(
         query,
