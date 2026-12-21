@@ -42,11 +42,11 @@ kernel's UB allocation stays within the 184 KB user limit of the target
 ## Measurements
 
 Ascend 910B3, CANN 9.2.0, torch 2.7.1 and torch_npu 2.7.1.post4.
-The reported times use NPUGraph replay, with 10, 4 or 1 calls per graph
-depending on shape, 20 replays and the median of three runs. They exclude
-host setup. The main table covers full intervals on the row-pairing build.
-Kernel and end-to-end times are the median of two runs; end-to-end includes
-host validation, dispatch, workspace allocation and launch.
+The main table covers full intervals on the row-pairing build; each value is
+the median of two runs. Kernel times use NPUGraph replay (10, 4 or 1 calls
+per graph depending on shape, 20 replays, median of three rounds) and
+exclude host setup. End-to-end times are wall-clock averages over 20 eager
+calls, including host validation, dispatch, workspace allocation and launch.
 
 | Rows | Pools | Pages/block | Blocks | Kernel (µs) | End-to-end (µs) |
 |---:|---:|---:|---:|---:|---:|
@@ -62,7 +62,7 @@ are against earlier versions inside this PR.
 The following interleaved comparisons use the single-row implementation
 at `405575d2` on the same device and were collected on the initial pairing
 build. The inputs matched within each A/B pair, and the reported outputs
-matched exactly. These are internal comparisons.
+matched exactly.
 
 | Rows × pools | Page-table rows | Single (µs) | Paired (µs) | Time saved |
 |---|---|---:|---:|---:|
