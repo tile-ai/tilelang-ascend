@@ -97,6 +97,9 @@ fi
 if [ -n "$EXPERIMENT_DIRS" ]; then
     IFS=' ' read -ra EXP_DIR_ARRAY <<< "$EXPERIMENT_DIRS"
 fi
+# 统一去除增量目录参数开头多余的 ./ 前缀，避免拼接出 ././xxx 导致排他锁模式匹配失败
+DIR_ARRAY=("${DIR_ARRAY[@]#./}")
+EXP_DIR_ARRAY=("${EXP_DIR_ARRAY[@]#./}")
 if [ -n "$TEST_DIRS" ] || [ -n "$EXPERIMENT_DIRS" ]; then
     echo "Running incremental tests - examples: [${DIR_ARRAY[*]}] experiment: [${EXP_DIR_ARRAY[*]}]"
 else
@@ -509,9 +512,9 @@ for script in "${all_scripts[@]}"; do
     } &
 
     # 并发控制
-    if [[ $(jobs -r -p | wc -l) -ge $MAX_JOBS ]]; then
+    while [[ $(jobs -r -p | wc -l) -ge $MAX_JOBS ]]; do
         wait -n
-    fi
+    done
 done
 
 wait # 等待所有任务完成
