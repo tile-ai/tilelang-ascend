@@ -223,6 +223,12 @@ jobs:
           fi
 
           for file in $changed_files; do
+            # 排除算子测试映射文件（由其他变更决定测试范围）
+            if [[ "$file" == "ci/operator_test_manifest.yaml" ]]; then
+              echo "Operator test manifest: $file - will skip"
+              continue
+            fi
+
             # 排除 .agents 目录（skill 配置，无需测试）
             if [[ "$file" =~ ^\.agents/ ]]; then
               echo "Agents skill file: $file - will skip"
