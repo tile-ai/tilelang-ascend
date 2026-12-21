@@ -825,7 +825,7 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
       // store consults this to pick the matching read path.
       if (T.buffer_layout_kind != nullptr && dst->shape.size() == 2 &&
           is_one(dst->shape.back())) {
-        (*T.buffer_layout_kind)[dst->data.get()] = 1;
+        (*T.buffer_layout_kind)[dst->data.get()] |= 1;
       }
       // Pass an aligned base and a separate logical offset: a slice can begin
       // inside a 32B block, and unpack must preserve the preceding lanes.
@@ -958,7 +958,7 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     const int kind =
         (contiguous && src->dtype.lanes() == 1 && src->dtype.bits() >= 16) ? 1
                                                                            : 0;
-    (*T.buffer_layout_kind)[dst->data.get()] = kind;
+    (*T.buffer_layout_kind)[dst->data.get()] |= (kind == 1 ? 1 : 2);
   }
   Array<PrimExpr> new_args;
   new_args.push_back(StringImm(ss.str()));
@@ -1045,11 +1045,17 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
         new_args.push_back(dst->shape[dst->shape.size() - 2]);
       }
     }
-    // The tail-mask physInner: a folded >2D tile reports 2 so the flat
-    // burst helper keeps its classic slot-stepping form for the folded
-    // plane (the folded store reads 32B slots).
-    new_args.push_back(fold_copy ? Integer(2)
-                                 : dst->shape[dst->shape.size() - 1]);
+    // The tail-mask physInner: the real physical inner width, consumed by
+    // AscendTailMaskPropagation.
+    new_args.push_back(dst->shape[dst->shape.size() - 1]);
+    // The flat-burst enable flag: folded tiles and control-flow-ambiguous
+    // tiles keep the classic slot form on every side. This trails physInner
+    // and is only consumed by the copy template.
+    const bool flat_ok =
+        !fold_copy &&
+        (T.flat_ok == nullptr || T.flat_ok->count(dst->data.get()) == 0 ||
+         T.flat_ok->at(dst->data.get()));
+    new_args.push_back(Bool(flat_ok));
   }
 
   if (config.ub2gm) {

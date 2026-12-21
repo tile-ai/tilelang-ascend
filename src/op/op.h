@@ -62,6 +62,10 @@ struct LowerArgs {
   // lowering for its destinations and consulted by the narrow store to
   // pick the matching read path. Owned by the lowering pass.
   std::unordered_map<const VarNode *, int> *buffer_layout_kind = nullptr;
+  // Per-destination flag telling the template whether the flat burst form
+  // may be used (false for folded or control-flow-ambiguous tiles). Filled
+  // by the pass pre-scan.
+  const std::unordered_map<const VarNode *, bool> *flat_ok = nullptr;
 };
 
 struct LayoutInferArgs {

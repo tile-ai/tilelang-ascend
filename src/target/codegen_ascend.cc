@@ -2799,6 +2799,9 @@ void CodeGenTileLangAscend::CopyCodegen(const CallNode *op) {
       if (op->args.size() >= 9) {
         var_names.push_back(PrintExpr(op->args[8]));
       }
+      if (op->args.size() >= 10) {
+        var_names.push_back(PrintExpr(op->args[9]));
+      }
     }
 
     this->PrintIndent();

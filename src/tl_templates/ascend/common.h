@@ -485,7 +485,7 @@ CATLASS_DEVICE void
 copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
               uint32_t realSrcN = 1, uint32_t maskShapeM = dstM,
               uint32_t maskShapeN = dstN, T padValue = T(0),
-              uint32_t physInner = 0) {
+              uint32_t physInner = 0, bool flatOk = true) {
   // Hybrid scheme: the UB gap ([maskShapeN, dstN) / [maskShapeM, dstM)) is
   // filled with ``padValue`` via Duplicate so that downstream reduce /
   // broadcast / compare / select ops (which still read the full tile) observe a
@@ -528,7 +528,7 @@ copy_gm_to_ub(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
   // physInner is the destination buffer's full inner width; it is 1 only
   // for a genuine (M,1) tile, so a single-column slice of a wider tile
   // (physInner > 1) keeps the classic slot-stepping form.
-  const bool narrowRows = EleNumToBytes<T>(maskShapeN) < 32 &&
+  const bool narrowRows = flatOk && EleNumToBytes<T>(maskShapeN) < 32 &&
                           maskShapeN == dstN && maskShapeN == 1 &&
                           ElementSizeBits<T>() >= 16 &&
                           (physInner == 0 || physInner == 1);

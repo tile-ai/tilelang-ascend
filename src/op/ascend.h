@@ -23,6 +23,10 @@ public:
   Stmt Lower(const LowerArgs &T, arith::Analyzer *analyzer) const final;
   LayoutMap InferLayout(const LayoutInferArgs &T, InferLevel level) final;
   static const Op &Get();
+  const Buffer &GetSrc() const { return src; }
+  const Buffer &GetDst() const { return dst; }
+  const Array<PrimExpr> &GetSrcExtents() const { return src_extents; }
+  const Array<PrimExpr> &GetDstExtents() const { return dst_extents; }
 
 private:
   Array<PrimExpr> args_;

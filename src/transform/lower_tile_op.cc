@@ -14,6 +14,7 @@
 
 #include "../layout/layout.h"
 #include "../layout/utils.h"
+#include "../op/ascend.h"
 #include "../op/builtin.h"
 #include "../op/op.h"
 
@@ -224,6 +225,38 @@ public:
   static PrimFunc Substitute(PrimFunc f) {
     arith::Analyzer analyzer;
     LowerTileOpPass substituter(&analyzer);
+    // Pre-scan the copy calls to detect control-flow merges where a single
+    // (M,1) tile is produced with two different layouts; such tiles keep
+    // the classic slot form on every producer and consumer.
+    std::unordered_map<const VarNode *, int> producer_sets;
+    PostOrderVisit(f->body, [&](const ObjectRef &node) {
+      if (const auto *ev = node.as<EvaluateNode>()) {
+        auto tile_op =
+            ParseOperator(GetRef<Stmt>(ev), substituter.buffer_data_to_buffer_);
+        if (tile_op == nullptr) {
+          return;
+        }
+        if (auto copy = dynamic_cast<AscendCopy *>(tile_op.get())) {
+          const Buffer &src_b = copy->GetSrc();
+          const Buffer &dst_b = copy->GetDst();
+          if (dst_b->shape.size() != 2 || !is_one(dst_b->shape[1]))
+            return;
+          const auto *rows = dst_b->shape[0].as<IntImmNode>();
+          if (rows == nullptr || rows->value <= 1)
+            return;
+          // Contiguity is the source's inner extent: a column slice of a
+          // 3D (heads, rows, 1) buffer with pitch 1 is still a contiguous
+          // flat-burst load, while a slice of a wide (M, W) buffer is not.
+          const bool contiguous_ge16 =
+              src_b->shape.size() >= 1 && is_one(src_b->shape.back()) &&
+              src_b->dtype.lanes() == 1 && src_b->dtype.bits() >= 16;
+          producer_sets[dst_b->data.get()] |= (contiguous_ge16 ? 1 : 2);
+        }
+      }
+    });
+    for (const auto &[var, bits] : producer_sets) {
+      substituter.FLAT_OK_[var] = (bits == 1);
+    }
     // Trace the buffer map for tvm_access_ptr
     substituter.buffer_map_.insert(f->buffer_map.begin(), f->buffer_map.end());
     for (const auto &[_, buffer] : f->buffer_map) {
@@ -518,7 +551,8 @@ private:
     auto lowered = tile_op->Lower(
         LowerArgs{target_, thread_bounds, thread_var_->var, callback,
                   layout_map_, buffer_remap_, disable_tma_lower,
-                  resource_scope_, fresh_buffer_name, &buffer_layout_kind_},
+                  resource_scope_, fresh_buffer_name, &buffer_layout_kind_,
+                  &FLAT_OK_},
         analyzer_);
     return IRMutatorWithAnalyzer::VisitStmt(lowered);
   }
@@ -545,6 +579,7 @@ private:
   // Destination UB buffer -> the layout kind its last copy producer wrote
   // (1 = element-dense compact rows, 0 = classic 32B-slot rows).
   std::unordered_map<const VarNode *, int> buffer_layout_kind_;
+  std::unordered_map<const VarNode *, bool> FLAT_OK_;
   Map<Buffer, Buffer> buffer_remap_;
   // This is a workaround for cpu backend,
   // we need to define a thread_var for the serial loop.

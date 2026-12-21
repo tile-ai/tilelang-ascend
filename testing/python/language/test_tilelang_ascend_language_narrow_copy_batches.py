@@ -144,9 +144,8 @@ def test_narrow_strided_str_sentinel(dtype):
     ],
 )
 def test_narrow_big_ub_slice_str_str(dtype):
-    """A 32-row strided slice of a (4096,1) tile must stage like any other
-    (M,1) region: the load gate uses the region row bound, so the load and
-    the strided store agree on the element-dense layout."""
+    """A 32-row strided slice of a (4096,1) tile keeps the classic slot
+    layout end to end, so the load and the strided store agree."""
     M, W = 32, 64
     torch_dtype = getattr(torch, dtype)
     values = torch.arange(1, M + 1, dtype=torch.float32).to(torch_dtype)
