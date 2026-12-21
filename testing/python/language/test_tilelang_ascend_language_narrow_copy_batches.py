@@ -326,6 +326,77 @@ def test_narrow_branch_mixed_producers(ub_rows, dtype):
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_offset_partial_valid_store(dtype):
+    """A scalar-source load with a non-zero source offset carries fewer
+    valid rows than the tile, so the pre-scan and the load both keep the
+    classic slot layout and the strided store reads slots."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((49, 64), dtype),
+        B: T.Tensor((17, 64), dtype),
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((32, 1), dtype)
+            if vid == 0:
+                T.copy(A[32, 0], ub, pad_value=0.0)
+                T.copy(ub[0:17, 0:1], B[:, 0:1])
+
+    kernel = tilelang.compile(main, target="ascendc", pass_configs=PASS_CONFIGS)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    torch_dtype = getattr(torch, dtype)
+    src = torch.full((49, 64), -19.0, dtype=torch_dtype)
+    src[32:49, 0] = torch.arange(1, 18, dtype=torch.float32).to(torch_dtype)
+    out = torch.full((17, 64), -7.0, dtype=torch_dtype, device="npu")
+    kernel(src.npu(), out)
+    torch.npu.synchronize()
+    expected = torch.full((17, 64), -7.0, dtype=torch_dtype)
+    expected[:, 0] = torch.arange(1, 18, dtype=torch.float32).to(torch_dtype)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_oversized_strided_load_small_store(dtype):
+    """A 4096-row strided load exceeds the staging bound and keeps the
+    classic slots; the small-region strided store must agree."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((4096, 64), dtype),
+        B: T.Tensor((32, 64), dtype),
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((4096, 1), dtype)
+            if vid == 0:
+                T.copy(A[:, 0:1], ub)
+                T.copy(ub[0:32, 0:1], B[:, 0:1])
+
+    kernel = tilelang.compile(main, target="ascendc", pass_configs=PASS_CONFIGS)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    torch_dtype = getattr(torch, dtype)
+    src = torch.full((4096, 64), -19.0, dtype=torch_dtype)
+    src[:, 0] = (torch.arange(4096, dtype=torch.float32) % 251 + 1).to(torch_dtype)
+    out = torch.full((32, 64), -7.0, dtype=torch_dtype, device="npu")
+    kernel(src.npu(), out)
+    torch.npu.synchronize()
+    expected = torch.full((32, 64), -7.0, dtype=torch_dtype)
+    expected[:, 0] = (torch.arange(32, dtype=torch.float32) % 251 + 1).to(torch_dtype)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
 def make_wide_slice(M, UBW, dtype):
     @T.prim_func
     def main(

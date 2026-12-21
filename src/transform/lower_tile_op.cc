@@ -260,15 +260,30 @@ public:
           const auto *src_rows_imm = src_b->shape.size() >= 1
                                          ? src_b->shape[0].as<IntImmNode>()
                                          : nullptr;
+          // Mirror the lowering's staging gate: the tile must be at most
+          // 4095 rows (the DMA block-count bound), the copy region must
+          // cover the whole tile, and the source must hold that many rows
+          // from its region start (the src_range offset).
+          const auto *ext0 = copy->GetDstExtents().size() == 2
+                                 ? copy->GetDstExtents()[0].as<IntImmNode>()
+                                 : nullptr;
+          int64_t src_avail = -1;
+          if (src_rows_imm != nullptr) {
+            int64_t src_min = 0;
+            if (copy->GetSrcRange().size() > 0) {
+              if (const auto *mn =
+                      copy->GetSrcRange()[0]->min.as<IntImmNode>()) {
+                src_min = mn->value;
+              }
+            }
+            src_avail = src_rows_imm->value - src_min;
+          }
           const bool strided_staged =
               !contiguous_ge16 && src_b->dtype.lanes() == 1 &&
               (src_b->dtype.bits() == 16 || src_b->dtype.bits() == 32) &&
-              copy->GetDstExtents().size() == 2 &&
-              copy->GetDstExtents()[0].as<IntImmNode>() != nullptr &&
-              copy->GetDstExtents()[0].as<IntImmNode>()->value == rows->value &&
-              src_rows_imm != nullptr &&
-              copy->GetDstExtents()[0].as<IntImmNode>()->value <=
-                  src_rows_imm->value;
+              rows->value <= 4095 && ext0 != nullptr &&
+              ext0->value == rows->value && src_avail >= 0 &&
+              ext0->value <= src_avail;
           producer_sets[dst_b->data.get()] |=
               ((contiguous_ge16 || strided_staged) ? 1 : 2);
         }
