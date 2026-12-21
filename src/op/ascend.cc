@@ -731,7 +731,10 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
         !analyzer->CanProve(strideN == validCol_src) && col_dtype_supported &&
         dst2_rows != nullptr && dst2_rows->value > 1 &&
         dst2_rows->value <= 4095 &&
-        analyzer->CanProve(validRow_src == dst_extents[0]))) &&
+        analyzer->CanProve(validRow_src == dst_extents[0]) &&
+        (T.tile_compact == nullptr ||
+         T.tile_compact->count(dst->data.get()) == 0 ||
+         T.tile_compact->at(dst->data.get())))) &&
       src_active.size() == 2 && is_one(src_extents.back());
   if ((compact_column_store || compact_column_load) &&
       !analyzer->CanProve(
@@ -821,12 +824,6 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
                     pad_val,
                     Integer(max_rows),
                     Integer(row_elements)};
-      // Record the element-dense layout for the destination: the narrow
-      // store consults this to pick the matching read path.
-      if (T.buffer_layout_kind != nullptr && dst->shape.size() == 2 &&
-          is_one(dst->shape.back())) {
-        (*T.buffer_layout_kind)[dst->data.get()] |= 1;
-      }
       // Pass an aligned base and a separate logical offset: a slice can begin
       // inside a 32B block, and unpack must preserve the preceding lanes.
       PrimExpr dst_offset = dst_new_buffer.OffsetOf(dst_new_indices).back();
@@ -888,10 +885,9 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   // staging recorded kind 1 for this buffer). Classic slot producers
   // (partial/tail loads, 8-bit, oversized tiles, V-pipe unknowns) keep
   // the classic store. Folded copies keep their slot semantics too.
-  const bool src_compact_kind =
-      T.buffer_layout_kind != nullptr &&
-      T.buffer_layout_kind->count(src->data.get()) != 0 &&
-      T.buffer_layout_kind->at(src->data.get()) == 1;
+  const bool src_compact_kind = T.tile_compact != nullptr &&
+                                T.tile_compact->count(src->data.get()) != 0 &&
+                                T.tile_compact->at(src->data.get());
   bool narrow_rows_store =
       config.ub2gm && src_last_imm != nullptr && src_last_imm->value == 1 &&
       (target_model == "ascendc" || target_model == "auto") && src_compact_kind;
@@ -948,18 +944,6 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     }
   }
 
-  if (T.buffer_layout_kind != nullptr && config.gm2ub &&
-      dst->shape.size() == 2 && is_one(dst->shape.back())) {
-    // Record the layout this load produces for the tile: the template's
-    // flat bursts fire for contiguous >=16-bit (M,1) tiles (the column
-    // staging above already recorded 1 and returned early), everything
-    // else stays on the classic slot form.
-    const bool contiguous = analyzer->CanProve(strideN == validCol_src);
-    const int kind =
-        (contiguous && src->dtype.lanes() == 1 && src->dtype.bits() >= 16) ? 1
-                                                                           : 0;
-    (*T.buffer_layout_kind)[dst->data.get()] |= (kind == 1 ? 1 : 2);
-  }
   Array<PrimExpr> new_args;
   new_args.push_back(StringImm(ss.str()));
   new_args.push_back(src_ptr);
@@ -1048,14 +1032,18 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
     // The tail-mask physInner: the real physical inner width, consumed by
     // AscendTailMaskPropagation.
     new_args.push_back(dst->shape[dst->shape.size() - 1]);
-    // The flat-burst enable flag: folded tiles and control-flow-ambiguous
-    // tiles keep the classic slot form on every side. This trails physInner
-    // and is only consumed by the copy template.
-    const bool flat_ok =
-        !fold_copy &&
-        (T.flat_ok == nullptr || T.flat_ok->count(dst->data.get()) == 0 ||
-         T.flat_ok->at(dst->data.get()));
-    new_args.push_back(Bool(flat_ok));
+    // The flat-burst enable flag trails only the (M,1) tile form - the
+    // sole form with the flat bursts - so 1D and wider tiles keep their
+    // original trailing parameter shape. The decision comes from the
+    // unified per-tile layout: folded and control-flow-ambiguous tiles
+    // keep the classic slot form on every side.
+    if ((dst->shape.size() == 2 && is_one(dst->shape.back())) || fold_copy) {
+      const bool flat_ok =
+          !fold_copy && (T.tile_compact == nullptr ||
+                         T.tile_compact->count(dst->data.get()) == 0 ||
+                         T.tile_compact->at(dst->data.get()));
+      new_args.push_back(Bool(flat_ok));
+    }
   }
 
   if (config.ub2gm) {

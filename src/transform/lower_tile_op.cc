@@ -250,12 +250,32 @@ public:
           const bool contiguous_ge16 =
               src_b->shape.size() >= 1 && is_one(src_b->shape.back()) &&
               src_b->dtype.lanes() == 1 && src_b->dtype.bits() >= 16;
-          producer_sets[dst_b->data.get()] |= (contiguous_ge16 ? 1 : 2);
+          // A static full-tile strided 16/32-bit load up to 4095 rows
+          // also produces element-dense rows (the column staging); other
+          // producers write slots.
+          // The staging needs the FULL source rows: the copy region must
+          // cover the source buffer's rows (a scalar-source copy of a
+          // 17-row buffer into a 32-row tile is a partial-valid classic
+          // load, not a staged one).
+          const auto *src_rows_imm = src_b->shape.size() >= 1
+                                         ? src_b->shape[0].as<IntImmNode>()
+                                         : nullptr;
+          const bool strided_staged =
+              !contiguous_ge16 && src_b->dtype.lanes() == 1 &&
+              (src_b->dtype.bits() == 16 || src_b->dtype.bits() == 32) &&
+              copy->GetDstExtents().size() == 2 &&
+              copy->GetDstExtents()[0].as<IntImmNode>() != nullptr &&
+              copy->GetDstExtents()[0].as<IntImmNode>()->value == rows->value &&
+              src_rows_imm != nullptr &&
+              copy->GetDstExtents()[0].as<IntImmNode>()->value <=
+                  src_rows_imm->value;
+          producer_sets[dst_b->data.get()] |=
+              ((contiguous_ge16 || strided_staged) ? 1 : 2);
         }
       }
     });
     for (const auto &[var, bits] : producer_sets) {
-      substituter.FLAT_OK_[var] = (bits == 1);
+      substituter.TILE_COMPACT_[var] = (bits == 1);
     }
     // Trace the buffer map for tvm_access_ptr
     substituter.buffer_map_.insert(f->buffer_map.begin(), f->buffer_map.end());
@@ -551,8 +571,7 @@ private:
     auto lowered = tile_op->Lower(
         LowerArgs{target_, thread_bounds, thread_var_->var, callback,
                   layout_map_, buffer_remap_, disable_tma_lower,
-                  resource_scope_, fresh_buffer_name, &buffer_layout_kind_,
-                  &FLAT_OK_},
+                  resource_scope_, fresh_buffer_name, &TILE_COMPACT_},
         analyzer_);
     return IRMutatorWithAnalyzer::VisitStmt(lowered);
   }
@@ -576,10 +595,8 @@ private:
   NameSupply buffer_name_supply_{""};
   Map<Var, Buffer> buffer_data_to_buffer_;
   Map<Buffer, Layout> layout_map_;
-  // Destination UB buffer -> the layout kind its last copy producer wrote
-  // (1 = element-dense compact rows, 0 = classic 32B-slot rows).
-  std::unordered_map<const VarNode *, int> buffer_layout_kind_;
-  std::unordered_map<const VarNode *, bool> FLAT_OK_;
+  // Unified per-tile layout decision from the pre-scan (see Substitute).
+  std::unordered_map<const VarNode *, bool> TILE_COMPACT_;
   Map<Buffer, Buffer> buffer_remap_;
   // This is a workaround for cpu backend,
   // we need to define a thread_var for the serial loop.

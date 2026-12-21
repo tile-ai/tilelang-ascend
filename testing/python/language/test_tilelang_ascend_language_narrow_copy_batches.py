@@ -277,6 +277,55 @@ def test_narrow_3d_folded_roundtrip(dtype):
     torch.testing.assert_close(out.cpu(), src, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "ub_rows",
+    [
+        32,
+        pytest.param(4096, marks=pytest.mark.low_priority),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_branch_mixed_producers(ub_rows, dtype):
+    """A runtime branch producing one (M,1) tile from a contiguous and a
+    strided source: the unified per-tile layout keeps every producer and
+    the shared strided store on the same layout for both UB capacities."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((32, 1), dtype),
+        C: T.Tensor((32, 64), dtype),
+        B: T.Tensor((64, 64), dtype),
+    ):
+        with T.Kernel(2, is_npu=True) as (cid, vid):
+            ub = T.alloc_ub((ub_rows, 1), dtype)
+            if vid == 0:
+                if cid == 0:
+                    T.copy(A, ub[0:32, 0:1])
+                else:
+                    T.copy(C[:, 0:1], ub[0:32, 0:1])
+                T.copy(ub[0:32, 0:1], B[cid * 32 : (cid + 1) * 32, 0:1])
+
+    kernel = tilelang.compile(main, target="ascendc", pass_configs=PASS_CONFIGS)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    torch_dtype = getattr(torch, dtype)
+    a = torch.arange(1, 33, dtype=torch.float32).to(torch_dtype).reshape(32, 1)
+    c = torch.full((32, 64), -19.0, dtype=torch_dtype)
+    c[:, 0] = torch.arange(101, 133, dtype=torch.float32).to(torch_dtype)
+    out = torch.full((64, 64), -7.0, dtype=torch_dtype, device="npu")
+    kernel(a.npu(), c.npu(), out)
+    torch.npu.synchronize()
+    expected = torch.full((64, 64), -7.0, dtype=torch_dtype)
+    expected[0:32, 0] = torch.arange(1, 33, dtype=torch.float32).to(torch_dtype)
+    expected[32:64, 0] = torch.arange(101, 133, dtype=torch.float32).to(torch_dtype)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
 def make_wide_slice(M, UBW, dtype):
     @T.prim_func
     def main(

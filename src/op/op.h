@@ -61,11 +61,11 @@ struct LowerArgs {
   // 0 = classic 32B-slot rows (everything else). Populated by the copy
   // lowering for its destinations and consulted by the narrow store to
   // pick the matching read path. Owned by the lowering pass.
-  std::unordered_map<const VarNode *, int> *buffer_layout_kind = nullptr;
-  // Per-destination flag telling the template whether the flat burst form
-  // may be used (false for folded or control-flow-ambiguous tiles). Filled
-  // by the pass pre-scan.
-  const std::unordered_map<const VarNode *, bool> *flat_ok = nullptr;
+  // Unified per-tile layout decision: true = the tile's (M,1) rows are
+  // element-dense (compact), false = classic 32B slots. Decided once by
+  // the pass pre-scan from ALL the tile's copy producers, and consumed by
+  // the flat load, the column staging, and the narrow strided store alike.
+  const std::unordered_map<const VarNode *, bool> *tile_compact = nullptr;
 };
 
 struct LayoutInferArgs {
