@@ -6,6 +6,8 @@ ENABLE_COVERAGE=false
 ENABLE_CPP_COVERAGE=false
 TEST_DIRS=""
 EXPERIMENT_DIRS=""
+DIRS_FLAG=false
+EXPERIMENT_DIRS_FLAG=false
 PYTEST_MARKERS=""
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -22,6 +24,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --dirs)
+            DIRS_FLAG=true
             shift
             if [[ $# -eq 0 || "$1" == --* ]]; then
                 echo "Error: --dirs requires an argument" >&2
@@ -34,6 +37,7 @@ while [[ $# -gt 0 ]]; do
             done
             ;;
         --experiment-dirs)
+            EXPERIMENT_DIRS_FLAG=true
             shift
             if [[ $# -eq 0 || "$1" == --* ]]; then
                 echo "Error: --experiment-dirs requires an argument" >&2
@@ -97,25 +101,34 @@ fi
 if [ -n "$EXPERIMENT_DIRS" ]; then
     IFS=' ' read -ra EXP_DIR_ARRAY <<< "$EXPERIMENT_DIRS"
 fi
-# 归一化增量目录参数：去除重复的 ./ 前缀、重复斜杠与末尾的 / 或 /.，并过滤空项，
-# 避免拼接出 ././xxx 导致排他锁模式匹配失败、或空项意外扩大收集范围
+# 归一化增量目录参数：先合并重复斜杠，再去除重复的 ./ 前缀，最后去除末尾的 / 或 /.，
+# 并过滤空项和 "."，避免拼接出 ././xxx 或 .//xxx 导致排他锁模式匹配失败
 normalize_dirs() {
     local -n arr="$1"
     local d out=()
     for d in "${arr[@]}"; do
-        while [[ "$d" == ./* ]]; do d=${d#./}; done
         while [[ "$d" == *//* ]]; do d=${d//\/\//\/}; done
+        while [[ "$d" == ./* ]]; do d=${d#./}; done
         while [[ "$d" == */ || "$d" == */. ]]; do
             [[ "$d" == */ ]] && d=${d%/}
             [[ "$d" == */. ]] && d=${d%/.}
         done
         [ -n "$d" ] || continue
+        [[ "$d" == "." ]] && continue
         out+=("$d")
     done
     arr=("${out[@]}")
 }
 normalize_dirs DIR_ARRAY
 normalize_dirs EXP_DIR_ARRAY
+if [ "$DIRS_FLAG" = true ] && [ ${#DIR_ARRAY[@]} -eq 0 ]; then
+    echo "Error: --dirs requires at least one valid subdirectory" >&2
+    exit 1
+fi
+if [ "$EXPERIMENT_DIRS_FLAG" = true ] && [ ${#EXP_DIR_ARRAY[@]} -eq 0 ]; then
+    echo "Error: --experiment-dirs requires at least one valid subdirectory" >&2
+    exit 1
+fi
 if [ -n "$TEST_DIRS" ] || [ -n "$EXPERIMENT_DIRS" ]; then
     echo "Running incremental tests - examples: [${DIR_ARRAY[*]}] experiment: [${EXP_DIR_ARRAY[*]}]"
 else
