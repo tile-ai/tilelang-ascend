@@ -8,6 +8,7 @@
 #include "catlass/gemm/tile/atlasa2/copy_gm_to_l1.hpp"
 #include "catlass/gemm/tile/atlasa2/copy_gm_to_ub.hpp"
 #include "catlass/gemm/tile/atlasa2/copy_l0c_to_gm.hpp"
+#include "catlass/gemm/tile/atlasa2/copy_l1_to_bt.hpp"
 #include "catlass/gemm/tile/atlasa2/copy_l1_to_l0a.hpp"
 #include "catlass/gemm/tile/atlasa2/copy_l1_to_l0b.hpp"
 #include "catlass/gemm/tile/atlasa2/copy_ub_to_gm.hpp"
@@ -86,6 +87,31 @@ CATLASS_DEVICE void disable_dma_atomic_compat() {
 #else
   AscendC::SetAtomicNone();
 #endif
+}
+
+// Linear GM->L1 staging for row vectors ((1,N) bias / dequant-scale class):
+// keeps the L1 content in the linear arrangement that the C2 bias-table
+// staging (CopyL1ToBT) and matmul_bias expect. copy_gm_to_l1 would store the
+// row as a zN fractal, which the linear C2 read then misinterprets.
+template <typename T, uint32_t dstN>
+CATLASS_DEVICE void
+copy_gm_to_l1_linear(LocalTensor<T> dstTensor, GlobalTensor<T> srcTensor,
+                     uint32_t realSrcN = dstN, uint32_t realTailM = 1,
+                     uint32_t realTailN = dstN, bool need_clear = false) {
+  // Trailing-arg contract mirrors copy_gm_to_l1 so the codegen's prefix-based
+  // routing emits the same shape; realSrcN/realTailM/need_clear carry no
+  // meaning for a contiguous linear row (no fractal gap to clear).
+  (void)realSrcN;
+  (void)realTailM;
+  (void)need_clear;
+  uint32_t tailN = realTailN == 0 ? dstN : realTailN;
+  Gemm::Tile::CopyGmToL1<
+      ArchTag,
+      Gemm::GemmType<T, Catlass::layout::RowMajor, AscendC::TPosition::GM>,
+      Gemm::GemmType<T, Catlass::layout::VectorLayout, AscendC::TPosition::A1>>
+      copier;
+  copier(dstTensor, srcTensor, Catlass::layout::VectorLayout(tailN),
+         Catlass::layout::RowMajor(1, tailN));
 }
 
 template <typename T, uint32_t dstM, uint32_t dstN>
@@ -312,7 +338,50 @@ template <typename T1, typename T2, uint32_t M, uint32_t N,
           bool useHf32 = false>
 CATLASS_DEVICE void mma(LocalTensor<T1> const A, LocalTensor<T1> const B,
                         LocalTensor<T2> const C, bool init, uint32_t K,
-                        uint32_t n_actual = N, uint8_t unitFlag = 0) {
+                        uint32_t n_actual = N, uint8_t unitFlag = 0);
+
+// Fused-bias Mmad: the accumulator's initial C comes from the C2 bias table
+// (cmatrixSource=1), so the per-column bias is added by the very first Mmad
+// of the accumulation. `bias` must live in the C2 bias table (caller stages
+// it from L1 via a TBuf<C2>, same lifetime contract as l0a_/l0b_).
+template <typename T1, typename T2, typename TBias, uint32_t M, uint32_t N>
+CATLASS_DEVICE void mma_bias(LocalTensor<T1> const A, LocalTensor<T1> const B,
+                             LocalTensor<T2> const C,
+                             LocalTensor<T2> const bias, bool init, uint32_t K,
+                             uint32_t n_actual = N) {
+  // NOTE: the bias operand is the C2-table view at the ACCUMULATOR dtype
+  // (catlass l0BiasTensor = GetBufferByElementAccumulator), so the parameter
+  // type here follows T2 regardless of the L1 staging dtype TBias.
+  static_assert(std::is_same_v<TBias, T2> || sizeof(TBias) < sizeof(T2),
+                "bias L1 staging dtype must be no wider than the accumulator");
+  // The 4-operand Mmad bias overload takes the bias as the accumulator's
+  // initial value: hardware semantics require cmatrixInitVal == false (the
+  // bias *is* the init). With initVal == true the 4-op form enters an
+  // undefined state (catlass's TileMmad always passes false here, matching).
+  // The accumulating tiles (init == false) must NOT re-add the bias, so they
+  // take the plain 3-operand form.
+  if (init) {
+    MmadParams mmadParams;
+    mmadParams.m = M;
+    mmadParams.n = n_actual;
+    mmadParams.k = K;
+    // The 4-op bias overload takes the bias as the accumulator's initial
+    // value: cmatrixInitVal must be false (the bias *is* the init) --
+    // catlass's TileMmad always passes false here. The V parameter is the
+    // accumulator dtype (catlass 20_matmul_bias: BiasType<half> L1 source,
+    // Mmad V = ElementAccumulator).
+    mmadParams.cmatrixInitVal = false;
+    mmadParams.cmatrixSource = false;
+    Mmad<T2, T1, T1, T2>(C, A, B, bias, mmadParams);
+  } else {
+    mma<T1, T2, M, N>(A, B, C, false, K, n_actual);
+  }
+}
+
+template <typename T1, typename T2, uint32_t M, uint32_t N, bool useHf32>
+CATLASS_DEVICE void mma(LocalTensor<T1> const A, LocalTensor<T1> const B,
+                        LocalTensor<T2> const C, bool init, uint32_t K,
+                        uint32_t n_actual, uint8_t unitFlag) {
   // n_actual: runtime number of output columns to compute (<= N). Defaults to
   // the compile-time N, so existing callers are byte-identical. Enables
   // variable-N gemm (e.g. QK over the actual window length), mirroring how K is
@@ -1605,6 +1674,9 @@ CATLASS_DEVICE void tail_reduce_min(LocalTensor<T> out, LocalTensor<T> src,
 }
 
 static constexpr uint32_t L0AB_EVENT = 0;
+// Dedicated event id for the matmul_bias L1->C2 staging, kept outside the
+// L0AB_EVENT 0/1 ping-pong slots the A/B pipeline owns.
+static constexpr uint32_t BIAS_EVENT = 2;
 
 template <typename T1, typename T2, uint32_t M, uint32_t N, uint32_t K,
           bool transpose_A = false, bool transpose_B = false,
@@ -1810,6 +1882,148 @@ gemm_v0(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
   WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT);
   WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT + 1);
 
+  SetFlag<HardEvent::MTE1_MTE2>(L0AB_EVENT);
+  WaitFlag<HardEvent::MTE1_MTE2>(L0AB_EVENT);
+  SetFlag<HardEvent::M_FIX>(L0AB_EVENT);
+  WaitFlag<HardEvent::M_FIX>(L0AB_EVENT);
+}
+
+// matmul_bias: gemm_v0 with an optional per-column fused bias. The bias
+// vector (L1, length = N, dtype = accumulator dtype) is staged into the
+// caller-held C2 bias table on the accumulating first tile of each N-band;
+// Mmad's bias-table source path (cmatrixSource=1) adds it in that first
+// multiply, so no separate vector pass or UB round-trip is needed. Callers
+// own the TBuf<C2> (same lifetime contract as l0a_/l0b_); codegen declares it
+// kernel-scope as `ascend_bias_table`.
+template <typename T1, typename T2, typename TBias, uint32_t M, uint32_t N,
+          uint32_t K, bool transpose_A, bool transpose_B, uint32_t kL0Size>
+CATLASS_DEVICE void
+matmul_bias(LocalTensor<T1> const &A, LocalTensor<T1> const &B,
+            LocalTensor<T2> const &C,
+            AscendC::TBuf<AscendC::TPosition::A2> &l0a_,
+            AscendC::TBuf<AscendC::TPosition::B2> &l0b_, bool clear,
+            uint32_t n_actual, AscendC::LocalTensor<TBias> const &bias,
+            AscendC::TBuf<AscendC::TPosition::C2> *bt_) {
+  if (bt_ == nullptr) {
+    trap();
+  }
+  // The C2 table holds the bias at the L1-source dtype granularity
+  // (catlass stages fp16 data into the 64B-blocked table; Mmad's V
+  // parameter then converts on read).
+  auto l0Bias = bt_->Get<T2>();
+
+  // ---- mirrors gemm_v0's pipeline (kept in textual sync with it) ----
+  static_assert(kL0Size % 16 == 0, "kL0Size must be a multiple of 16");
+  if constexpr (std::is_same_v<T1, int4b_t>) {
+    static_assert(K % 64 == 0, "matmul_bias int4 unsupported");
+  }
+  constexpr uint32_t ELE_NUM_PER_C0 = EleNumPerC0<T1>();
+  constexpr uint32_t kL0split = (K + kL0Size - 1) / kL0Size;
+  auto l0a = l0a_.Get<T1>();
+  auto l0b = l0b_.Get<T1>();
+  constexpr uint32_t kL0Tail = K - (kL0split - 1) * kL0Size;
+  static_assert(((M * kL0Size * sizeof(T1)) <= (32u * 1024u)) && (M % 16 == 0),
+                "matmul_bias: (M x kL0Size) A tile does not fit L0A slot");
+  constexpr uint32_t nMaxByL0B =
+      (32u * 1024u * 8 / ElementSizeBits<T1>()) / kL0Size;
+  constexpr uint32_t nTile = (transpose_B || N <= nMaxByL0B) ? N : nMaxByL0B;
+  static_assert(transpose_B || (N % nTile == 0), "N not divisible");
+  constexpr uint32_t nL0split = N / nTile;
+  constexpr uint32_t kNumSteps = ((K + kL0Size - 1) / kL0Size) * nL0split;
+  constexpr uint32_t kL0Budget = (64u * 1024u) / (kNumSteps > 1 ? 2u : 1u);
+  static_assert(EleNumToBytes<T1>(nTile * kL0Size) <= kL0Budget, "L0B slot");
+  static_assert(EleNumToBytes<T1>(M * kL0Size) <= kL0Budget, "L0A slot");
+  constexpr uint32_t mRound = ((M + 15u) / 16u) * 16u;
+  constexpr uint32_t kRound = ((K + 15u) / 16u) * 16u;
+  static_assert(mRound * N * sizeof(T2) <= (128u * 1024u), "L0C capacity");
+  // Leading event pairs, mirroring gemm0 exactly (these pre-arm the pipeline
+  // flags the loop's first WaitFlag<M_MTE1>(L0AB_EVENT+pp) depends on;
+  // without them the first wait deadlocks -- the per-device MTE1/M flag
+  // banks start un-armed).
+  SetFlag<HardEvent::MTE2_MTE1>(L0AB_EVENT);
+  WaitFlag<HardEvent::MTE2_MTE1>(L0AB_EVENT);
+  SetFlag<HardEvent::FIX_M>(L0AB_EVENT);
+  WaitFlag<HardEvent::FIX_M>(L0AB_EVENT);
+  SetFlag<HardEvent::M_MTE1>(L0AB_EVENT);
+  SetFlag<HardEvent::M_MTE1>(L0AB_EVENT + 1);
+  // Initialize the bias-table events (catlass BlockMmadPingpongBias ctor):
+  // the C2 table starts free for MTE1 staging, the L1 bias region free for
+  // MTE2 reload. Balanced by the trailing waits at function exit.
+  SetFlag<HardEvent::M_MTE1>(BIAS_EVENT);
+
+  bool initflag = false;
+  uint32_t tileIdx = 0;
+  for (uint32_t nL0Idx = 0; nL0Idx < nL0split; nL0Idx++) {
+    uint32_t bNOffset = transpose_B ? 0u : (nL0Idx * nTile * kRound);
+    uint32_t cNOffset = nL0Idx * nTile * mRound;
+    for (uint32_t kL0Idx = 0; kL0Idx < kL0split; kL0Idx++) {
+      initflag = (clear && (kL0Idx == 0));
+      uint32_t kSize = (kL0Idx == kL0split - 1) ? kL0Tail : kL0Size;
+      uint32_t pp = (tileIdx & 1);
+      // Stage this N-band's bias segment into the C2 table on the
+      // accumulating first tile only.
+      if (initflag) {
+        // The M pipe reads the C2 table inside the init Mmad below; the next
+        // band's staging must not overwrite it first (catlass protocol:
+        // wait for M to release the table, then restage, then notify MTE2
+        // once the L1 bias region is free again).
+        WaitFlag<HardEvent::M_MTE1>(BIAS_EVENT);
+        Gemm::Tile::CopyL1ToBT<
+            ArchTag,
+            Gemm::GemmType<TBias, Catlass::layout::VectorLayout,
+                           AscendC::TPosition::A1>,
+            Gemm::GemmType<T2, Catlass::layout::VectorLayout,
+                           AscendC::TPosition::C2>>
+            biasCopier;
+        biasCopier(l0Bias, bias[nL0Idx * nTile],
+                   Catlass::layout::VectorLayout(nTile),
+                   Catlass::layout::VectorLayout(nTile));
+      }
+      uint32_t l0a_base = pp * (M * kL0Size);
+      uint32_t l0b_base = pp * (nTile * kL0Size);
+      WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT + pp);
+      if constexpr (!transpose_A) {
+        tl::ascend::copy_l1_to_l0a<T1, M, K>(l0a[l0a_base],
+                                             A[kL0Idx * M * kL0Size], M, kSize);
+      } else {
+        tl::ascend::copy_l1_to_l0a<T1, K, M, true>(
+            l0a[l0a_base], A[kL0Idx * ELE_NUM_PER_C0 * kL0Size], M, kSize);
+      }
+      if constexpr (!transpose_B) {
+        tl::ascend::copy_l1_to_l0b<T1, K, N>(
+            l0b[l0b_base], B[bNOffset + kL0Idx * ELE_NUM_PER_C0 * kL0Size],
+            kSize, nTile);
+      } else {
+        tl::ascend::copy_l1_to_l0b<T1, N, K, true>(
+            l0b[l0b_base], B[kL0Idx * N * kL0Size], kSize, n_actual);
+      }
+      SetFlag<HardEvent::MTE1_M>(L0AB_EVENT + pp);
+      WaitFlag<HardEvent::MTE1_M>(L0AB_EVENT + pp);
+      PipeBarrier<PIPE_M>();
+      if constexpr (transpose_B) {
+        tl::ascend::mma_bias<T1, T2, TBias, M, nTile>(
+            l0a[l0a_base], l0b[l0b_base], C[cNOffset], l0Bias, initflag, kSize,
+            n_actual);
+      } else {
+        tl::ascend::mma_bias<T1, T2, TBias, M, nTile>(
+            l0a[l0a_base], l0b[l0b_base], C[cNOffset], l0Bias, initflag, kSize,
+            nTile);
+      }
+      // Release the L0 slots, and (on the init round that consumed the C2
+      // table) release the table for the next band's staging (catlass:
+      // SetFlag<M_MTE1>(EVENT_ID_BIAS) after the bias Mmad).
+      SetFlag<HardEvent::M_MTE1>(L0AB_EVENT + pp);
+      if (initflag) {
+        SetFlag<HardEvent::M_MTE1>(BIAS_EVENT);
+      }
+      tileIdx++;
+    }
+  }
+  WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT);
+  WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT + 1);
+
+  // Balance the leading bias-event arming (catlass dtor).
+  WaitFlag<HardEvent::M_MTE1>(BIAS_EVENT);
   SetFlag<HardEvent::MTE1_MTE2>(L0AB_EVENT);
   WaitFlag<HardEvent::MTE1_MTE2>(L0AB_EVENT);
   SetFlag<HardEvent::M_FIX>(L0AB_EVENT);
