@@ -857,8 +857,11 @@ def softmax_impl(x, dim=-1):
 
     dtype_str = _DTYPE_MAP[x.dtype]
 
-    # Fast path 1: dim == last and rank == 2
-    if dim == rank - 1 and rank == 2:
+    # Fast path 1: dim == last and rank == 2 — contiguous input only.  A
+    # non-contiguous 2D input (e.g. softmax(x.t(), dim=-1) or a strided
+    # slice) must fall through to the general path below, otherwise the
+    # kernel would read it with the wrong strides.
+    if dim == rank - 1 and rank == 2 and x.is_contiguous():
         M, N = x.shape
         block_M, block_N = _select_block(M, N, dtype_str)
         kernel = _get_kernel(M, N, block_M, block_N, dtype_str)
