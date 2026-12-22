@@ -2077,23 +2077,6 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
     return out_flat.view(N, Cout, h_out, w_out)
 
 
-def _gemm_dtype_for(in_dtype):
-    """(gemm_dtype, cast_mode) from the input dtype and the bf16 switch."""
-    if in_dtype == "bfloat16" and _BF16_NATIVE:
-        return "bfloat16", 0
-    if in_dtype == "bfloat16":
-        return "float16", 1
-    return "float16", 0
-
-
-def _torch_dtype(name):
-    return {
-        "float16": torch.float16,
-        "bfloat16": torch.bfloat16,
-        "float32": torch.float32,
-    }[name]
-
-
 def _run_weight_single(w3d, bias, Cout, Cin, taps, Cin_pad, TAPS_pad, K_pad, K_eff, in_dtype, gemm_dtype, cast_mode, ones_w, w_rows):
     """Fill WT (tap-major + bias row) and the ONES strip; returns (WT, ONES).
 
