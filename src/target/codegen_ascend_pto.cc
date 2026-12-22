@@ -393,7 +393,19 @@ ShapeInfo CodeGenTileLangAscendPto::GetSliceInfo(const CallNode *op) {
   ICHECK(buffer_address_map_.count(buffer_var))
       << "Buffer address not found: " << buffer_var->name_hint;
   auto src_addr = buffer_address_map_.at(buffer_var);
-  auto offset = PrintExpr(op->args[2]);
+  // PTO pads the UB rows to 32 bytes, so the physical row pitch (col) can
+  // exceed the logical one (valid_col). Buffer-region offsets arrive in
+  // logical row-major coordinates (row * valid_col + col); translate them
+  // to the physical pitch so a slice starting past row zero lands on the
+  // right physical row.
+  PrimExpr offset_expr = op->args[2];
+  if (shape.size() == 4 && col != valid_col) {
+    arith::Analyzer analyzer;
+    offset_expr = analyzer.Simplify(floordiv(offset_expr, Integer(valid_col)) *
+                                        Integer(col) +
+                                    floormod(offset_expr, Integer(valid_col)));
+  }
+  auto offset = PrintExpr(offset_expr);
 
   auto type = getType(op->args[0].dtype());
 

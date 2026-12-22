@@ -2604,6 +2604,18 @@ def round(
         if not _const_equal(out_extent, buffer_extent):
             raise ValueError("T.tile.round requires matching source and destination extents when count is omitted; pass count explicitly.")
         count = buffer_extent
+    else:
+        # Validate the count against the logical extents up front, before any
+        # vid-reduction splitting can divide it below a destination size and
+        # slip a too-large count through the backend checks.
+        count_int = _const_int(count)
+        if count_int is not None and (count_int > out_extent or count_int > buffer_extent):
+            raise ValueError(
+                "T.tile.round count must not exceed the number of accessible "
+                f"source or destination elements; got count={count_int} for "
+                f"source extent {buffer_extent} and destination extent "
+                f"{out_extent}."
+            )
 
     return _call_intrin_with_optional_tmp("round", [out_ptr, buffer_ptr, count], 2, tmp)
 

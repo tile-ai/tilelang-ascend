@@ -579,9 +579,13 @@ private:
         "tl.ascend_compare", "tl.ascend_compare_scalar",
         // sin/cos: size = math.prod(src_extent), assert size_0 == size_2
         "tl.ascend_sin", "tl.ascend_cos", "tl.ascend_fill",
-        // cast/mul_add_dst/silu: last arg is the element count, all buffer
-        // extents must match (see tilelang/language/ascend_tile.py)
-        "tl.ascend_cast", "tl.ascend_mul_add_dst", "tl.ascend_silu"};
+        // cast/mul_add_dst/silu/round: last arg is the element count, all
+        // buffer extents must match (see tilelang/language/ascend_tile.py).
+        // round keeps its count here so a full-tile round under threads=2
+        // converts to the per-AIV local count instead of comparing the
+        // logical count against the split destination extent.
+        "tl.ascend_cast", "tl.ascend_mul_add_dst", "tl.ascend_silu",
+        "tl.ascend_round"};
     return tile_ops.find(op_name) != tile_ops.end();
   }
 

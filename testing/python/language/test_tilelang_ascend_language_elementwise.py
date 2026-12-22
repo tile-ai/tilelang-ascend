@@ -6688,6 +6688,93 @@ def test_tile_round_partial_count_pto_is_rejected_at_compile_time(count):
         )
 
 
+def tile_round_threads2_kernel(count):
+    infer_count = count is None
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 16), "float"),  # type: ignore
+        B: T.Tensor((4, 16), "float"),  # type: ignore
+    ):
+        with T.Kernel(1, threads=2, is_npu=True) as _cid:
+            src_ub = T.alloc_ub((4, 16), "float")
+            dst_ub = T.alloc_ub((4, 16), "float")
+            T.copy(A, src_ub)
+            if infer_count:
+                T.tile.round(dst_ub, src_ub)
+            else:
+                T.tile.round(dst_ub, src_ub, count)
+            T.copy(dst_ub, B)
+
+    return main
+
+
+def test_tile_round_pto_threads2_full_count_runtime():
+    # A full-tile round under threads=2 splits the count into the per-AIV
+    # local count; comparing the logical count against the split extent used
+    # to reject the valid kernel at compile time.
+    kernel = tilelang.compile(
+        tile_round_threads2_kernel(None),
+        out_idx=[-1],
+        pass_configs=pass_configs,
+        target="pto",
+    )
+    input_host = torch.tensor(_ROUND_INPUT_PATTERN, dtype=torch.float32).repeat(4).reshape(4, 16)
+    output = kernel(input_host.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, torch.round(input_host).npu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("count", [17, 32])
+def test_tile_round_pto_threads2_partial_count_is_rejected_at_compile_time(count):
+    # A partial count must stay rejected under threads=2: the divided count
+    # no longer equals the per-AIV destination extent. A count that happens
+    # to equal the split extent (32 of 64) used to pass the check silently.
+    with pytest.raises(tilelang.tvm.error.InternalError, match="count == destination tile extent"):
+        tilelang.compile(
+            tile_round_threads2_kernel(count),
+            out_idx=[-1],
+            pass_configs=pass_configs,
+            target="pto",
+        )
+
+
+def test_tile_round_pto_slice_non_aligned_row_width():
+    # PTO pads UB rows to 32 bytes: the (4, 12) float32 tile has a physical
+    # row pitch of 16. Buffer-region offsets arrive in logical coordinates
+    # (row * 12 + col) and must be remapped to the physical pitch before
+    # TASSIGN addresses are emitted, or the slice lands mid-row.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((4, 12), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src_ub = T.alloc_ub((4, 12), "float32")
+            dst_ub = T.alloc_ub((4, 12), "float32")
+            if vid == 0:
+                T.copy(A, src_ub)
+                T.copy(B, dst_ub)
+                T.tile.round(dst_ub[2, :], src_ub[1, :])
+                T.copy(dst_ub, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    input_host = torch.full((4, 12), -19.0)
+    half_row = torch.tensor(
+        [-4.5, -3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.5, 0.0, -3.4],
+        dtype=torch.float32,
+    )
+    input_host[1, :] = half_row
+    input_host[2, :] = -20.0
+    output = torch.full((4, 12), -99.0, device="npu")
+    kernel(input_host.npu(), output)
+    torch.npu.synchronize()
+    expected = torch.full((4, 12), -99.0)
+    expected[2, :] = torch.round(half_row)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
 def tile_round_slice_kernel(dtype):
     @T.prim_func
     def main(
