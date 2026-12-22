@@ -267,16 +267,16 @@ public:
           const auto *ext0 = copy->GetDstExtents().size() == 2
                                  ? copy->GetDstExtents()[0].as<IntImmNode>()
                                  : nullptr;
+          // The remaining-row count must be statically provable: with a
+          // dynamic region start (cid * 32 and friends) the lowering's
+          // CanProve(validRow_src == dst_extents[0]) cannot hold and the
+          // load keeps the classic slots, so the pre-scan stays
+          // conservative (src_avail = -1 disables the staging preview).
           int64_t src_avail = -1;
-          if (src_rows_imm != nullptr) {
-            int64_t src_min = 0;
-            if (copy->GetSrcRange().size() > 0) {
-              if (const auto *mn =
-                      copy->GetSrcRange()[0]->min.as<IntImmNode>()) {
-                src_min = mn->value;
-              }
+          if (src_rows_imm != nullptr && copy->GetSrcRange().size() > 0) {
+            if (const auto *mn = copy->GetSrcRange()[0]->min.as<IntImmNode>()) {
+              src_avail = src_rows_imm->value - mn->value;
             }
-            src_avail = src_rows_imm->value - src_min;
           }
           const bool strided_staged =
               !contiguous_ge16 && src_b->dtype.lanes() == 1 &&

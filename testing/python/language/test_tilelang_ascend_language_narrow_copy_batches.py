@@ -397,6 +397,43 @@ def test_narrow_oversized_strided_load_small_store(dtype):
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_narrow_dynamic_offset_staged_consistency(dtype):
+    """A dynamic source offset (cid * 32) cannot prove the full-rows
+    staging condition, so the pre-scan and the load must both keep the
+    classic slots while the strided store reads slots."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((49, 64), dtype),
+        B: T.Tensor((34, 64), dtype),
+    ):
+        with T.Kernel(2, is_npu=True) as (cid, vid):
+            ub = T.alloc_ub((32, 1), dtype)
+            if vid == 0:
+                T.copy(A[cid * 32, 0], ub, pad_value=0.0)
+                T.copy(ub[0:17, 0:1], B[cid * 17 : (cid + 1) * 17, 0:1])
+
+    kernel = tilelang.compile(main, target="ascendc", pass_configs=PASS_CONFIGS)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    torch_dtype = getattr(torch, dtype)
+    src = torch.full((49, 64), -19.0, dtype=torch_dtype)
+    src[:, 0] = torch.arange(1, 50, dtype=torch.float32).to(torch_dtype)
+    out = torch.full((34, 64), -7.0, dtype=torch_dtype, device="npu")
+    kernel(src.npu(), out)
+    torch.npu.synchronize()
+    expected = torch.full((34, 64), -7.0, dtype=torch_dtype)
+    expected[:, 0] = torch.arange(1, 35, dtype=torch.float32).to(torch_dtype)
+    expected[17:34, 0] = torch.arange(33, 50, dtype=torch.float32).to(torch_dtype)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
 def make_wide_slice(M, UBW, dtype):
     @T.prim_func
     def main(
