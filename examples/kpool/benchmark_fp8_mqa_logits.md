@@ -24,10 +24,12 @@ logit[r,p] = sum_h weights[r,h] * relu(dot(query[r,h], key[p]) * scale[p])
 - Timing: kernel times use NPUGraph replay (10, 4 or 1 calls per graph
   depending on shape, 20 replays, median of three rounds) and exclude host
   setup. End-to-end times are wall-clock averages over 20 eager calls,
-  including host validation, dispatch, workspace allocation and launch. Each
-  value in the tables is the median of two runs.
+  including host validation, dispatch, workspace allocation and launch. The
+  main table reports one run of the benchmark harness on the final build
+  (run-to-run variation is about 1–4%).
 - The operator uses the AscendC code path selected by the default `auto`
-  target. The PTO backend is not validated for this kernel.
+  target. The PTO backend is not supported for this kernel: it compiles with
+  `target="pto"` but returns incorrect, non-deterministic results.
 
 ## 3. Architecture design (single launch, Cube and Vector cooperation)
 
@@ -59,10 +61,10 @@ paired kernel).
 
 | Rows | Pools | Pages/block | Blocks | Kernel | Kernel (µs) | End-to-end (µs) |
 |---:|---:|---:|---:|---|---:|---:|
-| 2 | 128 | 4 | 2 | single-row | 11.5 | 365 |
-| 8 | 1,024 | 4 | 16 | paired | 18.5 | 421 |
-| 4 | 32,768 | 8 | 128 | paired | 143.2 | 373 |
-| 32 | 32,768 | 8 | 1,024 | paired | 1,007 | 1,013 |
+| 2 | 128 | 4 | 2 | single-row | 11.6 | 348 |
+| 8 | 1,024 | 4 | 16 | paired | 17.8 | 360 |
+| 4 | 32,768 | 8 | 128 | paired | 143.0 | 347 |
+| 32 | 32,768 | 8 | 1,024 | paired | 1,011.9 | 1,015 |
 
 Small shapes are dominated by host overhead. No released CANN operator or
 hand-written AscendC baseline exists for this operator, so all comparisons
@@ -147,4 +149,4 @@ UB allocation and the generated range-mask and scale-guard shapes.
   difference from the per-head order by the FP32 rounding bound
   4·2^-24·Σ|w_h|·relu(s·x_h). With nonnegative scales, mixed-sign weights
   always take the fast path; there is no runtime switch to the per-head order.
-- The PTO backend is not validated for this kernel (see section 2).
+- The PTO backend is not supported for this kernel (see section 2).
