@@ -8602,6 +8602,56 @@ def test_tile_round_inplace(dtype, target):
     torch.testing.assert_close(output, torch.round(input_host).npu(), rtol=0, atol=0)
 
 
+def test_tile_round_pto_count_beyond_extent_is_rejected_at_frontend(capfd):
+    # The frontend validates count <= accessible extent before any vid
+    # splitting; a too-large count must fail there, not slip through the
+    # divided count check. The frontend raises during the prim-func trace,
+    # which the parser surfaces as a tvm DiagnosticError while the message
+    # is rendered to stderr.
+    with pytest.raises(RuntimeError):
+        tilelang.compile(
+            tile_round_kernel((64,), "float", 65),
+            out_idx=[-1],
+            pass_configs=pass_configs,
+            target="pto",
+        )
+    assert "must not exceed" in capfd.readouterr().err
+
+
+def test_tile_round_pto_buffer_region_full_count_runtime():
+    # A buffer-region round with an explicit full-region count is legal: the
+    # pre-vid check compares the count against the selected region extent.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((4, 12), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src_ub = T.alloc_ub((4, 12), "float32")
+            dst_ub = T.alloc_ub((4, 12), "float32")
+            if vid == 0:
+                T.copy(A, src_ub)
+                T.copy(B, dst_ub)
+                T.tile.round(dst_ub[2, :], src_ub[1, :], 12)
+                T.copy(dst_ub, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    input_host = torch.full((4, 12), -19.0)
+    half_row = torch.tensor(
+        [-4.5, -3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.5, 0.0, -3.4],
+        dtype=torch.float32,
+    )
+    input_host[1, :] = half_row
+    input_host[2, :] = -20.0
+    output = torch.full((4, 12), -99.0, device="npu")
+    kernel(input_host.npu(), output)
+    torch.npu.synchronize()
+    expected = torch.full((4, 12), -99.0)
+    expected[2, :] = torch.round(half_row)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
 def test_tile_round_pto_float16_is_rejected_at_compile_time():
     # A same-dtype float16 TCVT has no verified lowering on the PTO backend;
     # it used to compile and silently produce garbage.
@@ -8618,7 +8668,9 @@ def test_tile_round_pto_float16_is_rejected_at_compile_time():
 def test_tile_round_partial_count_pto_is_rejected_at_compile_time(count):
     # PTO lowers round through a single full-tile TCVT with no scalar count
     # operand; a partial count used to be silently dropped.
-    with pytest.raises(tilelang.tvm.error.InternalError, match="count == destination tile extent"):
+    # The pre-vid logical check raises a ValueError from the Python lower
+    # path; the C++ codegen ICHECK keeps the InternalError backstop.
+    with pytest.raises((tilelang.tvm.error.InternalError, ValueError), match="count == destination tile extent"):
         tilelang.compile(
             tile_round_kernel((64,), "float", count),
             out_idx=[-1],
@@ -8669,7 +8721,7 @@ def test_tile_round_pto_threads2_partial_count_is_rejected_at_compile_time(count
     # A partial count must stay rejected under threads=2: the divided count
     # no longer equals the per-AIV destination extent. A count that happens
     # to equal the split extent (32 of 64) used to pass the check silently.
-    with pytest.raises(tilelang.tvm.error.InternalError, match="count == destination tile extent"):
+    with pytest.raises((tilelang.tvm.error.InternalError, ValueError), match="count == destination tile extent"):
         tilelang.compile(
             tile_round_threads2_kernel(count),
             out_idx=[-1],

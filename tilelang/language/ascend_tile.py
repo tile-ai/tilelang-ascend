@@ -2898,14 +2898,23 @@ def round(
     else:
         # Validate the count against the logical extents up front, before any
         # vid-reduction splitting can divide it below a destination size and
-        # slip a too-large count through the backend checks.
+        # slip a too-large count through the backend checks. Both sides must
+        # be static before comparing: a symbolic PrimExpr must not be coerced
+        # through a Python bool.
         count_int = _const_int(count)
-        if count_int is not None and (count_int > out_extent or count_int > buffer_extent):
+        out_extent_int = _const_int(out_extent)
+        buffer_extent_int = _const_int(buffer_extent)
+        if (
+            count_int is not None
+            and out_extent_int is not None
+            and buffer_extent_int is not None
+            and (count_int > out_extent_int or count_int > buffer_extent_int)
+        ):
             raise ValueError(
                 "T.tile.round count must not exceed the number of accessible "
                 f"source or destination elements; got count={count_int} for "
-                f"source extent {buffer_extent} and destination extent "
-                f"{out_extent}."
+                f"source extent {buffer_extent_int} and destination extent "
+                f"{out_extent_int}."
             )
 
     return _call_intrin_with_optional_tmp("round", [out_ptr, buffer_ptr, count], 2, tmp)

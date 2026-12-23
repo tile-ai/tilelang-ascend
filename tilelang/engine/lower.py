@@ -192,6 +192,62 @@ def device_codegen_without_compile(device_mod: tvm.IRModule, target: Target) -> 
     return device_mod
 
 
+def _validate_pto_round_count(mod: tvm.IRModule, model: str) -> None:
+    """Reject partial-count PTO round calls before vid reduction.
+
+    PTO lowers round through one full-tile same-dtype TCVT with no scalar count
+    operand, so the count must equal the selected destination region extent.
+    AscendVidReduction later halves both the whole-buffer access extents and a
+    matching count under threads=2; checking them here, on the logical
+    pre-split values, keeps the comparison meaningful and prevents a partial
+    count that happens to coincide with the split extent (e.g. 32 of a
+    64-element tile) from passing the post-split backend check. Dynamic
+    extents are left to the backend's own check.
+    """
+    if model != "pto":
+        return
+
+    round_op = tir.op.Op.get("tl.ascend_round")
+    access_ptr_op = tir.op.Op.get("tir.tvm_access_ptr")
+
+    def access_extent(expr):
+        if not isinstance(expr, tir.Call) or expr.op != access_ptr_op:
+            return None
+        if len(expr.args) < 4:
+            return None
+        return expr.args[3]
+
+    offenders = []
+
+    def visit(node):
+        if isinstance(node, tir.Call) and node.op == round_op:
+            offenders.append(node)
+
+    for _, func in mod.functions_items():
+        tir.stmt_functor.post_order_visit(func.body, visit)
+
+    for call in offenders:
+        dst_extent = access_extent(call.args[0])
+        if dst_extent is None:
+            continue
+        # The optional explicit-tmp layout is [dst, src, tmp, count]; the
+        # plain layout (and the auto-workspace form at this stage, before
+        # InjectTmpBuffer) is [dst, src, count].
+        arg2_is_tmp = isinstance(call.args[2], tir.Call) and call.args[2].op == access_ptr_op
+        count = call.args[3] if arg2_is_tmp else call.args[2]
+        count_int = int(count) if isinstance(count, tir.IntImm) else None
+        extent_int = int(dst_extent) if isinstance(dst_extent, tir.IntImm) else None
+        if count_int is None or extent_int is None:
+            continue
+        if count_int != extent_int:
+            raise ValueError(
+                "PTO round requires count == destination tile extent "
+                f"({extent_int}), got {count_int}: a single TCVT always "
+                "processes the full tile. Use a destination slice or the "
+                "ascendc backend for partial-count round."
+            )
+
+
 def _validate_bitwise_xor_dtypes(mod: tvm.IRModule, model: str, platform: str) -> None:
     """Reject int32/uint32 XOR operands on targets/configs where they fail.
 
@@ -274,6 +330,9 @@ def lower(
     # Target-aware dtype validation must run before OptimizeForTarget, where
     # unsupported combinations could otherwise reach the backend compile path.
     _validate_bitwise_xor_dtypes(mod, target.model, platform)
+    # PTO round count validation must run before AscendVidReduction halves the
+    # extents and a matching count, so the check compares logical values.
+    _validate_pto_round_count(mod, target.model)
 
     # Phase 1: Lower and legalize the IR
     mod = LowerAndLegalize(mod, target)
