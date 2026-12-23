@@ -683,3 +683,25 @@ def test_glm53_kpool_logits_ub_budget() -> None:
         ]
         assert ends
         assert max(ends) <= 184 * 1024
+
+
+def test_glm53_kpool_logits_relative_range_mask_and_scale_guard() -> None:
+    """Generated code keeps the range mask relative and the scale guard two-stage.
+
+    The range mask compares the in-batch lane index (0..127) against thresholds
+    relative to the batch base, so no global pool index is cast to fp32 (exact
+    only up to 2**24).  The scale guard reduces the staged scale rows first and
+    then the short row-minimum vector, so every reduce has a valid 2-D shape.
+    """
+    example = _load_example()
+    example.tilelang.disable_cache()
+    sources = [
+        example.glm53_kpool_fp8_mqa_logits_kernel_single(2, 128, 4, 2, 2, 4).get_kernel_source(),
+        example.glm53_kpool_fp8_mqa_logits_kernel(4, 128, 4, 2, 2, 4).get_kernel_source(),
+    ]
+    for source in sources:
+        assert "Adds<int, false>(idx[0], idx[0]," not in source
+        assert "CompareScalar(m1[0], idx_f[0], ((float)(" in source
+        assert "CompareScalar(m2[0], idx_f[0], ((float)(" in source
+        assert "kMin, true, 2, 64, -1, 64," in source
+        assert "kMin, true, 1, 2, -1, 2," in source

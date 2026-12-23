@@ -196,10 +196,10 @@ def glm53_kpool_fp8_mqa_logits_kernel(
             idx_f = T.alloc_ub((rows_pad,), "float32")
             m1 = T.alloc_ub((rows_pad,), "uint8")
             m2 = T.alloc_ub((rows_pad,), "uint8")
-            scales_min = T.alloc_ub((1, 1), "float32")
-            scales_min1 = T.alloc_ub((1, 1), "float32")
-            scales_flat = T.decl_buffer((1, aiv_pages * tile_pools), "float32", data=scales.data, scope="shared.ub")
-            scales1_flat = T.decl_buffer((1, aiv_pages * tile_pools), "float32", data=scales1.data, scope="shared.ub")
+            scales_min_row = T.alloc_ub((aiv_pages,), "float32")
+            scales_min_row1 = T.alloc_ub((aiv_pages,), "float32")
+            scales_min = T.alloc_ub((1,), "float32")
+            scales_min1 = T.alloc_ub((1,), "float32")
 
             # E4M3 decode temporaries (one whole 64-pool page).
             dbyte = T.alloc_ub((tile_pools, head_dim), "int16")
@@ -357,24 +357,27 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                                 workspace_keys[cid, aiv_pages + jb, vid * tile_pools : vid * tile_pools + tile_pools, 0:head_dim],
                             )
 
-                if shared != 0:
-                    # Row 1 shares row 0's physical pages: reuse its staged scales
-                    # and invalid-page marks.
-                    T.copy(scales, scales1)
-                    T.copy(mask_all, mask_all1)
-
-                # Per-row negative-scale detection (a NaN also takes the general path):
-                # one flat-row min over the whole staged scales buffer (the two-step
-                # [aiv_pages, 1] form went through the padded adv-API ReduceMin, which
-                # read past the buffer and only saw the first page).
-                T.reduce_min(scales_flat, scales_min, dim=-1)
-                T.reduce_min(scales1_flat, scales_min1, dim=-1)
+                # Per-row negative-scale detection (a NaN also takes the general
+                # path): reduce the staged scales row by row, then reduce the short
+                # row-minimum vector.  The second row is only reduced when it is
+                # active, so an inactive sibling never reads its uninitialized
+                # scales buffer.
+                T.reduce_min(scales, scales_min_row, dim=-1)
+                T.reduce_min(scales_min_row, scales_min, dim=-1)
                 scale_ok = T.alloc_var("float32")
                 with T.Scope("V"):
-                    scale_ok = scales_min[0, 0]
+                    scale_ok = scales_min[0]
                 scale_ok1 = T.alloc_var("float32")
-                with T.Scope("V"):
-                    scale_ok1 = scales_min1[0, 0]
+                if row1_on == 1:
+                    if shared != 0:
+                        # Row 1 shares row 0's physical pages: reuse its staged
+                        # scales and invalid-page marks.
+                        T.copy(scales, scales1)
+                        T.copy(mask_all, mask_all1)
+                    T.reduce_min(scales1, scales_min_row1, dim=-1)
+                    T.reduce_min(scales_min_row1, scales_min1, dim=-1)
+                    with T.Scope("V"):
+                        scale_ok1 = scales_min1[0]
 
                 # 2. Cube: two 128x32 GEMMs per page pair per row; row 1 reuses the
                 #    loaded keys when it shares row 0's page table row.
@@ -445,10 +448,9 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                     base = (tile0 + page0 + 2 * b) * tile_pools
                     if base < st_a or base + rows > en_a or base + rows > max_num_pools:
                         T.tile.createvecindex(idx, 0)
-                        T.tile.add(idx, idx, T.int32(base))
                         T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
-                        T.tile.compare(m1, idx_f, T.float32(st_a), "GE")
-                        T.tile.compare(m2, idx_f, T.float32(T.min(en_a, max_num_pools)), "LT")
+                        T.tile.compare(m1, idx_f, T.float32(st_a - base), "GE")
+                        T.tile.compare(m2, idx_f, T.float32(T.min(en_a, max_num_pools) - base), "LT")
                         T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                         T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                     T.set_flag("v", "mte3", 0)
@@ -491,10 +493,9 @@ def glm53_kpool_fp8_mqa_logits_kernel(
                         base = (tile0 + page0 + 2 * b) * tile_pools
                         if base < st_b or base + rows > en_b or base + rows > max_num_pools:
                             T.tile.createvecindex(idx, 0)
-                            T.tile.add(idx, idx, T.int32(base))
                             T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
-                            T.tile.compare(m1, idx_f, T.float32(st_b), "GE")
-                            T.tile.compare(m2, idx_f, T.float32(T.min(en_b, max_num_pools)), "LT")
+                            T.tile.compare(m1, idx_f, T.float32(st_b - base), "GE")
+                            T.tile.compare(m2, idx_f, T.float32(T.min(en_b, max_num_pools) - base), "LT")
                             T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                             T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                         T.set_flag("v", "mte3", 0)
@@ -603,8 +604,8 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
             idx_f = T.alloc_ub((rows_pad,), "float32")
             m1 = T.alloc_ub((rows_pad,), "uint8")
             m2 = T.alloc_ub((rows_pad,), "uint8")
-            scales_min = T.alloc_ub((1, 1), "float32")
-            scales_flat = T.decl_buffer((1, aiv_pages * tile_pools), "float32", data=scales.data, scope="shared.ub")
+            scales_min_row = T.alloc_ub((aiv_pages,), "float32")
+            scales_min = T.alloc_ub((1,), "float32")
 
             # E4M3 decode temporaries (one whole 64-pool page).
             dbyte = T.alloc_ub((tile_pools, head_dim), "int16")
@@ -694,11 +695,10 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
                 # Non-negative per-pool scales allow the scale multiply after the
                 # 32-head reduce: sum_h w_h relu(s x_h) = s * sum_h w_h relu(x_h).
                 # Detect any negative scale once per block (a NaN also fails the
-                # >= 0 test and takes the general per-head branch); one flat-row min
-                # over the whole staged buffer (the two-step [aiv_pages, 1] form went
-                # through the padded adv-API ReduceMin, which read past the buffer and
-                # only saw the first page).
-                T.reduce_min(scales_flat, scales_min, dim=-1)
+                # >= 0 test and takes the general per-head branch): reduce the staged
+                # scales row by row, then reduce the short row-minimum vector.
+                T.reduce_min(scales, scales_min_row, dim=-1)
+                T.reduce_min(scales_min_row, scales_min, dim=-1)
 
                 # 2. Cube: one 128x32 GEMM per page, two pages per iteration.
                 T.copy(query[row, 0:num_heads, 0:head_dim], q_l1)
@@ -717,7 +717,7 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
                 T.copy(weights[row, 0:num_heads], w_ub)
                 T.tile.broadcast(coeff, w_ub, axis=0)  # per-column constant (head weight)
                 with T.Scope("V"):
-                    scale_ok = scales_min[0, 0]
+                    scale_ok = scales_min[0]
                 for b in T.serial(batches):
                     T.copy(
                         workspace_scores[cid, 2 * b, vid * tile_pools : vid * tile_pools + tile_pools, 0:num_heads],
@@ -772,10 +772,9 @@ def glm53_kpool_fp8_mqa_logits_kernel_single(
                         # + SetMaskNorm, so a CompareScalar placed after it runs in
                         # norm mask mode and mis-writes the mask's upper lanes.
                         T.tile.createvecindex(idx, 0)
-                        T.tile.add(idx, idx, T.int32(base))
                         T.tile.cast(idx_f, idx, "CAST_RINT", rows_pad)
-                        T.tile.compare(m1, idx_f, T.float32(st), "GE")
-                        T.tile.compare(m2, idx_f, T.float32(T.min(en, max_num_pools)), "LT")
+                        T.tile.compare(m1, idx_f, T.float32(st - base), "GE")
+                        T.tile.compare(m2, idx_f, T.float32(T.min(en, max_num_pools) - base), "LT")
                         T.tile.select(logits_v, m1, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                         T.tile.select(logits_v, m2, logits_v, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
                     T.set_flag("v", "mte3", 0)
