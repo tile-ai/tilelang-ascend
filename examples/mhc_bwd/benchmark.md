@@ -56,19 +56,23 @@ batched design needs neither.
 
 ## 5. Final Performance (do_bench, warmup=10 ms, rep=100 ms, median)
 
+Measured 2026-12-23 on ascendc_pto `72a7aa20` with n_stream=16, tilesize=8.
+Each value is the average of 5 runs, and each run is a do_bench median.
+
 | seqlen | kernel | torch autograd (NPU) | Speedup |
 |--------|--------|----------------------|---------|
-| 256 | 1.12 ms | 8.85 ms | **7.88x** |
-| 512 | 1.08 ms | 9.32 ms | **8.61x** |
-| 1024 | 1.15 ms | 9.12 ms | **7.91x** |
-| 2048 | 1.95 ms | 9.19 ms | **4.71x** |
-| 4096 | 3.90 ms | 9.04 ms | **2.32x** |
+| 256 | 0.306 ms | 9.194 ms | **30.09x** |
+| 512 | 0.606 ms | 9.061 ms | **14.95x** |
+| 1024 | 1.208 ms | 9.278 ms | **7.68x** |
+| 2048 | 2.112 ms | 9.364 ms | **4.43x** |
+| 4096 | 4.195 ms | 9.417 ms | **2.24x** |
 
 Notes:
-- The kernel is dispatch-bound below seqlen=1024 on 910B3 (~1.1 ms fixed
-  floor: 32-128 small blocks of ~500 scalar instructions each). From 2048 on,
-  latency scales with rows and matches the original PR's 910B do_bench numbers
-  (2.19 ms @ 2048, 4.38 ms @ 4096 — this build is slightly faster).
+- Kernel latency grows roughly linearly with seqlen from 256 on (about
+  1.0-1.2 us per row). The record from 2026-09, measured on an earlier base
+  (1.12 / 1.08 / 1.15 / 1.95 / 3.90 ms), showed a ~1.1 ms floor below
+  seqlen=1024 that is not reproduced here. From 2048 on the two records
+  differ by about 8%.
 - `torch autograd` is dominated by backpropagation through the 20 forward
   Sinkhorn iterations (fixed launch overhead, nearly flat in seqlen), which
   is exactly what the implicit-CG formulation avoids.
