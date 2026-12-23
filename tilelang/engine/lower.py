@@ -226,6 +226,7 @@ def _validate_pto_round_count(mod: tvm.IRModule, model: str) -> None:
     for _, func in mod.functions_items():
         tir.stmt_functor.post_order_visit(func.body, visit)
 
+    analyzer = tvm.arith.Analyzer()
     for call in offenders:
         dst_extent = access_extent(call.args[0])
         if dst_extent is None:
@@ -235,8 +236,13 @@ def _validate_pto_round_count(mod: tvm.IRModule, model: str) -> None:
         # InjectTmpBuffer) is [dst, src, count].
         arg2_is_tmp = isinstance(call.args[2], tir.Call) and call.args[2].op == access_ptr_op
         count = call.args[3] if arg2_is_tmp else call.args[2]
-        count_int = int(count) if isinstance(count, tir.IntImm) else None
-        extent_int = int(dst_extent) if isinstance(dst_extent, tir.IntImm) else None
+        # Constant-fold both sides first: a count built from an unevaluated
+        # expression (T.Add(16, 16)) must not dodge the check by failing the
+        # IntImm isinstance test here and folding only after the vid split.
+        count_folded = analyzer.simplify(count)
+        extent_folded = analyzer.simplify(dst_extent)
+        count_int = int(count_folded) if isinstance(count_folded, tir.IntImm) else None
+        extent_int = int(extent_folded) if isinstance(extent_folded, tir.IntImm) else None
         if count_int is None or extent_int is None:
             continue
         if count_int != extent_int:

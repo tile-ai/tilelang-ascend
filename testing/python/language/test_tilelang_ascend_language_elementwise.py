@@ -8700,17 +8700,56 @@ def tile_round_threads2_kernel(count):
     return main
 
 
-def test_tile_round_pto_threads2_full_count_runtime():
+@pytest.mark.parametrize("count", [None, 64])
+def test_tile_round_pto_threads2_full_count_runtime(count):
     # A full-tile round under threads=2 splits the count into the per-AIV
     # local count; comparing the logical count against the split extent used
-    # to reject the valid kernel at compile time.
+    # to reject the valid kernel at compile time. Rows carry distinguishable
+    # inputs so a mis-split that reads the same data twice cannot pass.
     kernel = tilelang.compile(
-        tile_round_threads2_kernel(None),
+        tile_round_threads2_kernel(count),
         out_idx=[-1],
         pass_configs=pass_configs,
         target="pto",
     )
-    input_host = torch.tensor(_ROUND_INPUT_PATTERN, dtype=torch.float32).repeat(4).reshape(4, 16)
+    base = torch.tensor(_ROUND_INPUT_PATTERN, dtype=torch.float32)
+    input_host = torch.stack([base, 2.0 * base, 4.0 * base, 8.0 * base])
+    output = kernel(input_host.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, torch.round(input_host).npu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "count_expr",
+    [
+        # Unevaluated constant-foldable expressions must not dodge the
+        # pre-vid logical count check by failing the IntImm isinstance test
+        # and folding only after the vid split.
+        tir.Add(tir.IntImm("int32", 16), tir.IntImm("int32", 16)),
+        tir.Mul(tir.IntImm("int32", 2), tir.IntImm("int32", 16)),
+    ],
+)
+def test_tile_round_pto_threads2_foldable_partial_count_is_rejected(count_expr):
+    with pytest.raises((tilelang.tvm.error.InternalError, ValueError), match="count == destination tile extent"):
+        tilelang.compile(
+            tile_round_threads2_kernel(count_expr),
+            out_idx=[-1],
+            pass_configs=pass_configs,
+            target="pto",
+        )
+
+
+def test_tile_round_pto_threads2_foldable_full_count_runtime():
+    # An unevaluated expression that folds to the full logical extent must
+    # remain legal and split to the per-AIV local count.
+    kernel = tilelang.compile(
+        tile_round_threads2_kernel(tir.Add(tir.IntImm("int32", 32), tir.IntImm("int32", 32))),
+        out_idx=[-1],
+        pass_configs=pass_configs,
+        target="pto",
+    )
+    base = torch.tensor(_ROUND_INPUT_PATTERN, dtype=torch.float32)
+    input_host = torch.stack([base, 2.0 * base, 4.0 * base, 8.0 * base])
     output = kernel(input_host.npu())
     torch.npu.synchronize()
     torch.testing.assert_close(output, torch.round(input_host).npu(), rtol=0, atol=0)
