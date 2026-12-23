@@ -64,15 +64,31 @@ partitioning (bid = cid * 2 + vid).
 
 ## 5. Final Performance (E2E, do_bench, warmup=20, rep=100, 5-run average, prepacked fn)
 
+Measured 2026-12-23 on ascendc_pto `72a7aa20`. The baseline is the PyTorch
+reference `mhc_pre_ref` from `example_mhc_pre.py`, run on the same device.
+
+| n | h | hc | TileLang | PyTorch ref (`mhc_pre_ref`) | Speedup |
+|---|---|---|----------|-----------------------------|---------|
+| 512 | 2560 | 4 | 0.870 ms | 3.307 ms | **3.80x** |
+| 4096 | 2560 | 4 | 1.176 ms | 3.449 ms | **2.93x** |
+| 4096 | 7168 | 4 | 1.797 ms | 4.976 ms | **2.77x** |
+
+TileLang is faster than the reference at all three shapes, including the small
+512x2560 shape.
+
+Previous record from the original report (2026-09), kept for reference only.
+It was measured on an earlier base, and both the TileLang and the PyTorch
+numbers have changed since then, so compare each table only within itself:
+
 | n | h | hc | TileLang | PyTorch (CANN) | Speedup |
 |---|---|---|----------|----------------|---------|
 | 512 | 2560 | 4 | 1.59 ms | 1.23 ms | 0.77x |
 | 4096 | 2560 | 4 | 1.65 ms | 2.31 ms | **1.40x** |
 | 4096 | 7168 | 4 | 1.99 ms | 5.22 ms | **2.62x** |
 
-Small shape (512x2560) is slower than CANN due to 3-kernel launch overhead.
-Large shapes benefit from fused pipeline. 4096x2560 improved from 0.96x to 1.40x
-after kernel fusion.
+In that record the small shape (512x2560) was slower than the PyTorch
+baseline because of 3-kernel launch overhead. Large shapes benefit from the
+fused pipeline. 4096x2560 improved from 0.96x to 1.40x after kernel fusion.
 
 ## 6. Pipeline Advantage Analysis
 
@@ -91,6 +107,10 @@ launch + GM round-trip cost is fixed per token-block, so removing two launches
 plus two GM round-trips is what moved 4096x2560 from 0.96x to 1.40x vs CANN.
 
 ## 7. Kernel Breakdown (n=4096, h=2560, after fusion)
+
+This breakdown was profiled with the 2026-09 build (previous record in
+section 5) and has not been re-profiled on the current base. The component
+sum therefore does not match the current E2E latency in section 5.
 
 | Kernel | Latency | Share |
 |--------|---------|-------|
@@ -133,7 +153,7 @@ overhead from ~130 small operations on 4-8 element buffers, not compute or memor
 
 | Condition | Status |
 |-----------|--------|
-| E2E > CANN (large shape) | Yes (1.40x - 2.62x) |
+| E2E faster than PyTorch ref | Yes (2.77x - 3.80x) |
 | Kernel fusion done | Yes (5 -> 3 kernels, -28.3% latency) |
 | B2 Sinkhorn optimized | Blocked by codegen (6 approaches tried) |
 | All parameters routed correctly | Yes (verified by distinct-eps test) |
