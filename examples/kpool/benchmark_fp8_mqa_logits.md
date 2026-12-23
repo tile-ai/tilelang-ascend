@@ -2,7 +2,7 @@
 
 # GLM-5.3 K-Pool FP8 MQA Logits on Ascend
 
-## Inputs and output
+## 1. Operator description
 
 For query row `r` and logical pool `p`, look up the physical page with
 `pool_page_table[page_table_rows[r], p // 64]`. The offset is `p % 64`.
@@ -15,9 +15,21 @@ logit[r,p] = sum_h weights[r,h] * relu(dot(query[r,h], key[p]) * scale[p])
 - Queries are BF16 [R, 32, 128]. The caller folds the per-head query scale into FP32 weights [R, 32].
 - Each physical page holds 64 keys of 128 finite E4M3FN codes stored as uint8 with 64 FP32 scales. The decoder produces BF16 keys. The two NaN codes 0x7F and 0xFF are outside the supported cache contract.
 - Page tables, row IDs and pool bounds are int32. The caller supplies `max_num_pools`. The host checks tensor metadata without reading device values.
-- The FP32 output [R, max_num_pools] contains `-inf` outside the interval and for invalid pages. An empty cache returns all `-inf`. The sliced kernel output may be noncontiguous because the physical width is rounded up to a full page block.
+- The FP32 output [R, max_num_pools] contains `-inf` outside the interval and for invalid pages. An empty cache returns all `-inf`. The returned slice view may be noncontiguous.
 
-## Execution
+## 2. Hardware and software environment
+
+- Hardware: Ascend 910B3 (A2).
+- Software: CANN 9.2.0, torch 2.7.1, torch_npu 2.7.1.post4.
+- Timing: kernel times use NPUGraph replay (10, 4 or 1 calls per graph
+  depending on shape, 20 replays, median of three rounds) and exclude host
+  setup. End-to-end times are wall-clock averages over 20 eager calls,
+  including host validation, dispatch, workspace allocation and launch. Each
+  value in the tables is the median of two runs.
+- The operator uses the AscendC code path selected by the default `auto`
+  target. The PTO backend is not validated for this kernel.
+
+## 3. Architecture design (single launch, Cube and Vector cooperation)
 
 An even batch of at least four rows uses adjacent row pairs. Each block
 handles the same span of pools for both rows. Equal page-table row IDs let
@@ -30,50 +42,59 @@ two rows use the single-row kernel.
 
 The host rounds pages per block up to a multiple of four. Automatic selection
 is capped at eight, and user requests are limited to 1–16. Each AIV decodes
-two whole pages per iteration. It starts loading the second page during
-the first decode. The Cube reads BF16 keys and writes FP32 scores through
-GM workspaces. On each AIV, one flat minimum over all staged scales of the
-block selects the fast path, which applies nonnegative scales after the head
-sum; a negative or NaN minimum selects the original per-head order. Select
-overwrites invalid lanes even when the replacement page contains NaN. The
-kernel's UB allocation stays within the 184 KB user limit of the target
-(at most 157.1 KB at 16 pages per block, paired kernel).
+two whole pages per iteration and starts loading the second page during the
+first decode. The Cube reads BF16 keys and writes FP32 scores through GM
+workspaces. On each AIV, a two-stage minimum over the block's staged scales
+(rows first, then the short row-minimum vector) selects the fast path, which
+applies nonnegative scales after the head sum; a negative or NaN minimum
+selects the original per-head order. The second row's scales are only
+reduced when that row is active. Select overwrites invalid lanes even when
+the replacement page contains NaN. The kernel's UB allocation stays within
+the 184 KB user limit of the target (at most 157.1 KB at 16 pages per block,
+paired kernel).
 
-## Measurements
+## 4. Performance
 
-Ascend 910B3, CANN 9.2.0, torch 2.7.1 and torch_npu 2.7.1.post4.
-The main table covers full intervals on the row-pairing build; each value is
-the median of two runs. Kernel times use NPUGraph replay (10, 4 or 1 calls
-per graph depending on shape, 20 replays, median of three rounds) and
-exclude host setup. End-to-end times are wall-clock averages over 20 eager
-calls, including host validation, dispatch, workspace allocation and launch.
+### 4.1 Default dispatch and end-to-end time
 
-| Rows | Pools | Pages/block | Blocks | Kernel (µs) | End-to-end (µs) |
-|---:|---:|---:|---:|---:|---:|
-| 2 | 128 | 4 | 2 | 11.5 | 365 |
-| 8 | 1,024 | 4 | 16 | 18.5 | 421 |
-| 4 | 32,768 | 8 | 128 | 143.2 | 373 |
-| 32 | 32,768 | 8 | 1,024 | 1,007 | 1,013 |
+| Rows | Pools | Pages/block | Blocks | Kernel | Kernel (µs) | End-to-end (µs) |
+|---:|---:|---:|---:|---|---:|---:|
+| 2 | 128 | 4 | 2 | single-row | 11.5 | 365 |
+| 8 | 1,024 | 4 | 16 | paired | 18.5 | 421 |
+| 4 | 32,768 | 8 | 128 | paired | 143.2 | 373 |
+| 32 | 32,768 | 8 | 1,024 | paired | 1,007 | 1,013 |
 
 Small shapes are dominated by host overhead. No released CANN operator or
 hand-written AscendC baseline exists for this operator, so all comparisons
 are against earlier versions inside this PR.
 
-The following interleaved comparisons use the single-row implementation
-at `405575d2` on the same device and were collected on the initial pairing
-build. The inputs matched within each A/B pair, and the reported outputs
-matched exactly.
+Reproduce a kernel time with the example entry point under NPUGraph replay:
 
-| Rows × pools | Page-table rows | Single (µs) | Paired (µs) | Time saved |
-|---|---|---:|---:|---:|
-| 4 × 32,768 | Independent | 144.1 | 139.2 | 3.4% |
-| 32 × 32,768 | Independent | 1,054.6 | 989.3 | 6.2% |
-| 4 × 32,768 | All shared | 143.8 | 99.6 | 30.8% |
-| 32 × 32,768 | All shared | 1,049.1 | 678.0 | 35.4% |
+```python
+import time
+import torch
+import example_glm53_kpool_fp8_mqa_logits as ex
 
-Sharing reduces key traffic while each row still requires its own scores
-and output. The adapter reserves both workspace slots even for shared pairs.
-For R=32 and 32,768 pools, the two workspaces together occupy 384 MiB.
+fn = lambda: ex.glm53_kpool_fp8_mqa_logits(
+    query, k_cache, scale_cache, weights, table, table_rows, starts, ends,
+    max_num_pools=pools,
+)
+for _ in range(3):
+    fn()
+torch.npu.synchronize()
+graph = torch.npu.NPUGraph()
+with torch.npu.graph(graph):
+    for _ in range(calls):  # 10 for R=4/32, 4 for R=8, 1 for R=2
+        fn()
+torch.npu.synchronize()
+t0 = time.perf_counter()
+for _ in range(20):
+    graph.replay()
+torch.npu.synchronize()
+kernel_us = (time.perf_counter() - t0) * 1e6 / (20 * calls)
+```
+
+### 4.2 Single-row and paired kernel comparison
 
 Single-row and paired kernels of the same commit (R × 32,768 pools, 8 pages
 per block, interleaved NPUGraph timing):
@@ -91,17 +112,12 @@ per block, interleaved NPUGraph timing):
 
 When only one row of a pair is active, the paired kernel skips the inactive
 row's decode and GEMM, so those cases stay faster than the single-row kernel,
-which processes every active row.
+which processes every active row. Sharing reduces key traffic while each row
+still requires its own scores and output; the adapter reserves both workspace
+slots even for shared pairs, and for R=32 and 32,768 pools the two workspaces
+together occupy 384 MiB.
 
-Profiling (msprof, R=4, 32,768 pools, collected on the scale-after-reduce
-build before row pairing and inactive-row skipping): AIV block 10.33 µs with
-scalar 75.5%, vector 51.3%, MTE2 26.6% and MTE3 10.4%; AIC block 9.25 µs
-with Cube 4.2%. The kernel is limited by scalar issue and element-wise vector
-work rather than memory or matrix throughput. At 139.2 µs the logical GM
-traffic (119.3 MB including the workspace exchange and L2 hits) is about
-857 GB/s; this is not HBM bandwidth.
-
-## Validation
+## 5. Accuracy
 
 ```bash
 python3 -m pytest -q examples/kpool/test_example_glm53_kpool_fp8_mqa_logits.py
@@ -111,16 +127,24 @@ Compare the negative-infinity mask exactly, then check finite logits with
 `rtol=2**-10` and `atol=2**-16` on the tested cases. Coverage includes
 partial and empty ranges, invalid metadata, shared and separate rows,
 asymmetric windows with one inactive row per pair, negative scales on any
-page of a block, the finite key codes, the 16-page block limit and the
-kernel's UB allocation.
+page of a block, the finite key codes, the 16-page block limit, the kernel's
+UB allocation and the generated range-mask and scale-guard shapes.
 
-Moving the scale after the reduction changes FP32 rounding. With mixed-sign
-weights and strong cancellation the difference from the per-head reference
-order can exceed these tolerances. In a two-head example (dot products 32256
-and 3584, weights 1/16 and -9/16, scale 0.2) the per-head order returns
-3.05e-5 while the fast path returns exactly 0, which is the exact value of
-the two-term sum; the tolerance allows about 1.53e-5. The test
-`test_glm53_kpool_logits_signed_weight_cancellation` bounds the fast-path
-difference from the per-head order by the FP32 rounding bound
-4·2^-24·Σ|w_h|·relu(s·x_h). With nonnegative scales, mixed-sign weights
-always take the fast path; there is no runtime switch to the per-head order.
+## 6. Known limitations
+
+- The paired kernel requires an even row count of at least four; odd batches
+  and batches of one or two rows use the single-row kernel.
+- `pages_per_block` is capped at 16 and automatic selection at 8; the host
+  rounds it up to a multiple of four.
+- The returned slice view may be noncontiguous.
+- Moving the scale after the reduction changes FP32 rounding. With mixed-sign
+  weights and strong cancellation the difference from the per-head reference
+  order can exceed the test tolerances. In a two-head example (dot products
+  32256 and 3584, weights 1/16 and -9/16, scale 0.2) the per-head order
+  returns 3.05e-5 while the fast path returns exactly 0, which is the exact
+  value of the two-term sum; the tolerance allows about 1.53e-5. The test
+  `test_glm53_kpool_logits_signed_weight_cancellation` bounds the fast-path
+  difference from the per-head order by the FP32 rounding bound
+  4·2^-24·Σ|w_h|·relu(s·x_h). With nonnegative scales, mixed-sign weights
+  always take the fast path; there is no runtime switch to the per-head order.
+- The PTO backend is not validated for this kernel (see section 2).
