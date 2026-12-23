@@ -110,17 +110,28 @@ public:
 
     // Store skip buffer names as PrimFunc attrs for downstream passes
     // Only set attrs if there are buffers to skip (avoid empty attrs)
-    if (!substituter.buffers_skip_vid_reduction_.empty()) {
+    bool has_skip = !substituter.buffers_skip_vid_reduction_.empty();
+    bool has_whole = !substituter.buffers_whole_on_vids_.empty();
+    if (has_skip || has_whole) {
       Array<String> skip_buffer_names;
       for (const Buffer &buf : substituter.buffers_skip_vid_reduction_) {
         skip_buffer_names.push_back(buf->name);
+      }
+      Array<String> whole_buffer_names;
+      for (const Buffer &buf : substituter.buffers_whole_on_vids_) {
+        whole_buffer_names.push_back(buf->name);
       }
 
       Map<String, ObjectRef> attrs_map;
       if (fptr->attrs.defined()) {
         attrs_map = fptr->attrs->dict;
       }
-      attrs_map.Set("buffers_skip_vid_reduction", skip_buffer_names);
+      if (has_skip) {
+        attrs_map.Set("buffers_skip_vid_reduction", skip_buffer_names);
+      }
+      if (has_whole) {
+        attrs_map.Set("buffers_whole_on_vids", whole_buffer_names);
+      }
       fptr->attrs = DictAttrs(attrs_map);
     }
 
@@ -152,8 +163,17 @@ private:
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       buffers_skip_vid_reduction_;
 
+  // UB buffers that skip vid reduction because every VID needs all of them,
+  // unlike the index driven buffers above: broadcast sources and the buffers
+  // produced or consumed together with them.
+  std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
+      buffers_whole_on_vids_;
+
   // Collect current loop variables and their extents
   std::vector<std::pair<Var, PrimExpr>> current_loops_;
+
+  // Loops nested in the block being analyzed, see ViewFollowsSplitLoop
+  std::vector<const ForNode *> block_loops_;
 
   // Determine if it is a ub buffer
   bool IsUbBuffer(const Buffer &buffer) const {
@@ -367,6 +387,15 @@ private:
         });
     analyzer(body);
 
+    // Loops of this block, kept only while it is analyzed
+    block_loops_.clear();
+    PreOrderVisit(body, [this](const ObjectRef &node) -> bool {
+      if (const auto *loop = node.as<ForNode>()) {
+        block_loops_.push_back(loop);
+      }
+      return true;
+    });
+
     // UB buffers that cannot follow the row split stay whole on every VID.
     // Ops that combine UB buffers element-wise need their operands whole or
     // split alike, so the skip set grows until it stops changing.
@@ -385,6 +414,7 @@ private:
         return true;
       });
     } while (buffers_skip_vid_reduction_.size() != skip_count);
+    block_loops_.clear();
   }
 
   // tl.ascend_broadcast args: [tag, dst_ptr, src_ptr, (tmp_ptr), dst_dim,
@@ -463,15 +493,52 @@ private:
     return Buffer();
   }
 
+  // Keep the buffer whole on every VID
+  void KeepWhole(const Buffer &buffer) {
+    buffers_skip_vid_reduction_.insert(buffer);
+    buffers_whole_on_vids_.insert(buffer);
+  }
+
   // Make every buffer whole once one of the triggers is whole
   void KeepOperandsAlike(const Array<Buffer> &triggers,
                          const Array<Buffer> &buffers) {
     for (const Buffer &buffer : triggers) {
       if (buffers_skip_vid_reduction_.count(buffer) > 0) {
-        buffers_skip_vid_reduction_.insert(buffers.begin(), buffers.end());
+        for (const Buffer &operand : buffers) {
+          KeepWhole(operand);
+        }
         return;
       }
     }
+  }
+
+  // Whether the row offset of a view is driven by a loop that is split across
+  // the VIDs. Such a loop gives every VID its own first view at a local row
+  // offset, so the view must follow the split of its buffer.
+  bool ViewFollowsSplitLoop(const PrimExpr &arg) {
+    const CallNode *access = arg.as<CallNode>();
+    if (access == nullptr || !access->op.same_as(builtin::tvm_access_ptr()) ||
+        access->args.size() < 3) {
+      return false;
+    }
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> vars;
+    PostOrderVisit(access->args[2], [&vars](const ObjectRef &node) {
+      if (const auto *var = node.as<VarNode>()) {
+        vars.insert(GetRef<Var>(var));
+      }
+    });
+    auto is_split = [this](const Buffer &buffer) {
+      return IsUbBuffer(buffer) &&
+             buffers_skip_vid_reduction_.count(buffer) == 0;
+    };
+    for (const ForNode *loop : block_loops_) {
+      if (vars.count(loop->loop_var) > 0 &&
+          LoopVarUsedInUbFirstDim(loop->loop_var, loop->body, is_split,
+                                  ub_buffers_)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void AnalyzeWholeBufferCall(const std::string &op_name, const CallNode *op) {
@@ -489,11 +556,13 @@ private:
       // destination needs, so each VID must read all of it. The buffer must
       // not extend beyond the leading dimension of the view: a view of a
       // higher-rank buffer starts at a later axis and follows the split of
-      // that buffer instead.
+      // that buffer instead. A row selected by a split loop is local to each
+      // VID and must follow the split as well.
       if (src.defined() && src->shape.size() <= static_cast<size_t>(dim) &&
           src_rows && src_rows->value == 1 &&
-          !(dst_rows && dst_rows->value == 1)) {
-        buffers_skip_vid_reduction_.insert(src);
+          !(dst_rows && dst_rows->value == 1) &&
+          !ViewFollowsSplitLoop(op->args[2])) {
+        KeepWhole(src);
         return;
       }
       Array<Buffer> operands;
@@ -1083,11 +1152,13 @@ private:
 
     Array<PrimExpr> new_args = broadcast->args;
     // args[1] is dst and args[2] is src, and their shapes follow in that order.
-    // Only a view that starts at the leading axis of its buffer follows the
-    // row split of that buffer.
+    // Only a view of the whole buffer that starts at its leading axis follows
+    // the row split of that buffer; a view of some of its rows is either
+    // local to a VID or replicated, and keeps its row count.
     for (size_t i = 0; i < 2; ++i) {
       Buffer buffer = ExtractBufferFromArg(broadcast->args[1 + i]);
-      if (buffer.defined() && ViewStartsAtLeadingAxis(buffer, dim, axis)) {
+      if (buffer.defined() && ViewStartsAtLeadingAxis(buffer, dim, axis) &&
+          IsWholeHalvedAccess(broadcast->args[1 + i])) {
         size_t index = shape_offset + i * dim;
         new_args.Set(index, DivideByThreads(new_args[index]));
       }
@@ -1455,21 +1526,40 @@ private:
   // 2. Loop var used in tvm_access_ptr offset where offset/extent = loop_var
   bool LoopVarUsedInVidReducedUbFirstDim(const Var &loop_var,
                                          const Stmt &body) {
+    return LoopVarUsedInUbFirstDim(
+        loop_var, body,
+        [this](const Buffer &buffer) {
+          return origin_to_new_buffer_.count(buffer) > 0;
+        },
+        ub_buffers_);
+  }
+
+  // Whether `loop_var` selects rows of a split buffer, directly as the first
+  // index of a BufferLoad/BufferStore or through a tvm_access_ptr whose
+  // offset / extent equals the loop variable. `buffers` holds the buffers an
+  // access_ptr may refer to and `is_split` decides which of them are split.
+  bool LoopVarUsedInUbFirstDim(
+      const Var &loop_var, const Stmt &body,
+      const std::function<bool(const Buffer &)> &is_split,
+      const std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
+          &buffers) {
     class LoopVarAnalyzer : public StmtExprVisitor {
     public:
       Var target_var;
       arith::Analyzer *analyzer;
-      const std::unordered_map<Buffer, Buffer, ObjectPtrHash, ObjectPtrEqual>
-          &origin_to_new_buffer;
+      std::function<bool(const Buffer &)> is_split;
+      const std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> &buffers;
       bool found = false;
 
       LoopVarAnalyzer(const Var &var, arith::Analyzer *a,
-                      const std::unordered_map<Buffer, Buffer, ObjectPtrHash,
-                                               ObjectPtrEqual> &buffers)
-          : target_var(var), analyzer(a), origin_to_new_buffer(buffers) {}
+                      const std::function<bool(const Buffer &)> &split_checker,
+                      const std::unordered_set<Buffer, ObjectPtrHash,
+                                               ObjectPtrEqual> &buffer_set)
+          : target_var(var), analyzer(a), is_split(split_checker),
+            buffers(buffer_set) {}
 
       void VisitExpr_(const BufferLoadNode *op) final {
-        if (origin_to_new_buffer.count(op->buffer) > 0) {
+        if (is_split(op->buffer)) {
           if (!op->indices.empty()) {
             const PrimExpr &first_idx = op->indices[0];
             if (const VarNode *v = first_idx.as<VarNode>()) {
@@ -1484,7 +1574,7 @@ private:
       }
 
       void VisitStmt_(const BufferStoreNode *op) final {
-        if (origin_to_new_buffer.count(op->buffer) > 0) {
+        if (is_split(op->buffer)) {
           if (!op->indices.empty()) {
             const PrimExpr &first_idx = op->indices[0];
             if (const VarNode *v = first_idx.as<VarNode>()) {
@@ -1512,18 +1602,16 @@ private:
           return;
         }
 
-        // Find buffer in origin_to_new_buffer
+        // Find the buffer this access refers to
         Buffer buffer;
-        for (const auto &pair : origin_to_new_buffer) {
-          if (pair.first->data.get() == buffer_var) {
-            buffer = pair.first;
+        for (const Buffer &candidate : buffers) {
+          if (candidate->data.get() == buffer_var) {
+            buffer = candidate;
             break;
           }
         }
 
-        // buffer.defined() implies buffer is vid-reduced UB (checked
-        // during BlockNode processing)
-        if (!buffer.defined()) {
+        if (!buffer.defined() || !is_split(buffer)) {
           StmtExprVisitor::VisitExpr_(op);
           return;
         }
@@ -1551,7 +1639,7 @@ private:
       }
     };
 
-    LoopVarAnalyzer analyzer(loop_var, analyzer_, origin_to_new_buffer_);
+    LoopVarAnalyzer analyzer(loop_var, analyzer_, is_split, buffers);
     analyzer(body);
     return analyzer.found;
   }

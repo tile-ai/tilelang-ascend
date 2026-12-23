@@ -55,6 +55,17 @@ Scenarios covered (mirroring patterns from
     buffers: with skip-set (indirect GM addressing) buffers kept whole,
     the count must stay whole too (the always-halved workspace slot must
     not drive count halving).
+16. **Whole UB copied to L1** — a UB kept whole by a broadcast is sent to L1
+    through the Cube workspace: every VID writes the whole tile to the same
+    workspace offset, so the write stays inside the workspace.
+17. **Broadcast of 2-D block views** — a loop over 64-row views of 128-row
+    buffers: the views keep their row count and a row picked by the loop
+    follows the split of its buffer.
+18. **Broadcast shapes of block views** — asserted on the generated source
+    for an axis=1 block view, whose numeric result is not checked here.
+19. **Whole buffers in other data movements** — a buffer kept whole by a
+    broadcast is written to GM, copied to and from another UB buffer, looped
+    over, and reduced; see the four tests at the end of this file.
 """
 
 import re
@@ -70,9 +81,21 @@ def region_view(buffer, *ranges):
     """Build an explicit ``BufferRegion`` view of ``buffer``.
 
     An inline slice such as ``buf[0:1, :]`` is parsed as a BufferLoad, which
-    ``T.tile.broadcast`` does not accept as an operand.
+    ``T.tile.broadcast`` does not accept as an operand. Each range is given as
+    ``lo`` and ``hi`` rows; ``Range`` itself takes the end, not the length.
     """
-    return tvm.tir.BufferRegion(buffer, [tvm.ir.Range(lo, hi - lo) for lo, hi in ranges])
+    return tvm.tir.BufferRegion(buffer, [tvm.ir.Range.from_min_extent(lo, hi - lo) for lo, hi in ranges])
+
+
+def block_view(buffer, lo, length, *tail):
+    """A view of ``length`` rows of ``buffer`` starting at row ``lo``.
+
+    The row count is a Python integer so that ``T.tile.broadcast`` can compare
+    the shapes of two views whose start depends on a loop variable.
+    """
+    ranges = [tvm.ir.Range.from_min_extent(lo, length)]
+    ranges += [tvm.ir.Range.from_min_extent(0, n) for n in tail]
+    return tvm.tir.BufferRegion(buffer, ranges)
 
 
 pass_configs = {
@@ -1118,6 +1141,279 @@ def test_vid_reduction_skip_set_round(setup_random_seed, target):
         for j in range(BI):
             ref[c, j] = torch.round(kvf[c // 4, idxf[c // 4, c % 4, 0, j], 0, :])
     torch.testing.assert_close(out.float().cpu(), ref, rtol=0, atol=0)
+
+
+# ============================================================
+# 16) Whole UB copied to L1 through the Cube workspace
+#
+# Mirrors: T.tile.broadcast(out_ub, c_ub[0:1, :], axis=0)
+#          T.copy(c_ub, a_l1)
+# Pass: c_ub stays whole, so both VIDs hold the complete tile. Writing it to
+# the workspace must use the same offset on both VIDs; a per-VID offset would
+# write past the workspace and into the one of the next copy.
+# ============================================================
+
+
+def whole_ub_to_l1_kernel(threads, rows, cols):
+    @T.prim_func
+    def main(
+        A: T.Tensor((rows, cols), "float16"),
+        D: T.Tensor((rows, cols), "float16"),
+        O: T.Tensor((rows, cols), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            c_ub = T.alloc_shared((rows, cols), "float16")
+            out_ub = T.alloc_shared((rows, cols), "float16")
+            d_ub = T.alloc_shared((rows, cols), "float16")
+            T.copy(A, c_ub)
+            T.copy(D, d_ub)
+            T.tile.broadcast(out_ub, region_view(c_ub, (0, 1), (0, cols)), axis=0)
+
+            a_l1 = T.alloc_shared((rows, cols), "float16")
+            b_l1 = T.alloc_shared((rows, cols), "float16")
+            T.copy(c_ub, a_l1)
+            T.copy(d_ub, b_l1)
+            c_l0 = T.alloc_fragment((rows, cols), "float32")
+            T.gemm_v0(a_l1, b_l1, c_l0, init=True, transpose_B=True)
+            T.copy(c_l0, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_whole_ub_to_l1(setup_random_seed, target, threads):
+    """The whole tile is written to the workspace without a per-VID offset."""
+    rows = cols = 64
+    a = torch.randn(rows, cols, dtype=torch.float16)
+    d = torch.randn(rows, cols, dtype=torch.float16)
+    ref = a.float() @ d.float().t()
+    func = tilelang.compile(whole_ub_to_l1_kernel(threads, rows, cols), out_idx=[2], pass_configs=pass_configs, target=target)
+    out = func(a.npu(), d.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+# ============================================================
+# 17) Broadcast of 2-D block views
+#
+# Mirrors: for i in T.serial(2):
+#              T.tile.broadcast(dst_ub[i * 64 : (i + 1) * 64, :],
+#                               src_ub[i * 64 : i * 64 + 1, :], axis=0)
+# Pass: the loop is split so that each VID handles one 64-row view. The view
+# covers the rows of one VID and keeps its 64 rows, and the source row picked
+# by the loop follows the split of its buffer instead of staying whole.
+# ============================================================
+
+
+def block_view_broadcast_kernel(threads, rows, cols, step):
+    @T.prim_func
+    def main(S: T.Tensor((rows, cols), "float32"), O: T.Tensor((rows, cols), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            src_ub = T.alloc_shared((rows, cols), "float32")
+            dst_ub = T.alloc_shared((rows, cols), "float32")
+            T.copy(S, src_ub)
+            for i in T.serial(rows // step):
+                T.tile.broadcast(block_view(dst_ub, i * step, step, cols), block_view(src_ub, i * step, 1, cols), axis=0)
+            T.copy(dst_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_broadcast_block_views(setup_random_seed, target, threads):
+    """Every 64-row block is filled with the row the loop picks for it."""
+    rows, cols, step = 128, 128, 64
+    s = torch.randn(rows, cols)
+    ref = s[::step].repeat_interleave(step, dim=0)
+    func = tilelang.compile(block_view_broadcast_kernel(threads, rows, cols, step), out_idx=[1], pass_configs=pass_configs, target=target)
+    out = func(s.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
+
+
+# ============================================================
+# 18) Broadcast shapes of 2-D block views (source check)
+#
+# Mirrors: T.tile.broadcast(dst_ub[i * 64 : (i + 1) * 64, :], src_ub[i * 64 : (i + 1) * 64, 0:1], axis=1)
+# Pass: each VID handles one 64-row view and must broadcast all of its rows.
+# The row count is read from the generated source, because a [M, 1] source
+# tile does not give a correct axis=1 broadcast even with threads=1.
+# ============================================================
+
+
+def block_view_axis1_kernel(threads, rows, cols, step):
+    @T.prim_func
+    def main(S: T.Tensor((rows, 1), "float32"), O: T.Tensor((rows, cols), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            src_ub = T.alloc_shared((rows, 1), "float32")
+            dst_ub = T.alloc_shared((rows, cols), "float32")
+            T.copy(S, src_ub)
+            for i in T.serial(rows // step):
+                T.tile.broadcast(block_view(dst_ub, i * step, step, cols), block_view(src_ub, i * step, step, 1), axis=1)
+            T.copy(dst_ub, O)
+
+    return main
+
+
+@pytest.mark.parametrize("target", ["ascendc"])
+def test_vid_reduction_broadcast_block_view_shapes(setup_random_seed, target):
+    """The broadcast of one block view keeps the 64 rows of the view."""
+    rows, cols, step = 128, 128, 64
+    func = tilelang.compile(block_view_axis1_kernel(2, rows, cols, step), out_idx=[1], pass_configs=pass_configs, target=target)
+    calls = re.findall(r"tl::ascend::Broadcast<[^;]*;", func.get_kernel_source())
+    assert calls, "Broadcast call not found in generated source"
+    for call in calls:
+        assert f"{{64, {cols}}}" in call and "{64, 1}" in call, call
+
+
+# ============================================================
+# 19) Whole buffers in other data movements
+#
+# A buffer kept whole by a broadcast is also written to GM, copied to and from
+# another UB buffer (which then stays whole too), looped over, and reduced.
+# Every one of these paths must give the same result with threads=1 and 2.
+# ============================================================
+
+BS, COLS = 64, 128
+
+
+def whole_to_gm_kernel(threads):
+    @T.prim_func
+    def main(G: T.Tensor((COLS,), "float32"), O1: T.Tensor((COLS,), "float32"), O2: T.Tensor((COLS,), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            g = T.alloc_shared((COLS,), "float32")
+            h = T.alloc_shared((COLS,), "float32")
+            c = T.alloc_shared((COLS,), "float32")
+            dst = T.alloc_shared((BS, COLS), "float32")
+            T.copy(G, g)
+            T.copy(G, h)
+            T.tile.add(c, g, h)
+            T.tile.broadcast(dst, g, axis=0)
+            T.copy(g, O1)
+            T.copy(c, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_whole_buffer_to_gm(setup_random_seed, target, threads):
+    g = torch.randn(COLS)
+    func = tilelang.compile(whole_to_gm_kernel(threads), out_idx=[1, 2], pass_configs=pass_configs, target=target)
+    out1, out2 = func(g.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out1.cpu(), g, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(out2.cpu(), 2 * g, rtol=1e-4, atol=1e-4)
+
+
+def ub_copy_kernel(threads):
+    """``y`` becomes whole because it is copied to and from a whole row."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((BS, COLS), "float32"),
+        G: T.Tensor((COLS,), "float32"),
+        O: T.Tensor((BS, COLS), "float32"),
+        O2: T.Tensor((1, COLS), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            y = T.alloc_shared((BS, COLS), "float32")
+            row = T.alloc_shared((1, COLS), "float32")
+            row2 = T.alloc_shared((1, COLS), "float32")
+            dst = T.alloc_shared((BS, COLS), "float32")
+            T.copy(G, row[0, :])
+            T.copy(A, y)
+            T.copy(row, y[0:1, :])
+            T.copy(y[0:1, :], row2)
+            T.tile.broadcast(dst, row2, axis=0)
+            T.copy(y, O)
+            T.copy(row2, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_whole_buffer_ub_copy(setup_random_seed, target, threads):
+    a = torch.randn(BS, COLS)
+    g = torch.randn(COLS)
+    ref = a.clone()
+    ref[0] = g
+    func = tilelang.compile(ub_copy_kernel(threads), out_idx=[2, 3], pass_configs=pass_configs, target=target)
+    out, out2 = func(a.npu(), g.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(out2.cpu(), g.reshape(1, COLS), rtol=1e-4, atol=1e-4)
+
+
+def loop_over_whole_kernel(threads):
+    @T.prim_func
+    def main(G: T.Tensor((COLS,), "float32"), O: T.Tensor((COLS,), "float32"), O2: T.Tensor((BS, COLS), "float32")):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            b = T.alloc_shared((COLS,), "float32")
+            c = T.alloc_shared((COLS,), "float32")
+            dst = T.alloc_shared((BS, COLS), "float32")
+            T.copy(G, b)
+            for j in T.serial(COLS):
+                c[j] = b[j] * 2.0
+            T.tile.broadcast(dst, b, axis=0)
+            T.copy(c, O)
+            T.copy(dst, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_loop_over_whole_buffer(setup_random_seed, target, threads):
+    """The loop over a whole buffer is not split, so the whole result is produced."""
+    g = torch.randn(COLS)
+    func = tilelang.compile(loop_over_whole_kernel(threads), out_idx=[1, 2], pass_configs=pass_configs, target=target)
+    out, out2 = func(g.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), 2 * g, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(out2.cpu(), g.expand(BS, COLS), rtol=1e-4, atol=1e-4)
+
+
+def reduce_whole_input_kernel(threads):
+    @T.prim_func
+    def main(
+        A: T.Tensor((BS, COLS), "float32"),
+        G: T.Tensor((COLS,), "float32"),
+        O: T.Tensor((BS,), "float32"),
+        O2: T.Tensor((BS, COLS), "float32"),
+    ):
+        with T.Kernel(1, threads=threads, is_npu=True):
+            y = T.alloc_shared((BS, COLS), "float32")
+            row = T.alloc_shared((1, COLS), "float32")
+            out = T.alloc_shared((BS,), "float32")
+            dst = T.alloc_shared((BS, COLS), "float32")
+            T.copy(A, y)
+            T.copy(G, row[0, :])
+            T.tile.broadcast(dst, row, axis=0)
+            T.copy(row, y[0:1, :])
+            T.reduce_sum(y, out, dim=1)
+            T.copy(out, O)
+            T.copy(y, O2)
+
+    return main
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_reduce_whole_input(setup_random_seed, target, threads):
+    """The reduce of a whole buffer keeps its output whole as well."""
+    a = torch.randn(BS, COLS)
+    g = torch.randn(COLS)
+    ref = a.clone()
+    ref[0] = g
+    func = tilelang.compile(reduce_whole_input_kernel(threads), out_idx=[2, 3], pass_configs=pass_configs, target=target)
+    out, out2 = func(a.npu(), g.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), ref.sum(1), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(out2.cpu(), ref, rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":

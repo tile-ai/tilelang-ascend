@@ -78,6 +78,9 @@ struct CopyGlobalContext {
   CoreMetaInfo core_meta_info_;
   // UB buffers that skipped VidReduction (from PrimFunc attrs)
   std::unordered_set<std::string> buffers_skip_vid_reduction_;
+  // UB buffers that every VID holds in full (from PrimFunc attrs), unlike
+  // the index driven buffers above
+  std::unordered_set<std::string> buffers_whole_on_vids_;
   // Buffer shapes (from PrimFunc attrs)
   std::unordered_map<std::string, Array<PrimExpr>> buffer_shapes_;
   // PTO pipe metadata: maps dst buffer name to pipe info for deferred pop
@@ -139,6 +142,10 @@ public:
 
   void SetSkipBuffers(const std::unordered_set<std::string> &skip_buffers) {
     context_.buffers_skip_vid_reduction_ = skip_buffers;
+  }
+
+  void SetWholeBuffers(const std::unordered_set<std::string> &whole_buffers) {
+    context_.buffers_whole_on_vids_ = whole_buffers;
   }
 
   void SetBufferShapes(
@@ -887,6 +894,7 @@ public:
 
     // Read buffers_skip_vid_reduction from PrimFunc attrs
     std::unordered_set<std::string> skip_buffer_names;
+    std::unordered_set<std::string> whole_buffer_names;
     std::unordered_map<std::string, Array<PrimExpr>> buffer_shapes;
     if (f->attrs.defined()) {
       auto attrs_dict = f->attrs->dict;
@@ -897,6 +905,15 @@ public:
         auto skip_array = Downcast<Array<String>>((*it_skip).second);
         for (const auto &name : skip_array) {
           skip_buffer_names.insert(name);
+        }
+      }
+
+      // Read buffers_whole_on_vids
+      auto it_whole = attrs_dict.find("buffers_whole_on_vids");
+      if (it_whole != attrs_dict.end()) {
+        auto whole_array = Downcast<Array<String>>((*it_whole).second);
+        for (const auto &name : whole_array) {
+          whole_buffer_names.insert(name);
         }
       }
 
@@ -914,6 +931,7 @@ public:
 
     CopyInfoCollector info_collector({}, {}, pto_use_pipe, platform);
     info_collector.SetSkipBuffers(skip_buffer_names);
+    info_collector.SetWholeBuffers(whole_buffer_names);
     info_collector.SetBufferShapes(buffer_shapes);
     info_collector.VisitStmt(f->body);
     const CopyGlobalContext &context = info_collector.GetCopyGlobalContext();
@@ -1344,7 +1362,13 @@ private:
       new_args.Set(0, new_func_name);
       std::string ws_name = context_.src_to_workspace_map_.at(src_buffer_name);
       WorkspaceInfo ws_info = context_.workspace_map_.at(ws_name);
-      new_args.Set(2, CreateWorkspaceAccessPtr(ws_info, 2, other_side_is_ub));
+      // A UB that every VID holds in full writes the whole tile, so it must
+      // go to the same workspace offset on every VID instead of the half
+      // offset of a split tile.
+      bool src_is_whole =
+          context_.buffers_whole_on_vids_.count(src_buffer_name) > 0;
+      new_args.Set(2, CreateWorkspaceAccessPtr(
+                          ws_info, 2, other_side_is_ub && !src_is_whole));
 
       // Add extra parameters for codegen
       if (orig_func_name_str.find("copy_ub_to_l1") != std::string::npos) {
