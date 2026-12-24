@@ -66,10 +66,13 @@ public:
       }
 
       void VisitExpr_(const CallNode *op) final {
-        if (op->op.same_as(tl::ascend_reduce())) {
+        const bool is_reduce = op->op.same_as(tl::ascend_reduce());
+        const bool is_broadcast = op->op.same_as(tl::ascend_broadcast());
+        if (is_reduce || is_broadcast) {
           AscendVidReductionInfo info;
           if (reduction_.threads_cnt_ == 2) {
-            if (reduction_.ExtractBufferFromArg(op->args[2]).defined()) {
+            if (is_reduce &&
+                reduction_.ExtractBufferFromArg(op->args[2]).defined()) {
               info.source_divisor = 2;
             }
             const auto *workspace = op->args[3].as<CallNode>();
@@ -107,17 +110,28 @@ public:
 
     // Store skip buffer names as PrimFunc attrs for downstream passes
     // Only set attrs if there are buffers to skip (avoid empty attrs)
-    if (!substituter.buffers_skip_vid_reduction_.empty()) {
+    bool has_skip = !substituter.buffers_skip_vid_reduction_.empty();
+    bool has_whole = !substituter.buffers_whole_on_vids_.empty();
+    if (has_skip || has_whole) {
       Array<String> skip_buffer_names;
       for (const Buffer &buf : substituter.buffers_skip_vid_reduction_) {
         skip_buffer_names.push_back(buf->name);
+      }
+      Array<String> whole_buffer_names;
+      for (const Buffer &buf : substituter.buffers_whole_on_vids_) {
+        whole_buffer_names.push_back(buf->name);
       }
 
       Map<String, ObjectRef> attrs_map;
       if (fptr->attrs.defined()) {
         attrs_map = fptr->attrs->dict;
       }
-      attrs_map.Set("buffers_skip_vid_reduction", skip_buffer_names);
+      if (has_skip) {
+        attrs_map.Set("buffers_skip_vid_reduction", skip_buffer_names);
+      }
+      if (has_whole) {
+        attrs_map.Set("buffers_whole_on_vids", whole_buffer_names);
+      }
       fptr->attrs = DictAttrs(attrs_map);
     }
 
@@ -149,8 +163,17 @@ private:
   std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
       buffers_skip_vid_reduction_;
 
+  // UB buffers that skip vid reduction because every VID needs all of them,
+  // unlike the index driven buffers above: broadcast sources and the buffers
+  // produced or consumed together with them.
+  std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
+      buffers_whole_on_vids_;
+
   // Collect current loop variables and their extents
   std::vector<std::pair<Var, PrimExpr>> current_loops_;
+
+  // Loops nested in the block being analyzed, see ViewFollowsSplitLoop
+  std::vector<const ForNode *> block_loops_;
 
   // Determine if it is a ub buffer
   bool IsUbBuffer(const Buffer &buffer) const {
@@ -363,6 +386,254 @@ private:
           return IndicesContainUbBufferLoad(indices, ub_set);
         });
     analyzer(body);
+
+    // Loops of this block, kept only while it is analyzed
+    block_loops_.clear();
+    PreOrderVisit(body, [this](const ObjectRef &node) -> bool {
+      if (const auto *loop = node.as<ForNode>()) {
+        block_loops_.push_back(loop);
+      }
+      return true;
+    });
+
+    // UB buffers that cannot follow the row split stay whole on every VID.
+    // Ops that combine UB buffers element-wise need their operands whole or
+    // split alike, so the skip set grows until it stops changing.
+    size_t skip_count;
+    do {
+      skip_count = buffers_skip_vid_reduction_.size();
+      PreOrderVisit(body, [this](const ObjectRef &node) -> bool {
+        if (const auto *call = node.as<CallNode>()) {
+          const auto *call_op = call->op.as<OpNode>();
+          if (call_op != nullptr) {
+            AnalyzeWholeBufferCall(call_op->name, call);
+          }
+        } else if (const auto *loop = node.as<ForNode>()) {
+          KeepLoopBuffersAlike(loop);
+        }
+        return true;
+      });
+    } while (buffers_skip_vid_reduction_.size() != skip_count);
+    block_loops_.clear();
+  }
+
+  // tl.ascend_broadcast args: [tag, dst_ptr, src_ptr, (tmp_ptr), dst_dim,
+  // dst_shape..., src_shape...], tag "Broadcast<dtype, dim, axis, ...>"
+  static bool GetBroadcastLayout(const Array<PrimExpr> &args, size_t *offset,
+                                 int64_t *dim, int64_t *axis) {
+    if (args.size() < 5) {
+      return false;
+    }
+    size_t base = 3;
+    if (const auto *call = args[base].as<CallNode>()) {
+      if (call->op.same_as(builtin::tvm_access_ptr())) {
+        base++;
+      }
+    }
+    const auto *dim_imm = args[base].as<IntImmNode>();
+    const auto *tag = args[0].as<StringImmNode>();
+    if (dim_imm == nullptr || tag == nullptr || dim_imm->value < 1 ||
+        dim_imm->value > 2) {
+      return false;
+    }
+    if (args.size() != base + 1 + 2 * static_cast<size_t>(dim_imm->value)) {
+      return false;
+    }
+    // Tag fields: dtype, dim, axis, isReuseSource
+    std::string text = tag->value;
+    size_t start = text.find('<');
+    size_t end = text.find('>');
+    if (start == std::string::npos || end == std::string::npos) {
+      return false;
+    }
+    std::stringstream ss(text.substr(start + 1, end - start - 1));
+    std::vector<std::string> fields;
+    std::string field;
+    while (std::getline(ss, field, ',')) {
+      fields.push_back(field);
+    }
+    if (fields.size() < 3) {
+      return false;
+    }
+    try {
+      *axis = std::stoll(fields[2]);
+    } catch (const std::exception &) {
+      return false;
+    }
+    *offset = base + 1;
+    *dim = dim_imm->value;
+    return true;
+  }
+
+  // Whether the leading dimension of a view is the leading axis of its
+  // buffer. A 1-D source is padded with a leading dimension only when it is
+  // broadcast along axis 0; a view of a higher-rank buffer starts later.
+  static bool ViewStartsAtLeadingAxis(const Buffer &buffer, int64_t dim,
+                                      int64_t axis) {
+    size_t rank = buffer->shape.size();
+    if (rank == static_cast<size_t>(dim)) {
+      return true;
+    }
+    return rank < static_cast<size_t>(dim) && axis == 1;
+  }
+
+  // Extract the UB buffer referenced by an access_ptr argument, if any
+  Buffer ExtractUbBufferFromArg(const PrimExpr &arg) const {
+    if (const CallNode *call = arg.as<CallNode>()) {
+      if (call->op.same_as(builtin::tvm_access_ptr())) {
+        if (const VarNode *var = call->args[1].as<VarNode>()) {
+          for (const Buffer &buffer : ub_buffers_) {
+            if (buffer->data.get() == var) {
+              return buffer;
+            }
+          }
+        }
+      }
+    }
+    return Buffer();
+  }
+
+  // Keep the buffer whole on every VID
+  void KeepWhole(const Buffer &buffer) {
+    buffers_skip_vid_reduction_.insert(buffer);
+    buffers_whole_on_vids_.insert(buffer);
+  }
+
+  // Make every buffer whole once one of the triggers is whole
+  void KeepOperandsAlike(const Array<Buffer> &triggers,
+                         const Array<Buffer> &buffers) {
+    for (const Buffer &buffer : triggers) {
+      if (buffers_skip_vid_reduction_.count(buffer) > 0) {
+        for (const Buffer &operand : buffers) {
+          KeepWhole(operand);
+        }
+        return;
+      }
+    }
+  }
+
+  // Whether the row offset of a view is driven by a loop that is split across
+  // the VIDs. Such a loop gives every VID its own first view at a local row
+  // offset, so the view must follow the split of its buffer.
+  bool ViewFollowsSplitLoop(const PrimExpr &arg) {
+    const CallNode *access = arg.as<CallNode>();
+    if (access == nullptr || !access->op.same_as(builtin::tvm_access_ptr()) ||
+        access->args.size() < 3) {
+      return false;
+    }
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> vars;
+    PostOrderVisit(access->args[2], [&vars](const ObjectRef &node) {
+      if (const auto *var = node.as<VarNode>()) {
+        vars.insert(GetRef<Var>(var));
+      }
+    });
+    auto is_split = [this](const Buffer &buffer) {
+      return IsUbBuffer(buffer) &&
+             buffers_skip_vid_reduction_.count(buffer) == 0;
+    };
+    for (const ForNode *loop : block_loops_) {
+      if (vars.count(loop->loop_var) > 0 &&
+          LoopVarUsedInUbFirstDim(loop->loop_var, loop->body, is_split,
+                                  ub_buffers_)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void AnalyzeWholeBufferCall(const std::string &op_name, const CallNode *op) {
+    if (op_name == "tl.ascend_broadcast") {
+      size_t shape_offset;
+      int64_t dim, axis;
+      if (!GetBroadcastLayout(op->args, &shape_offset, &dim, &axis)) {
+        return;
+      }
+      Buffer dst = ExtractUbBufferFromArg(op->args[1]);
+      Buffer src = ExtractUbBufferFromArg(op->args[2]);
+      const auto *src_rows = op->args[shape_offset + dim].as<IntImmNode>();
+      const auto *dst_rows = op->args[shape_offset].as<IntImmNode>();
+      // A single-row source holds one value per column that every row of the
+      // destination needs, so each VID must read all of it. The buffer must
+      // not extend beyond the leading dimension of the view: a view of a
+      // higher-rank buffer starts at a later axis and follows the split of
+      // that buffer instead. A row selected by a split loop is local to each
+      // VID and must follow the split as well.
+      if (src.defined() && src->shape.size() <= static_cast<size_t>(dim) &&
+          src_rows && src_rows->value == 1 &&
+          !(dst_rows && dst_rows->value == 1) &&
+          !ViewFollowsSplitLoop(op->args[2])) {
+        KeepWhole(src);
+        return;
+      }
+      Array<Buffer> operands;
+      if (dst.defined()) {
+        operands.push_back(dst);
+      }
+      if (src.defined()) {
+        operands.push_back(src);
+      }
+      KeepOperandsAlike(operands, operands);
+      return;
+    }
+
+    // The scratch of a reduce follows its operands but never drives them
+    Array<Buffer> operands, followers;
+    if (IsTileOp(op_name) || op_name == "tl.ascend_reduce") {
+      for (size_t i = 0; i < op->args.size(); ++i) {
+        Buffer buffer = ExtractUbBufferFromArg(op->args[i]);
+        if (!buffer.defined()) {
+          continue;
+        }
+        if (op_name == "tl.ascend_reduce" && i == 3) {
+          followers.push_back(buffer);
+        } else {
+          operands.push_back(buffer);
+        }
+      }
+    } else if (op_name == "tl.ascend_copy") {
+      for (size_t i = 0; i < 2 && i < op->args.size(); ++i) {
+        const auto *region = op->args[i].as<CallNode>();
+        const auto *load =
+            region ? region->args[0].as<BufferLoadNode>() : nullptr;
+        if (load == nullptr || !IsUbBuffer(load->buffer)) {
+          return;
+        }
+        operands.push_back(load->buffer);
+      }
+    } else {
+      return;
+    }
+    Array<Buffer> buffers = operands;
+    buffers.insert(buffers.end(), followers.begin(), followers.end());
+    KeepOperandsAlike(operands, buffers);
+  }
+
+  // The extent of a loop over rows follows the row split, so every UB buffer
+  // it indexes in the first dimension must be split alike
+  void KeepLoopBuffersAlike(const ForNode *loop) {
+    Array<Buffer> buffers;
+    auto collect = [this, &loop, &buffers](const ObjectRef &node) -> bool {
+      Buffer buffer;
+      Array<PrimExpr> indices;
+      if (const auto *load = node.as<BufferLoadNode>()) {
+        buffer = load->buffer;
+        indices = load->indices;
+      } else if (const auto *store = node.as<BufferStoreNode>()) {
+        buffer = store->buffer;
+        indices = store->indices;
+      } else {
+        return true;
+      }
+      if (!indices.empty() && IsUbBuffer(buffer)) {
+        if (const auto *var = indices[0].as<VarNode>();
+            var && var == loop->loop_var.get()) {
+          buffers.push_back(buffer);
+        }
+      }
+      return true;
+    };
+    PreOrderVisit(loop->body, collect);
+    KeepOperandsAlike(buffers, buffers);
   }
 
   Stmt VisitStmt_(const BlockNode *op) override {
@@ -714,6 +985,34 @@ private:
     return GetRef<BufferLoad>(load_node);
   }
 
+  // Whether a reduce combines the rows (leading axis) of its source buffer
+  static bool ReducesLeadingAxis(const Buffer &src, const std::string &param) {
+    if (src->shape.empty()) {
+      return false;
+    }
+    // A buffer with a single row is never split.
+    if (const auto *rows = src->shape[0].as<IntImmNode>()) {
+      if (rows->value == 1) {
+        return false;
+      }
+    }
+    if (src->shape.size() == 1) {
+      return true;
+    }
+    if (src->shape.size() != 2) {
+      return false;
+    }
+    // The tag ends with the reduction axis: "reduce_sum<float, M, N, dim>"
+    size_t end = param.rfind('>');
+    size_t comma = param.rfind(',');
+    size_t axis = param.find_first_not_of(" \t", comma + 1);
+    if (end == std::string::npos || comma == std::string::npos || comma > end ||
+        axis == std::string::npos || axis >= end) {
+      return false;
+    }
+    return param.compare(axis, end - axis, "0") == 0;
+  }
+
   // Modify tl.ascend_reduce: if buffer is vid-reduced, divide M dimension by 2
   PrimExpr ModifyAscendReduce(const CallNode *op) {
     Call ascend_reduce = GetRef<Call>(op);
@@ -742,6 +1041,17 @@ private:
     }
     StringImm param_str = Downcast<StringImm>(op->args[0]);
     std::string param = param_str->value;
+
+    // The rows of a vid-reduced buffer are spread over the VIDs, so a
+    // reduction along them would only yield a partial result on each VID.
+    ICHECK(!ReducesLeadingAxis(buffer, param))
+        << "[Error]<ascend_vid_reduction.cc>: threads=" << threads_cnt_
+        << " splits the rows of UB buffer \"" << buffer->name
+        << "\" across the vector cores, so \"" << param
+        << "\" cannot produce a complete result. "
+        << (buffer->shape.size() > 1
+                ? "Reduce along the last axis instead, or use threads=1."
+                : "Use threads=1 for this kernel.");
 
     // Find <...> part
     size_t start = param.find('<');
@@ -815,6 +1125,49 @@ private:
 
     return Call(ascend_reduce->dtype, ascend_reduce->op, new_args,
                 ascend_reduce->span);
+  }
+
+  // Divide an extent by the vector count, keeping at least one row
+  PrimExpr DivideByThreads(const PrimExpr &extent) {
+    PrimExpr simplified = analyzer_->Simplify(extent);
+    if (const IntImmNode *int_imm = simplified.as<IntImmNode>()) {
+      int64_t new_value = int_imm->value / threads_cnt_;
+      if (new_value < 1) {
+        new_value = 1;
+      }
+      return IntImm(extent.dtype(), new_value);
+    }
+    return indexdiv(extent, threads_cnt_);
+  }
+
+  // Modify tl.ascend_broadcast: the shape arguments of a vid-reduced operand
+  // must follow its halved first dimension
+  PrimExpr ModifyAscendBroadcast(const CallNode *op) {
+    Call broadcast = GetRef<Call>(op);
+    size_t shape_offset;
+    int64_t dim, axis;
+    if (!GetBroadcastLayout(broadcast->args, &shape_offset, &dim, &axis)) {
+      return IRMutatorWithAnalyzer::VisitExpr_(op);
+    }
+
+    Array<PrimExpr> new_args = broadcast->args;
+    // args[1] is dst and args[2] is src, and their shapes follow in that order.
+    // Only a view of the whole buffer that starts at its leading axis follows
+    // the row split of that buffer; a view of some of its rows is either
+    // local to a VID or replicated, and keeps its row count.
+    for (size_t i = 0; i < 2; ++i) {
+      Buffer buffer = ExtractBufferFromArg(broadcast->args[1 + i]);
+      if (buffer.defined() && ViewStartsAtLeadingAxis(buffer, dim, axis) &&
+          IsWholeHalvedAccess(broadcast->args[1 + i])) {
+        size_t index = shape_offset + i * dim;
+        new_args.Set(index, DivideByThreads(new_args[index]));
+      }
+    }
+    for (size_t i = 0; i < new_args.size(); ++i) {
+      new_args.Set(i, VisitExpr(new_args[i]));
+    }
+
+    return Call(broadcast->dtype, broadcast->op, new_args, broadcast->span);
   }
 
   PrimExpr VisitExpr_(const CallNode *op) final {
@@ -895,6 +1248,10 @@ private:
     // Handle tl.ascend_reduce: modify M dimension if buffer is vid-reduced
     if (op_name == "tl.ascend_reduce") {
       return ModifyAscendReduce(op);
+    }
+
+    if (op_name == "tl.ascend_broadcast") {
+      return ModifyAscendBroadcast(op);
     }
 
     if (op_name != "tl.ascend_copy") {
@@ -1169,21 +1526,40 @@ private:
   // 2. Loop var used in tvm_access_ptr offset where offset/extent = loop_var
   bool LoopVarUsedInVidReducedUbFirstDim(const Var &loop_var,
                                          const Stmt &body) {
+    return LoopVarUsedInUbFirstDim(
+        loop_var, body,
+        [this](const Buffer &buffer) {
+          return origin_to_new_buffer_.count(buffer) > 0;
+        },
+        ub_buffers_);
+  }
+
+  // Whether `loop_var` selects rows of a split buffer, directly as the first
+  // index of a BufferLoad/BufferStore or through a tvm_access_ptr whose
+  // offset / extent equals the loop variable. `buffers` holds the buffers an
+  // access_ptr may refer to and `is_split` decides which of them are split.
+  bool LoopVarUsedInUbFirstDim(
+      const Var &loop_var, const Stmt &body,
+      const std::function<bool(const Buffer &)> &is_split,
+      const std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>
+          &buffers) {
     class LoopVarAnalyzer : public StmtExprVisitor {
     public:
       Var target_var;
       arith::Analyzer *analyzer;
-      const std::unordered_map<Buffer, Buffer, ObjectPtrHash, ObjectPtrEqual>
-          &origin_to_new_buffer;
+      std::function<bool(const Buffer &)> is_split;
+      const std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> &buffers;
       bool found = false;
 
       LoopVarAnalyzer(const Var &var, arith::Analyzer *a,
-                      const std::unordered_map<Buffer, Buffer, ObjectPtrHash,
-                                               ObjectPtrEqual> &buffers)
-          : target_var(var), analyzer(a), origin_to_new_buffer(buffers) {}
+                      const std::function<bool(const Buffer &)> &split_checker,
+                      const std::unordered_set<Buffer, ObjectPtrHash,
+                                               ObjectPtrEqual> &buffer_set)
+          : target_var(var), analyzer(a), is_split(split_checker),
+            buffers(buffer_set) {}
 
       void VisitExpr_(const BufferLoadNode *op) final {
-        if (origin_to_new_buffer.count(op->buffer) > 0) {
+        if (is_split(op->buffer)) {
           if (!op->indices.empty()) {
             const PrimExpr &first_idx = op->indices[0];
             if (const VarNode *v = first_idx.as<VarNode>()) {
@@ -1198,7 +1574,7 @@ private:
       }
 
       void VisitStmt_(const BufferStoreNode *op) final {
-        if (origin_to_new_buffer.count(op->buffer) > 0) {
+        if (is_split(op->buffer)) {
           if (!op->indices.empty()) {
             const PrimExpr &first_idx = op->indices[0];
             if (const VarNode *v = first_idx.as<VarNode>()) {
@@ -1226,18 +1602,16 @@ private:
           return;
         }
 
-        // Find buffer in origin_to_new_buffer
+        // Find the buffer this access refers to
         Buffer buffer;
-        for (const auto &pair : origin_to_new_buffer) {
-          if (pair.first->data.get() == buffer_var) {
-            buffer = pair.first;
+        for (const Buffer &candidate : buffers) {
+          if (candidate->data.get() == buffer_var) {
+            buffer = candidate;
             break;
           }
         }
 
-        // buffer.defined() implies buffer is vid-reduced UB (checked
-        // during BlockNode processing)
-        if (!buffer.defined()) {
+        if (!buffer.defined() || !is_split(buffer)) {
           StmtExprVisitor::VisitExpr_(op);
           return;
         }
@@ -1265,7 +1639,7 @@ private:
       }
     };
 
-    LoopVarAnalyzer analyzer(loop_var, analyzer_, origin_to_new_buffer_);
+    LoopVarAnalyzer analyzer(loop_var, analyzer_, is_split, buffers);
     analyzer(body);
     return analyzer.found;
   }

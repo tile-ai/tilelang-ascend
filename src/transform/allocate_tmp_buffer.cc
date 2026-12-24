@@ -690,7 +690,17 @@ WorkspaceSpec GetAscendCWorkspaceSpec(const CallNode *call,
   }
   if (call->op.same_as(tl::ascend_broadcast())) {
     const int64_t bytes = EstimateAscendCBroadcastWorkspaceBytes(call);
-    return bytes == 0 ? NoWorkspace() : RequireWorkspace(byte_dtype, bytes);
+    if (bytes == 0) {
+      return NoWorkspace();
+    }
+    WorkspaceSpec spec = RequireWorkspace(byte_dtype, bytes);
+    // The staging area does not shrink with the row split: reserve the
+    // pre-split view because VidReduction halves the workspace buffer.
+    if (!HasWorkspaceOperand(call, 3) ||
+        GetAccessPtrOffset(call->args[3]) == 0) {
+      spec.primary_bytes *= vid.workspace_divisor;
+    }
+    return spec;
   }
   if (call->op.same_as(tl::ascend_sort()) ||
       call->op.same_as(tl::ascend_topk())) {
