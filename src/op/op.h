@@ -56,6 +56,16 @@ struct LowerArgs {
   bool disable_tma_lower;
   int resource_scope;
   FreshBufferNameCallback FreshBufferName;
+  // Per-pass record of the layout each UB buffer was last written with:
+  // 1 = element-dense (compact) rows (the flat bursts / column staging),
+  // 0 = classic 32B-slot rows (everything else). Populated by the copy
+  // lowering for its destinations and consulted by the narrow store to
+  // pick the matching read path. Owned by the lowering pass.
+  // Unified per-tile layout decision: true = the tile's (M,1) rows are
+  // element-dense (compact), false = classic 32B slots. Decided once by
+  // the pass pre-scan from ALL the tile's copy producers, and consumed by
+  // the flat load, the column staging, and the narrow strided store alike.
+  const std::unordered_map<const VarNode *, bool> *tile_compact = nullptr;
 };
 
 struct LayoutInferArgs {
