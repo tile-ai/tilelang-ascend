@@ -8805,6 +8805,181 @@ def test_tile_round_pto_ub_to_ub_strided_copy_reverse():
     torch.testing.assert_close(out.cpu(), torch.full((1, 8), 7.0), rtol=0, atol=0)
 
 
+def test_pto_round_count_rewrite_preserves_module_metadata():
+    # The round-count materialization rewrites only the affected PrimFunc
+    # through a module clone: custom module attrs, untouched functions and
+    # the spans of the rebuilt calls must survive.
+    import importlib
+
+    lower_mod = importlib.import_module("tilelang.engine.lower")
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 16), "float"),  # type: ignore
+        B: T.Tensor((4, 16), "float"),  # type: ignore
+    ):
+        with T.Kernel(1, threads=2, is_npu=True) as _cid:
+            src = T.alloc_ub((4, 16), "float")
+            dst = T.alloc_ub((4, 16), "float")
+            T.copy(A, src)
+            for i in T.serial(1):
+                T.tile.round(dst, src, 64 - i)
+            T.copy(dst, B)
+
+    @T.prim_func
+    def untouched(
+        A: T.Tensor((4,), "float32"),  # type: ignore
+        B: T.Tensor((4,), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((4,), "float32")
+            if vid == 0:
+                T.copy(A, ub)
+                T.copy(ub, B)
+
+    mod = tilelang.tvm.IRModule({"main": main, "untouched": untouched})
+    mod = mod.with_attr("tilelang.test.marker", tilelang.tvm.tir.StringImm("keep-me"))
+    original_round_calls = []
+
+    def visit(node):
+        if isinstance(node, tir.Call) and node.op == tir.op.Op.get("tl.ascend_round"):
+            original_round_calls.append(node)
+
+    tir.stmt_functor.post_order_visit(mod["main"].body, visit)
+
+    rewritten = lower_mod._validate_pto_round_count(mod, "pto")
+
+    # 1. The custom module attr survives the clone.
+    assert rewritten.attrs["tilelang.test.marker"].value == "keep-me"
+    # 2. The untouched function keeps its identity.
+    assert rewritten["untouched"].same_as(mod["untouched"])
+    # 3. The round count is materialized to the literal extent.
+    rewritten_round_calls = []
+    tir.stmt_functor.post_order_visit(rewritten["main"].body, visit_for(rewritten_round_calls))
+    assert len(rewritten_round_calls) == 1
+    new_count = rewritten_round_calls[0].args[2]
+    assert isinstance(new_count, tir.IntImm) and new_count.value == 64
+    # 4. The rebuilt call keeps its original span.
+    assert rewritten_round_calls[0].span == original_round_calls[0].span
+
+
+def visit_for(acc):
+    def visit(node):
+        if isinstance(node, tir.Call) and node.op == tir.op.Op.get("tl.ascend_round"):
+            acc.append(node)
+
+    return visit
+
+
+def test_tile_round_pto_threads2_loop_partial_count_is_rejected():
+    # An extent-1 loop expression (32 - i) folds to a partial count and must
+    # be rejected before the vid split instead of slipping past the
+    # post-split comparison.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 16), "float"),  # type: ignore
+        B: T.Tensor((4, 16), "float"),  # type: ignore
+    ):
+        with T.Kernel(1, threads=2, is_npu=True) as _cid:
+            src = T.alloc_ub((4, 16), "float")
+            dst = T.alloc_ub((4, 16), "float")
+            T.copy(A, src)
+            for i in T.serial(1):
+                T.tile.round(dst, src, 32 - i)
+            T.copy(dst, B)
+
+    with pytest.raises(
+        (tilelang.tvm.error.InternalError, ValueError),
+        match="count == destination tile extent",
+    ):
+        tilelang.compile(main, out_idx=[-1], pass_configs=pass_configs, target="pto")
+
+
+def test_tile_round_pto_threads2_loop_full_count_runtime():
+    # An extent-1 loop expression (64 - i) is provably the full extent; the
+    # validator materializes the literal so the vid split and the codegen
+    # see a static count, and both AIVs round their half correctly.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 16), "float"),  # type: ignore
+        B: T.Tensor((4, 16), "float"),  # type: ignore
+    ):
+        with T.Kernel(1, threads=2, is_npu=True) as _cid:
+            src = T.alloc_ub((4, 16), "float")
+            dst = T.alloc_ub((4, 16), "float")
+            T.copy(A, src)
+            for i in T.serial(1):
+                T.tile.round(dst, src, 64 - i)
+            T.copy(dst, B)
+
+    kernel = tilelang.compile(main, out_idx=[-1], pass_configs=pass_configs, target="pto")
+    base = torch.tensor(_ROUND_INPUT_PATTERN, dtype=torch.float32)
+    input_host = torch.stack([base, 2.0 * base, 4.0 * base, 8.0 * base])
+    output = kernel(input_host.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, torch.round(input_host).npu(), rtol=0, atol=0)
+
+
+def test_tile_round_pto_ub_to_ub_strided_multirow_forward():
+    # Two-row strided copy from a padded (4, 12) tile: the physical row
+    # pitch (16) must advance every row, otherwise the sub-32B-aligned
+    # starts trap the device or read the wrong rows.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((2, 8), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            U = T.alloc_ub((4, 12), "float32")
+            V = T.alloc_ub((2, 8), "float32")
+            if vid == 0:
+                T.copy(A, U)
+                T.tile.fill(U[2, :], 5.0)
+                T.tile.fill(U[3, :], 7.0)
+                T.copy(U[2:4, 0:8], V)
+                T.copy(V, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    out = torch.full((2, 8), -5.0).npu()
+    kernel(_distinct_rows(4, 12).npu(), out)
+    torch.npu.synchronize()
+    expected = torch.full((2, 8), 0.0)
+    expected[0, :] = 5.0
+    expected[1, :] = 7.0
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_tile_round_pto_ub_to_ub_strided_multirow_reverse():
+    # The reverse direction: a (2, 8) tile copied into U[2:4, 0:8] must land
+    # on the physical rows 2 and 3 and keep the sentinel rows intact.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((4, 12), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            U = T.alloc_ub((4, 12), "float32")
+            V = T.alloc_ub((2, 8), "float32")
+            if vid == 0:
+                T.copy(A, U)
+                T.tile.fill(V[0, :], 5.0)
+                T.tile.fill(V[1, :], 7.0)
+                T.copy(V, U[2:4, 0:8])
+                T.copy(U, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    a = _distinct_rows(4, 12)
+    out = torch.full((4, 12), -5.0).npu()
+    kernel(a.npu(), out)
+    torch.npu.synchronize()
+    expected = a.clone()
+    expected[2, 0:8] = 5.0
+    expected[3, 0:8] = 7.0
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
 def test_tile_round_pto_threads2_let_partial_count_is_rejected():
     # A LetStmt-bound count (n: int32 = 32) must not dodge the pre-vid check
     # by staying a Var and folding only after the vid split.

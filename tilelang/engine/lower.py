@@ -308,14 +308,19 @@ def _validate_pto_round_count(mod: tvm.IRModule, model: str) -> tvm.IRModule:
                 if value is not None:
                     new_args = list(node.args)
                     new_args[idx] = tir.IntImm("int32", value)
-                    return tir.Call(node.dtype, node.op, new_args)
+                    return tir.Call(node.dtype, node.op, new_args, span=node.span)
             return None
 
-        new_mod = {}
+        # Clone the module so attrs / type_definitions / global_infos /
+        # source maps survive, and only replace the functions whose body
+        # actually changed; the untouched functions keep their identity and
+        # their PrimFunc span.
+        new_mod = mod.clone()
         for gvar, func in mod.functions_items():
             new_body = tir.stmt_functor.ir_transform(func.body, preorder, None)
-            new_mod[gvar] = func.with_body(new_body)
-        mod = tvm.IRModule(new_mod)
+            if not new_body.same_as(func.body):
+                new_mod[gvar] = func.with_body(new_body, span=func.span)
+        mod = new_mod
 
     return mod
 
