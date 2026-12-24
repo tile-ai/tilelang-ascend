@@ -1387,7 +1387,11 @@ void CodeGenTileLangAscendPto::GMCopyCall(const CallNode *call,
   auto gm_offset_string = PrintExpr(gm_info.offset);
   std::string local_addr_str =
       PrintExpr(buffer_address_map_.at(local_info.var));
-  std::string local_offset_str = PrintExpr(local_info.offset);
+  // The local (UB) side must use the same logical-to-physical row-pitch
+  // translation as the compute ops (GetSliceInfo): a sliced GM/UB copy into
+  // or out of a padded row must address the physical row, or it disagrees
+  // with a fill / round / cast addressing the same logical slice.
+  std::string local_offset_str = slice_info.offset;
   std::string valid_rows_str = PrintExpr(call->args[4]);
   std::string valid_cols_str = PrintExpr(call->args[5]);
   this->PrintIndent();

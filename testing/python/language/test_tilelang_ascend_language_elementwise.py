@@ -8602,6 +8602,152 @@ def test_tile_round_inplace(dtype, target):
     torch.testing.assert_close(output, torch.round(input_host).npu(), rtol=0, atol=0)
 
 
+def _distinct_rows(rows, cols):
+    base = torch.full((rows, cols), -19.0)
+    for r in range(rows):
+        base[r, :] = r * 100.0 + torch.arange(cols, dtype=torch.float32)
+    return base
+
+
+def test_tile_round_pto_fill_slice_copy_consistency():
+    # PTO pads the (4, 12) UB rows to 64B. A sliced fill must address the
+    # physical row 2 (128B) and the sliced copy-out must read the same
+    # address instead of the logical 96B.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((1, 12), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((4, 12), "float32")
+            if vid == 0:
+                T.copy(A, ub)
+                T.tile.fill(ub[2, :], 7.0)
+                T.copy(ub[2, :], B[0, :])
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    out = torch.full((1, 12), -5.0).npu()
+    kernel(_distinct_rows(4, 12).npu(), out)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((1, 12), 7.0), rtol=0, atol=0)
+
+
+def test_tile_round_pto_fill_slice_full_copyout_consistency():
+    # The sliced fill plus a whole-tile copy-out: the target row must hold
+    # the fill value and every other row must keep its input.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((4, 12), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            ub = T.alloc_ub((4, 12), "float32")
+            if vid == 0:
+                T.copy(A, ub)
+                T.tile.fill(ub[2, :], 7.0)
+                T.copy(ub, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    a = _distinct_rows(4, 12)
+    out = torch.full((4, 12), -5.0).npu()
+    kernel(a.npu(), out)
+    torch.npu.synchronize()
+    expected = a.clone()
+    expected[2, :] = 7.0
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def _round_slice_combo_kernel(mode):
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((4, 12), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src_ub = T.alloc_ub((4, 12), "float32")
+            dst_ub = T.alloc_ub((4, 12), "float32")
+            if vid == 0:
+                T.copy(A, src_ub)
+                T.copy(A, dst_ub)
+                if mode in ("2A", "2C"):
+                    T.copy(A[0, :], src_ub[2, :])
+                T.tile.round(dst_ub[2, :], src_ub[2, :], 12)
+                T.copy(dst_ub, B)
+
+    return main
+
+
+@pytest.mark.parametrize("mode", ["2A", "2B", "2C"])
+def test_tile_round_pto_slice_copy_round_consistency(mode):
+    # Slice DMA and round must agree on the physical row addresses: the
+    # load-side slice (2A), the store-side slice (2B) and both (2C) share
+    # the same padded pitch translation.
+    if mode == "2A":
+        src_row = 0
+        pass
+    kernel = tilelang.compile(_round_slice_combo_kernel(mode), target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    a = _distinct_rows(4, 12)
+    a[0, :] = torch.arange(12, dtype=torch.float32) * 2.0 + 1.0
+    a[2, :] = torch.arange(12, dtype=torch.float32) * 2.0 + 1.0
+    out = torch.full((4, 12), -5.0).npu()
+    kernel(a.npu(), out)
+    torch.npu.synchronize()
+    expected = a.clone()
+    src_row = 0 if mode in ("2A", "2C") else 2
+    expected[2, :] = torch.round(a[src_row, :])
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_tile_round_pto_threads2_let_partial_count_is_rejected():
+    # A LetStmt-bound count (n: int32 = 32) must not dodge the pre-vid check
+    # by staying a Var and folding only after the vid split.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 16), "float"),  # type: ignore
+        B: T.Tensor((4, 16), "float"),  # type: ignore
+    ):
+        with T.Kernel(1, threads=2, is_npu=True) as _cid:
+            src = T.alloc_ub((4, 16), "float")
+            dst = T.alloc_ub((4, 16), "float")
+            T.copy(A, src)
+            n: T.int32 = 32
+            T.tile.round(dst, src, n)
+            T.copy(dst, B)
+
+    with pytest.raises(
+        (tilelang.tvm.error.InternalError, ValueError),
+        match="count == destination tile extent",
+    ):
+        tilelang.compile(main, out_idx=[-1], pass_configs=pass_configs, target="pto")
+
+
+def test_tile_round_pto_threads2_let_full_count_runtime():
+    # A LetStmt-bound full count remains legal and splits into the per-AIV
+    # local count.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 16), "float"),  # type: ignore
+        B: T.Tensor((4, 16), "float"),  # type: ignore
+    ):
+        with T.Kernel(1, threads=2, is_npu=True) as _cid:
+            src = T.alloc_ub((4, 16), "float")
+            dst = T.alloc_ub((4, 16), "float")
+            T.copy(A, src)
+            n: T.int32 = 64
+            T.tile.round(dst, src, n)
+            T.copy(dst, B)
+
+    kernel = tilelang.compile(main, out_idx=[-1], pass_configs=pass_configs, target="pto")
+    base = torch.tensor(_ROUND_INPUT_PATTERN, dtype=torch.float32)
+    input_host = torch.stack([base, 2.0 * base, 4.0 * base, 8.0 * base])
+    output = kernel(input_host.npu())
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, torch.round(input_host).npu(), rtol=0, atol=0)
+
+
 def test_tile_round_pto_count_beyond_extent_is_rejected_at_frontend(capfd):
     # The frontend validates count <= accessible extent before any vid
     # splitting; a too-large count must fail there, not slip through the

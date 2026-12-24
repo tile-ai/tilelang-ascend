@@ -218,15 +218,33 @@ def _validate_pto_round_count(mod: tvm.IRModule, model: str) -> None:
         return expr.args[3]
 
     offenders = []
+    analyzer = tvm.arith.Analyzer()
 
+    # Bind LetStmt variables into the analyzer while collecting the round
+    # calls: a count bound through a LetStmt (n: int32 = 32; round(dst, src,
+    # n)) must still be resolved, otherwise it stays a Var here, dodges the
+    # check, folds after the vid split, and slips past the post-split
+    # codegen comparison. The flat binding namespace matches the analyzer's
+    # own semantics; checks run after the full walk.
     def visit(node):
+        if isinstance(node, tir.LetStmt):
+            analyzer.bind(node.var, node.value)
+            return
+        if isinstance(node, tir.For):
+            # Bind the loop variable to its iteration range so the analyzer
+            # can fold counts like (32 - i) / (64 - i) inside an extent-1
+            # loop: an unrolled partial count must not sneak past the check.
+            analyzer.bind(
+                node.loop_var,
+                tvm.ir.Range.from_min_extent(node.min, node.extent),
+            )
+            return
         if isinstance(node, tir.Call) and node.op == round_op:
             offenders.append(node)
 
     for _, func in mod.functions_items():
         tir.stmt_functor.post_order_visit(func.body, visit)
 
-    analyzer = tvm.arith.Analyzer()
     for call in offenders:
         dst_extent = access_extent(call.args[0])
         if dst_extent is None:
@@ -243,14 +261,25 @@ def _validate_pto_round_count(mod: tvm.IRModule, model: str) -> None:
         extent_folded = analyzer.simplify(dst_extent)
         count_int = int(count_folded) if isinstance(count_folded, tir.IntImm) else None
         extent_int = int(extent_folded) if isinstance(extent_folded, tir.IntImm) else None
-        if count_int is None or extent_int is None:
+        if count_int is not None and extent_int is not None:
+            if count_int != extent_int:
+                raise ValueError(
+                    "PTO round requires count == destination tile extent "
+                    f"({extent_int}), got {count_int}: a single TCVT always "
+                    "processes the full tile. Use a destination slice or the "
+                    "ascendc backend for partial-count round."
+                )
             continue
-        if count_int != extent_int:
+        # A symbolic count must not outlive the loop-variable reasoning: with
+        # the For ranges bound, prove whether the count can ever differ from
+        # the region extent and reject the provable partials.
+        if extent_int is not None and analyzer.can_prove(count != dst_extent):
             raise ValueError(
                 "PTO round requires count == destination tile extent "
-                f"({extent_int}), got {count_int}: a single TCVT always "
-                "processes the full tile. Use a destination slice or the "
-                "ascendc backend for partial-count round."
+                f"({extent_int}): the count expression is provably unequal. "
+                "A single TCVT always processes the full tile. Use a "
+                "destination slice or the ascendc backend for partial-count "
+                "round."
             )
 
 
