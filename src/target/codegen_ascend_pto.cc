@@ -398,7 +398,19 @@ ShapeInfo CodeGenTileLangAscendPto::GetSliceInfo(const CallNode *op) {
   ICHECK(buffer_address_map_.count(buffer_var))
       << "Buffer address not found: " << buffer_var->name_hint;
   auto src_addr = buffer_address_map_.at(buffer_var);
-  auto offset = PrintExpr(op->args[2]);
+  // PTO pads the UB rows to 32 bytes, so the physical row pitch (col) can
+  // exceed the logical one (valid_col). Buffer-region offsets arrive in
+  // logical row-major coordinates (row * valid_col + col); translate them
+  // to the physical pitch so a slice starting past row zero lands on the
+  // right physical row.
+  PrimExpr offset_expr = op->args[2];
+  if (shape.size() == 4 && col != valid_col) {
+    arith::Analyzer analyzer;
+    offset_expr = analyzer.Simplify(floordiv(offset_expr, Integer(valid_col)) *
+                                        Integer(col) +
+                                    floormod(offset_expr, Integer(valid_col)));
+  }
+  auto offset = PrintExpr(offset_expr);
 
   auto type = getType(op->args[0].dtype());
 
@@ -1019,7 +1031,7 @@ void CodeGenTileLangAscendPto::VisitExpr_(const CallNode *op,
 
     // --- cast ---
   } else if (op->op.same_as(tl::ascend_round())) {
-    CastCodegen(op, "RoundMode::CAST_ROUND");
+    RoundCodegen(op);
   } else if (op->op.same_as(tl::ascend_cast())) {
     static const std::unordered_map<std::string, std::string> kCastRoundModes =
         {
@@ -1375,7 +1387,11 @@ void CodeGenTileLangAscendPto::GMCopyCall(const CallNode *call,
   auto gm_offset_string = PrintExpr(gm_info.offset);
   std::string local_addr_str =
       PrintExpr(buffer_address_map_.at(local_info.var));
-  std::string local_offset_str = PrintExpr(local_info.offset);
+  // The local (UB) side must use the same logical-to-physical row-pitch
+  // translation as the compute ops (GetSliceInfo): a sliced GM/UB copy into
+  // or out of a padded row must address the physical row, or it disagrees
+  // with a fill / round / cast addressing the same logical slice.
+  std::string local_offset_str = slice_info.offset;
   std::string valid_rows_str = PrintExpr(call->args[4]);
   std::string valid_cols_str = PrintExpr(call->args[5]);
   this->PrintIndent();
@@ -1482,10 +1498,10 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
     bool src_strided = (src_tile_cols != src_buf_cols);
     bool dst_strided = (dst_tile_cols != dst_buf_cols);
 
-    if (!src_strided && !dst_strided) {
-      ShapeInfo src_shape_info = GetSliceInfo(src_info.access_ptr);
-      ShapeInfo dst_shape_info = GetSliceInfo(dst_info.access_ptr);
+    ShapeInfo src_shape_info = GetSliceInfo(src_info.access_ptr);
+    ShapeInfo dst_shape_info = GetSliceInfo(dst_info.access_ptr);
 
+    if (!src_strided && !dst_strided) {
       // Use the GetSliceInfo results (derived from buffer_shapess_, which
       // reflects the swapped/aligned physical layout) directly instead of
       // overriding slice fields with the tile parameters from call->args.
@@ -1507,8 +1523,14 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
       int32_t src_aligned_cols = GetValidShape(tile_cols, src_type);
       int32_t dst_aligned_cols = GetValidShape(tile_cols, dst_type);
 
-      std::string src_offset_str = PrintExpr(src_info.offset);
-      std::string dst_offset_str = PrintExpr(dst_info.offset);
+      // The strided walker advances every row by src_buf_cols / dst_buf_cols
+      // elements; those and the start offsets must be the physical padded
+      // pitch, or a strided copy from/to a padded row disagrees with the
+      // compute ops (fill/round/cast) that address the physical row.
+      std::string src_offset_str = src_shape_info.offset;
+      std::string dst_offset_str = dst_shape_info.offset;
+      int32_t src_phys_cols = src_shape_info.col;
+      int32_t dst_phys_cols = dst_shape_info.col;
       auto src_addr = buffer_address_map_.at(src_info.var);
       auto dst_addr = buffer_address_map_.at(dst_info.var);
 
@@ -1517,7 +1539,7 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
                    << ", " << dst_type << ", " << tile_rows << ", " << tile_cols
                    << ", " << src_aligned_cols << ", " << dst_aligned_cols
                    << ">(" << PrintExpr(src_addr) << ", " << PrintExpr(dst_addr)
-                   << ", " << src_buf_cols << ", " << dst_buf_cols << ", "
+                   << ", " << src_phys_cols << ", " << dst_phys_cols << ", "
                    << src_offset_str << ", " << dst_offset_str << ");\n";
     }
   } else {
@@ -3731,6 +3753,41 @@ void CodeGenTileLangAscendPto::CastCodegen(const CallNode *op,
   this->PrintIndent();
   this->stream << "TCVT(" << dst_name << ", " << src_name << ", " << op_type
                << ");\n";
+}
+
+// Round is lowered through a single same-dtype TCVT. Two constraints follow
+// from that lowering and are validated here instead of being silently
+// violated:
+//   1. Only float32 is accepted. A same-dtype float16 TCVT has no verified
+//      semantics on hardware and previously produced garbage output.
+//   2. count must equal the destination tile extent. TCVT carries no scalar
+//      count operand, so a partial count cannot be represented and used to
+//      be dropped silently.
+void CodeGenTileLangAscendPto::RoundCodegen(const CallNode *op) {
+  // Call layout is [dst, src, count] or [dst, src, tmp, count] when an
+  // explicit tmp arena survives lowering (frontend inserts tmp at position
+  // 2, see _call_intrin_with_optional_tmp).
+  const auto *arg2_call = op->args[2].as<CallNode>();
+  const bool has_tmp =
+      arg2_call != nullptr && arg2_call->op.same_as(builtin::tvm_access_ptr());
+  const PrimExpr count = has_tmp ? op->args[3] : op->args[2];
+
+  const DataType dtype = GetAccessPtrDtypePto(op->args[1].as<CallNode>());
+  ICHECK(dtype.is_float() && dtype.bits() == 32)
+      << "PTO round only supports float32: same-dtype float16 TCVT has no "
+      << "verified lowering, got " << dtype;
+
+  const ShapeInfo dst_shape_info = GetSliceInfo(op->args[0].as<CallNode>());
+  const auto *count_imm = count.as<IntImmNode>();
+  ICHECK(count_imm != nullptr)
+      << "PTO round requires a static count, got dynamic expression: " << count;
+  ICHECK_EQ(count_imm->value, dst_shape_info.extent)
+      << "PTO round requires count == destination tile extent ("
+      << dst_shape_info.extent << "), got " << count_imm->value
+      << ": a single TCVT always processes the full tile. Use a destination "
+      << "slice or the ascendc backend for partial-count round.";
+
+  CastCodegen(op, "RoundMode::CAST_RINT");
 }
 
 void CodeGenTileLangAscendPto::ReinterpretCastCodegen(const CallNode *op) {
