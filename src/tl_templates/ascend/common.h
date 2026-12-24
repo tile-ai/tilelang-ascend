@@ -722,7 +722,12 @@ CATLASS_DEVICE void copy_ub_to_ub(LocalTensor<T1> dstTensor,
                    std::is_same_v<T2, bfloat16_t>) ||
                   (std::is_same_v<T1, float> && std::is_same_v<T2, int16_t>) ||
                   (std::is_same_v<T1, half> && std::is_same_v<T2, int8_t>) ||
+                  (std::is_same_v<T1, half> && std::is_same_v<T2, uint8_t>) ||
                   (std::is_same_v<T1, int16_t> &&
+                   std::is_same_v<T2, int32_t>) ||
+                  (std::is_same_v<T1, int32_t> &&
+                   std::is_same_v<T2, int64_t>) ||
+                  (std::is_same_v<T1, int64_t> &&
                    std::is_same_v<T2, int32_t>)) {
       AscendC::Cast(dstTensor, srcTensor, AscendC::RoundMode::CAST_NONE, len);
     } else {
@@ -751,7 +756,13 @@ copy_ub_to_ub(LocalTensor<T1> dstTensor, LocalTensor<T2> srcTensor,
                        std::is_same_v<T2, int16_t>) ||
                       (std::is_same_v<T1, half> &&
                        std::is_same_v<T2, int8_t>) ||
+                      (std::is_same_v<T1, half> &&
+                       std::is_same_v<T2, uint8_t>) ||
                       (std::is_same_v<T1, int16_t> &&
+                       std::is_same_v<T2, int32_t>) ||
+                      (std::is_same_v<T1, int32_t> &&
+                       std::is_same_v<T2, int64_t>) ||
+                      (std::is_same_v<T1, int64_t> &&
                        std::is_same_v<T2, int32_t>)) {
           AscendC::Cast(dstTensor[i * dst_stride], srcTensor[i * src_stride],
                         AscendC::RoundMode::CAST_NONE, src_cols);
