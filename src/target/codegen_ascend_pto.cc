@@ -1498,10 +1498,10 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
     bool src_strided = (src_tile_cols != src_buf_cols);
     bool dst_strided = (dst_tile_cols != dst_buf_cols);
 
-    if (!src_strided && !dst_strided) {
-      ShapeInfo src_shape_info = GetSliceInfo(src_info.access_ptr);
-      ShapeInfo dst_shape_info = GetSliceInfo(dst_info.access_ptr);
+    ShapeInfo src_shape_info = GetSliceInfo(src_info.access_ptr);
+    ShapeInfo dst_shape_info = GetSliceInfo(dst_info.access_ptr);
 
+    if (!src_strided && !dst_strided) {
       // Use the GetSliceInfo results (derived from buffer_shapess_, which
       // reflects the swapped/aligned physical layout) directly instead of
       // overriding slice fields with the tile parameters from call->args.
@@ -1523,8 +1523,14 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
       int32_t src_aligned_cols = GetValidShape(tile_cols, src_type);
       int32_t dst_aligned_cols = GetValidShape(tile_cols, dst_type);
 
-      std::string src_offset_str = PrintExpr(src_info.offset);
-      std::string dst_offset_str = PrintExpr(dst_info.offset);
+      // The strided walker advances every row by src_buf_cols / dst_buf_cols
+      // elements; those and the start offsets must be the physical padded
+      // pitch, or a strided copy from/to a padded row disagrees with the
+      // compute ops (fill/round/cast) that address the physical row.
+      std::string src_offset_str = src_shape_info.offset;
+      std::string dst_offset_str = dst_shape_info.offset;
+      int32_t src_phys_cols = src_shape_info.col;
+      int32_t dst_phys_cols = dst_shape_info.col;
       auto src_addr = buffer_address_map_.at(src_info.var);
       auto dst_addr = buffer_address_map_.at(dst_info.var);
 
@@ -1533,7 +1539,7 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
                    << ", " << dst_type << ", " << tile_rows << ", " << tile_cols
                    << ", " << src_aligned_cols << ", " << dst_aligned_cols
                    << ">(" << PrintExpr(src_addr) << ", " << PrintExpr(dst_addr)
-                   << ", " << src_buf_cols << ", " << dst_buf_cols << ", "
+                   << ", " << src_phys_cols << ", " << dst_phys_cols << ", "
                    << src_offset_str << ", " << dst_offset_str << ");\n";
     }
   } else {

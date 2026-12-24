@@ -8659,7 +8659,14 @@ def test_tile_round_pto_fill_slice_full_copyout_consistency():
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
-def _round_slice_combo_kernel(mode):
+_ROUND_HALF_ROW = torch.tensor(
+    [-4.5, -3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.5, -3.4, 2.6],
+    dtype=torch.float32,
+)
+
+
+def _round_slice_combo_kernel_2a():
+    # Slice GM->UB load into src row 2, round into dst row 2, whole copy-out.
     @T.prim_func
     def main(
         A: T.Tensor((4, 12), "float32"),  # type: ignore
@@ -8671,34 +8678,131 @@ def _round_slice_combo_kernel(mode):
             if vid == 0:
                 T.copy(A, src_ub)
                 T.copy(A, dst_ub)
-                if mode in ("2A", "2C"):
-                    T.copy(A[0, :], src_ub[2, :])
+                T.copy(A[0, :], src_ub[2, :])
                 T.tile.round(dst_ub[2, :], src_ub[2, :], 12)
                 T.copy(dst_ub, B)
 
     return main
 
 
-@pytest.mark.parametrize("mode", ["2A", "2B", "2C"])
-def test_tile_round_pto_slice_copy_round_consistency(mode):
+def _round_slice_combo_kernel_2b():
+    # Whole GM->UB load, round src row 2 into dst row 2, slice copy-out.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((1, 12), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src_ub = T.alloc_ub((4, 12), "float32")
+            dst_ub = T.alloc_ub((4, 12), "float32")
+            if vid == 0:
+                T.copy(A, src_ub)
+                T.copy(A, dst_ub)
+                T.tile.round(dst_ub[2, :], src_ub[2, :], 12)
+                T.copy(dst_ub[2, :], B[0, :])
+
+    return main
+
+
+def _round_slice_combo_kernel_2c():
+    # Slice GM->UB load, round, slice copy-out.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((1, 12), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src_ub = T.alloc_ub((4, 12), "float32")
+            dst_ub = T.alloc_ub((4, 12), "float32")
+            if vid == 0:
+                T.copy(A, src_ub)
+                T.copy(A, dst_ub)
+                T.copy(A[0, :], src_ub[2, :])
+                T.tile.round(dst_ub[2, :], src_ub[2, :], 12)
+                T.copy(dst_ub[2, :], B[0, :])
+
+    return main
+
+
+@pytest.mark.parametrize(
+    ("kernel_factory", "out_shape", "src_row"),
+    [
+        (_round_slice_combo_kernel_2a, (4, 12), 0),
+        (_round_slice_combo_kernel_2b, (1, 12), 2),
+        (_round_slice_combo_kernel_2c, (1, 12), 0),
+    ],
+)
+def test_tile_round_pto_slice_copy_round_consistency(kernel_factory, out_shape, src_row):
     # Slice DMA and round must agree on the physical row addresses: the
     # load-side slice (2A), the store-side slice (2B) and both (2C) share
-    # the same padded pitch translation.
-    if mode == "2A":
-        src_row = 0
-        pass
-    kernel = tilelang.compile(_round_slice_combo_kernel(mode), target="pto", pass_configs=pass_configs)
+    # the same padded pitch translation. Every row carries distinguishable
+    # half/non-half data so a dropped round or a misread source row fails.
+    kernel = tilelang.compile(kernel_factory(), target="pto", pass_configs=pass_configs)
     assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
     a = _distinct_rows(4, 12)
-    a[0, :] = torch.arange(12, dtype=torch.float32) * 2.0 + 1.0
-    a[2, :] = torch.arange(12, dtype=torch.float32) * 2.0 + 1.0
-    out = torch.full((4, 12), -5.0).npu()
+    a[0, :] = _ROUND_HALF_ROW
+    a[2, :] = -_ROUND_HALF_ROW
+    out = torch.full(out_shape, -5.0).npu()
     kernel(a.npu(), out)
     torch.npu.synchronize()
-    expected = a.clone()
-    src_row = 0 if mode in ("2A", "2C") else 2
-    expected[2, :] = torch.round(a[src_row, :])
+    expected = torch.full(out_shape, -5.0)
+    if out_shape == (4, 12):
+        expected = a.clone()
+        expected[2, :] = torch.round(a[src_row, :])
+    else:
+        expected[0, :] = torch.round(a[src_row, :])
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_tile_round_pto_ub_to_ub_strided_copy_consistency():
+    # A strided UB->UB copy of a padded (4, 12) tile must start at and step
+    # by the physical pitch: fill row 2 (physical 128B), then copy the first
+    # 8 elements into a contiguous (1, 8) tile.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((1, 8), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            U = T.alloc_ub((4, 12), "float32")
+            V = T.alloc_ub((1, 8), "float32")
+            if vid == 0:
+                T.copy(A, U)
+                T.tile.fill(U[2, :], 7.0)
+                T.copy(U[2:3, 0:8], V)
+                T.copy(V, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    out = torch.full((1, 8), -5.0).npu()
+    kernel(_distinct_rows(4, 12).npu(), out)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((1, 8), 7.0), rtol=0, atol=0)
+
+
+def test_tile_round_pto_ub_to_ub_strided_copy_reverse():
+    # The reverse direction: V -> U[2:3, 0:8] must land on the physical row
+    # so the sliced copy-out reads the written values back.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 12), "float32"),  # type: ignore
+        B: T.Tensor((1, 8), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            U = T.alloc_ub((4, 12), "float32")
+            V = T.alloc_ub((1, 8), "float32")
+            if vid == 0:
+                T.copy(A, U)
+                T.tile.fill(V, 7.0)
+                T.copy(V, U[2:3, 0:8])
+                T.copy(U[2:3, 0:8], B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    out = torch.full((1, 8), -5.0).npu()
+    kernel(_distinct_rows(4, 12).npu(), out)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), torch.full((1, 8), 7.0), rtol=0, atol=0)
 
 
 def test_tile_round_pto_threads2_let_partial_count_is_rejected():
