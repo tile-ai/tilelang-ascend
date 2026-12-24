@@ -1,0 +1,763 @@
+"""pre_apply_mix accuracy tests (fwd + bwd).
+
+Layers (DESIGN.md section 9):
+  L0        the TileKernels test grid (20 shapes; fwd then bwd on each), the x_grad accumulate
+            semantics, the return-value contract and the performance sentinels
+  L1        functional: hidden that is not a multiple of 64 (clipped tail tile), mhc != 4,
+            very small n / hidden
+  L2        negative: wrong dtype, mismatched shapes and non-contiguous tensors must be rejected
+  Boundary  legal special values: all-zero o_grad, all-zero mix, NaN / Inf propagation
+
+The file is both a Pytest module and a stand-alone layered runner. CI runs it through
+ci/operator_test_manifest.yaml; every test_* function raises AssertionError when the accuracy
+is not met. Stand-alone:
+    python examples_experiment/tile_kernels/mhc/test_pre_apply_mix.py --level l0|l1|l2|boundary|all
+L0 / L1 print [PRECISION_PASS] / [PRECISION_FAIL] and decide the exit code; L2 and Boundary print
+[BOUNDARY_PASS] / [BOUNDARY_WARN] and are only recorded.
+
+Accuracy (DESIGN.md section 9.3): every output has to pass
+torch.testing.assert_close(atol=1e-2, rtol=1e-3) -- the tolerance of the original TileKernels
+test tests/mhc/test_pre_apply_mix.py -- and the mixed-tolerance check
+|actual - golden| <= atol + rtol * |golden| element-wise with matched_ratio >= 1.0 and
+max_abs_error <= the per-dtype cap.
+
+Test data follows the original test: torch.manual_seed(0), x = randn(..., bfloat16).sigmoid(),
+mix = randn(..., float32).softmax over mhc, o_grad = randn(..., bfloat16), all on the device;
+the golden is the torch reference of TileKernels tile_kernels/torch/mhc.py (mhc_pre_apply_mix_ref)
+evaluated through autograd.
+"""
+
+import argparse
+import importlib.util
+import math
+import sys
+import time
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+import torch
+
+# Coverage annotation read by .agents/skills/tilelang-op-test-design/scripts/coverage_check.py
+# (see its references/coverage-matrix.md). Every L1 / L2 / Boundary case lists the D-* dimensions
+# it covers in its tags.
+COVERAGE_CATEGORY = "Reduction"
+
+_DEVICE = "npu"
+_MHC = 4
+_GRID_N0 = (1, 2)
+_GRID_N1 = (1024, 4096)
+_GRID_H = (1280, 2560, 4096, 5120, 7168)
+
+# The grid cases a pull request runs; the other 16 are low_priority and wait for the scheduled
+# run. They cover the single-tile and multi-tile paths of both entry points -- fwd uses one tile
+# up to h=5120 and two at h=7168, bwd one tile up to h=2560, two at h=4096 / 5120 and four at
+# h=7168 -- and both token counts of the grid.
+_SMOKE_CASES = frozenset({(1, 1024, 1280), (1, 1024, 7168), (1, 4096, 4096), (2, 1024, 5120)})
+
+# DESIGN.md section 9.3: dtype -> (atol, rtol, max_abs_error_limit, required_matched_ratio).
+_PRECISION = {
+    "bfloat16": (1e-2, 1e-3, 2e-2, 1.0),
+    "float32": (1e-2, 1e-3, 5e-1, 1.0),
+}
+# The max_abs_error_limit above is "atol + rtol * |golden|" evaluated at the largest magnitude
+# the DESIGN assumed for that output (bf16: 10, fp32 mix_grad: 490). When a case produces larger
+# values the same formula is evaluated at the observed maximum instead (DESIGN.md section 9.3);
+# atol, rtol and required_matched_ratio never change.
+_ASSUMED_MAX_ABS = {"bfloat16": 10.0, "float32": 490.0}
+_ASSERT_CLOSE_KWARGS = {"atol": 1e-2, "rtol": 1e-3}  # the tolerance of the original test
+
+# DESIGN.md section 9.2 / 9.4: wall-clock budget of one sentinel call, in seconds.
+_SENTINEL_TIMEOUT_S = 180.0
+_SENTINEL_CASES = (("fwd", 8192, 7168), ("bwd", 8192, 7168), ("bwd", 8192, 5120))
+_ACCUMULATE_CASES = ((1024, 4096), (4096, 7168))
+
+
+def _load_kernel_module() -> ModuleType:
+    source = Path(__file__).with_name("pre_apply_mix_kernel.py")
+    spec = importlib.util.spec_from_file_location("_pre_apply_mix_kernel_for_test", source)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load the kernel module: {source}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def mix_kernel() -> ModuleType:
+    return _load_kernel_module()
+
+
+@pytest.fixture(scope="module")
+def isolated_kernel_cache(tmp_path_factory) -> None:
+    """Give the module its own kernel cache directory (no cross-operator clobber)."""
+    import tilelang.cache
+
+    cache_dir = tmp_path_factory.mktemp("tilelang_cache")
+    previous = tilelang.cache.get_cache_dir()
+    tilelang.cache.set_cache_dir(str(cache_dir))
+    yield
+    tilelang.cache.set_cache_dir(str(previous))
+
+
+# ========== Golden reference and data (same as the TileKernels test) ==========
+
+
+def generate_pre_apply_mix_test_data(n: int, mhc: int, h: int, device: str = _DEVICE) -> tuple:
+    """x (n, mhc, h) bf16, mix (n, mhc) fp32, o_grad (n, h) bf16, all on `device`.
+
+    The original test draws the same random numbers as (n0, n1, mhc, h) / (n0, n1, mhc, 1) /
+    (n0, n1, h) tensors with n = n0 * n1 and views them as (n, ...). They are drawn here directly
+    in the (n, ...) layout, which yields the same tensors.
+    """
+    torch.manual_seed(0)
+    x = torch.randn(n, mhc, h, dtype=torch.bfloat16, device=device).sigmoid()
+    mix = torch.randn(n, mhc, 1, dtype=torch.float32, device=device).softmax(-2).squeeze(-1)
+    o_grad = torch.randn(n, h, dtype=torch.bfloat16, device=device)
+    return x, mix, o_grad
+
+
+def golden_pre_apply_mix(x: torch.Tensor, mix: torch.Tensor, o_grad: torch.Tensor, x_grad0=None):
+    """Return (o_ref bf16, x_grad_ref bf16, mix_grad_ref fp32).
+
+    Forward: the TileKernels torch reference mhc_pre_apply_mix_ref, (x * mix).sum(-2).bfloat16(),
+    with mix broadcast over hidden. Backward: autograd of that reference, as in the original
+    test -- x_ref.grad is bf16(fp32(o_grad) * mix) and mix_ref.grad is sum_h fp32(o_grad) * fp32(x).
+    With a non-None x_grad0 the x gradient follows the accumulate-on-top semantics instead.
+    """
+    n, mhc, _ = x.shape
+    mix_bc = mix.view(n, mhc, 1)
+    o_ref = (x * mix_bc).sum(-2).bfloat16()
+
+    x_ref = x.clone().requires_grad_()
+    mix_ref = mix_bc.clone().requires_grad_()
+    torch.autograd.backward([(x_ref * mix_ref).sum(-2).bfloat16()], [o_grad])
+    assert x_ref.grad is not None
+    assert mix_ref.grad is not None
+    x_grad_ref = x_ref.grad
+    mix_grad_ref = mix_ref.grad.view(n, mhc)
+
+    if x_grad0 is not None:
+        x_grad_ref = (x_grad0.float() + mix_bc * o_grad.float().unsqueeze(1)).to(torch.bfloat16)
+    return o_ref, x_grad_ref, mix_grad_ref
+
+
+# ========== Accuracy checks ==========
+
+
+def _precision_of(dtype: torch.dtype) -> tuple:
+    return _PRECISION[str(dtype).replace("torch.", "")]
+
+
+def _max_abs_error_limit(golden: torch.Tensor) -> float:
+    atol, rtol, table_limit, _ = _precision_of(golden.dtype)
+    largest = golden.detach().abs().max().item()
+    if largest <= _ASSUMED_MAX_ABS[str(golden.dtype).replace("torch.", "")]:
+        return table_limit
+    return math.ceil((atol + rtol * largest) * 10) / 10
+
+
+def check_precision(actual: torch.Tensor, golden: torch.Tensor) -> tuple:
+    """Mixed tolerance; return (passed, matched_ratio, max_abs_error) for one output."""
+    a, g = actual.detach().float(), golden.detach().float()
+    atol, rtol, _, required_ratio = _precision_of(golden.dtype)
+    abs_err = (a - g).abs()
+    # matched_ratio is "passed elements / total elements" (DESIGN.md section 9.3), so it is an
+    # exact integer count divided by the element count. A float32 mean is not exact on the NPU for
+    # every length (441 ones average to 0.99999994), which turned a 100 % match into a failure at
+    # required_matched_ratio = 1.0 -- and can round the other way for a real mismatch.
+    matched = (abs_err <= atol + rtol * g.abs()).sum().item()
+    matched_ratio = matched / abs_err.numel()
+    max_abs_error = abs_err.max().item()
+    passed = matched_ratio >= required_ratio and max_abs_error <= _max_abs_error_limit(golden)
+    return passed, matched_ratio, max_abs_error
+
+
+def _check_finite(actual: torch.Tensor, golden: torch.Tensor, name: str) -> tuple:
+    """assert_close plus the mixed tolerance; returns (matched_ratio, max_abs_error)."""
+    torch.testing.assert_close(actual, golden, **_ASSERT_CLOSE_KWARGS)
+    passed, matched_ratio, max_abs_error = check_precision(actual, golden)
+    assert passed, (
+        f"{name}: mixed tolerance not met (matched_ratio={matched_ratio:.6f}, "
+        f"max_abs_error={max_abs_error:.3e}, limit={_max_abs_error_limit(golden)})"
+    )
+    return matched_ratio, max_abs_error
+
+
+def check_outputs(outputs: dict, references: dict) -> list:
+    """assert_close plus the mixed tolerance on every output.
+
+    Returns [(name, matched_ratio, max_abs_error)] and raises AssertionError when any output
+    fails either check.
+    """
+    stats = []
+    for name, actual in outputs.items():
+        stats.append((name, *_check_finite(actual, references[name], name)))
+    return stats
+
+
+def check_special_outputs(outputs: dict, references: dict) -> list:
+    """Position-sensitive check for inputs holding NaN / Inf.
+
+    The NaN, +Inf and -Inf masks of every output must equal the golden's exactly; only then are
+    the positions with a finite golden value compared with assert_close and the mixed tolerance.
+    """
+    stats = []
+    for name, actual in outputs.items():
+        golden = references[name]
+        a, g = actual.detach(), golden.detach()
+        a_f32, g_f32 = a.float(), g.float()
+        for label, mask in (
+            ("NaN", torch.isnan),
+            ("+Inf", torch.isposinf),
+            ("-Inf", torch.isneginf),
+        ):
+            if not torch.equal(mask(a_f32), mask(g_f32)):
+                bad = (mask(a_f32) != mask(g_f32)).nonzero()[:5].tolist()
+                raise AssertionError(f"{name}: {label} positions differ from the golden at {bad}")
+        finite = torch.isfinite(g_f32)
+        assert finite.any(), f"{name}: the golden has no finite value to compare"
+        # The finite positions keep the dtype of the output, so the per-dtype limits of
+        # DESIGN.md section 9.3 apply (a float32 copy would pick the float32 row instead).
+        stats.append((name, *_check_finite(a[finite], g[finite], name)))
+    return stats
+
+
+def _format_stats(stats: list) -> str:
+    return " ".join(f"{name} matched_ratio={ratio:.4f} max_abs={err:.3e}" for name, ratio, err in stats)
+
+
+def _check_return_contract(o: torch.Tensor, x_grad: torch.Tensor, mix_grad: torch.Tensor, *, n: int, mhc: int, h: int) -> None:
+    assert isinstance(mix_grad, torch.Tensor), "bwd must return mix_grad as a tensor"
+    assert mix_grad is not x_grad, "bwd must return a new mix_grad tensor, not x_grad"
+    assert mix_grad.data_ptr() != x_grad.data_ptr(), "mix_grad must not share its storage with x_grad"
+    assert mix_grad.dtype == torch.float32, f"mix_grad must be float32, got {mix_grad.dtype}"
+    assert tuple(mix_grad.shape) == (n, mhc), f"mix_grad must have shape {(n, mhc)}, got {tuple(mix_grad.shape)}"
+    assert tuple(x_grad.shape) == (n, mhc, h), f"x_grad must have shape {(n, mhc, h)}, got {tuple(x_grad.shape)}"
+    assert x_grad.dtype == torch.bfloat16, f"x_grad must stay bfloat16, got {x_grad.dtype}"
+    assert tuple(o.shape) == (n, h), f"o must have shape {(n, h)}, got {tuple(o.shape)}"
+    assert o.dtype == torch.bfloat16, f"o must stay bfloat16, got {o.dtype}"
+
+
+def _timed_call(fn) -> tuple:
+    torch.npu.synchronize()
+    start = time.perf_counter()
+    result = fn()
+    torch.npu.synchronize()
+    return result, time.perf_counter() - start
+
+
+# ========== L0 cases (DESIGN.md section 9.2); each raises AssertionError on a mismatch ==========
+
+
+def run_case(mix_kernel: ModuleType, x: torch.Tensor, mix: torch.Tensor, o_grad: torch.Tensor, x_grad0=None) -> list:
+    """fwd -> compare o; bwd on top of x_grad (zeros, or a clone of x_grad0) -> compare x_grad and
+    mix_grad. Raises AssertionError on any mismatch."""
+    n, mhc, h = x.shape
+    o_ref, x_grad_ref, mix_grad_ref = golden_pre_apply_mix(x, mix, o_grad, x_grad0)
+
+    o = torch.empty(n, h, dtype=torch.bfloat16, device=_DEVICE)
+    fwd_ret = mix_kernel.mhc_pre_apply_mix_fwd(x, mix, o)
+    assert fwd_ret is None, "fwd writes into o and returns None"
+
+    x_grad = torch.zeros_like(x) if x_grad0 is None else x_grad0.clone()
+    mix_grad = mix_kernel.mhc_pre_apply_mix_bwd(o_grad, x, mix, x_grad)
+    torch.npu.synchronize()
+    _check_return_contract(o, x_grad, mix_grad, n=n, mhc=mhc, h=h)
+    return check_outputs(
+        {"o": o, "x_grad": x_grad, "mix_grad": mix_grad},
+        {"o": o_ref, "x_grad": x_grad_ref, "mix_grad": mix_grad_ref},
+    )
+
+
+def run_grid_case(mix_kernel: ModuleType, n: int, h: int, mhc: int = _MHC) -> list:
+    """One case of the original test grid with the original data distribution."""
+    x, mix, o_grad = generate_pre_apply_mix_test_data(n, mhc, h)
+    return run_case(mix_kernel, x, mix, o_grad)
+
+
+def run_accumulate_case(mix_kernel: ModuleType, n: int, h: int, mhc: int = _MHC) -> list:
+    """bwd adds to the values already in x_grad instead of overwriting them."""
+    x, mix, o_grad = generate_pre_apply_mix_test_data(n, mhc, h)
+    x_grad0 = torch.randn(n, mhc, h, dtype=torch.bfloat16, device=_DEVICE)
+    _, x_grad_ref, mix_grad_ref = golden_pre_apply_mix(x, mix, o_grad, x_grad0)
+
+    x_grad = x_grad0.clone()
+    x_grad_ptr = x_grad.data_ptr()
+    mix_grad = mix_kernel.mhc_pre_apply_mix_bwd(o_grad, x, mix, x_grad)
+    torch.npu.synchronize()
+
+    assert x_grad.data_ptr() == x_grad_ptr, "x_grad must be updated in place"
+    stats = check_outputs({"x_grad": x_grad, "mix_grad": mix_grad}, {"x_grad": x_grad_ref, "mix_grad": mix_grad_ref})
+    # A kernel that overwrote x_grad would produce exactly this tensor.
+    overwrite = (mix.view(n, mhc, 1) * o_grad.float().unsqueeze(1)).to(torch.bfloat16)
+    assert not torch.equal(x_grad, overwrite), "x_grad was overwritten instead of accumulated"
+    return stats
+
+
+def run_return_contract_case(mix_kernel: ModuleType, n: int = 1024, h: int = 4096, mhc: int = _MHC) -> None:
+    """fwd returns None and fills the o passed in; bwd updates x_grad in place and returns a new
+    float32 mix_grad of shape (n, mhc)."""
+    x, mix, o_grad = generate_pre_apply_mix_test_data(n, mhc, h)
+    o_ref, x_grad_ref, mix_grad_ref = golden_pre_apply_mix(x, mix, o_grad)
+
+    o = torch.full((n, h), float("nan"), dtype=torch.bfloat16, device=_DEVICE)
+    o_ptr = o.data_ptr()
+    assert mix_kernel.mhc_pre_apply_mix_fwd(x, mix, o) is None, "fwd must return None"
+    torch.npu.synchronize()
+    assert o.data_ptr() == o_ptr, "fwd must write into the o passed in"
+    check_outputs({"o": o}, {"o": o_ref})
+
+    x_grad = torch.zeros_like(x)
+    x_grad_ptr = x_grad.data_ptr()
+    mix_grad = mix_kernel.mhc_pre_apply_mix_bwd(o_grad, x, mix, x_grad)
+    torch.npu.synchronize()
+    assert x_grad.data_ptr() == x_grad_ptr, "x_grad must be updated in place"
+    _check_return_contract(o, x_grad, mix_grad, n=n, mhc=mhc, h=h)
+    check_outputs({"x_grad": x_grad, "mix_grad": mix_grad}, {"x_grad": x_grad_ref, "mix_grad": mix_grad_ref})
+
+
+def run_sentinel_case(mix_kernel: ModuleType, direction: str, n: int, h: int, mhc: int = _MHC) -> float:
+    """Largest shapes of the original test: the result must be right and the call must finish
+    inside the budget. Returns the wall-clock seconds of the (first) call, which includes the
+    JIT compilation."""
+    x, mix, o_grad = generate_pre_apply_mix_test_data(n, mhc, h)
+    if direction == "fwd":
+        o_ref, _, _ = golden_pre_apply_mix(x, mix, o_grad)
+        o = torch.empty(n, h, dtype=torch.bfloat16, device=_DEVICE)
+        _, elapsed = _timed_call(lambda: mix_kernel.mhc_pre_apply_mix_fwd(x, mix, o))
+        outputs, references = {"o": o}, {"o": o_ref}
+    else:
+        _, x_grad_ref, mix_grad_ref = golden_pre_apply_mix(x, mix, o_grad)
+        x_grad = torch.zeros_like(x)
+        mix_grad, elapsed = _timed_call(lambda: mix_kernel.mhc_pre_apply_mix_bwd(o_grad, x, mix, x_grad))
+        outputs = {"x_grad": x_grad, "mix_grad": mix_grad}
+        references = {"x_grad": x_grad_ref, "mix_grad": mix_grad_ref}
+    stats = check_outputs(outputs, references)
+    assert elapsed < _SENTINEL_TIMEOUT_S, f"{direction} n={n} h={h} took {elapsed:.1f} s (budget {_SENTINEL_TIMEOUT_S:.0f} s)"
+    print(f"  sentinel {direction} n={n} h={h}: {elapsed * 1e3:.3f} ms | {_format_stats(stats)}")
+    return elapsed
+
+
+# ========== Pytest entry points ==========
+
+
+def _grid_cases() -> list:
+    return [(n0, n1, h) for n0 in _GRID_N0 for n1 in _GRID_N1 for h in _GRID_H]
+
+
+def _grid_params() -> list:
+    params = []
+    for n0, n1, h in _grid_cases():
+        marks = () if (n0, n1, h) in _SMOKE_CASES else pytest.mark.low_priority
+        params.append(pytest.param(n0, n1, h, id=f"n0={n0}-n1={n1}-h={h}", marks=marks))
+    return params
+
+
+@pytest.mark.parametrize(("n0", "n1", "h"), _grid_params())
+def test_pre_apply_mix_grid(n0: int, n1: int, h: int, mix_kernel, isolated_kernel_cache) -> None:
+    stats = run_grid_case(mix_kernel, n0 * n1, h)
+    print(f"  {_format_stats(stats)}")
+
+
+@pytest.mark.parametrize(("n", "h"), _ACCUMULATE_CASES)
+def test_pre_apply_mix_x_grad_accumulate(n: int, h: int, mix_kernel, isolated_kernel_cache) -> None:
+    stats = run_accumulate_case(mix_kernel, n, h)
+    print(f"  {_format_stats(stats)}")
+
+
+def test_pre_apply_mix_return_contract(mix_kernel, isolated_kernel_cache) -> None:
+    run_return_contract_case(mix_kernel)
+
+
+@pytest.mark.parametrize(("direction", "n", "h"), _SENTINEL_CASES)
+def test_pre_apply_mix_perf_sentinel(direction: str, n: int, h: int, mix_kernel, isolated_kernel_cache) -> None:
+    run_sentinel_case(mix_kernel, direction, n, h)
+
+
+# ========== L1: functional tests (DESIGN.md section 9.2 leaves these to Stage 2) ==========
+# Every case runs fwd and bwd. The shapes follow the deterministic generation of the
+# tilelang-op-test-design coverage matrix (aligned, tail with remainder 1, tail with a mid-size
+# remainder, prime, degenerate) plus mhc != 4 and the four value ranges. The tiling unit of this
+# operator is a 64-element row, so h = 64k + 1 / 64k + 32 / a prime exercise the clipped tail
+# tile of both entry points; hidden < 64 is the single-tile-with-padding path.
+
+# Tags carried by every case: bf16 x / o_grad / x_grad / o, fp32 mix / mix_grad, fwd and bwd.
+_COMMON_TAGS = ["D-DTYPE-bf16", "D-DTYPE-fp32", "D-PARAM-direction"]
+
+# (name, n, mhc, hidden, data, tags). data = "std" (the original distribution) or a value range of
+# generate_valrange_test_data.
+_L1_CASES = [
+    ("aligned", 1024, 4, 1024, "std", ["D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
+    ("tail_1", 1024, 4, 1025, "std", ["D-SHAPE-TAIL-1", "D-PARAM-hidden"]),
+    ("tail_1_small", 64, 4, 65, "std", ["D-SHAPE-TAIL-1", "D-PARAM-hidden"]),
+    ("tail_1_wide", 64, 4, 4097, "std", ["D-SHAPE-TAIL-1", "D-PARAM-hidden"]),
+    ("tail_mid", 1024, 4, 1056, "std", ["D-SHAPE-TAIL-MID", "D-PARAM-hidden"]),
+    ("prime", 1024, 4, 1019, "std", ["D-SHAPE-PRIME", "D-PARAM-hidden"]),
+    ("edge_n1", 1, 4, 64, "std", ["D-SHAPE-EDGE"]),
+    ("edge_h1", 1, 4, 1, "std", ["D-SHAPE-EDGE", "D-PARAM-hidden"]),
+    ("edge_h63", 7, 4, 63, "std", ["D-SHAPE-EDGE", "D-PARAM-hidden"]),
+    ("mhc1", 1024, 1, 1024, "std", ["D-PARAM-mhc"]),
+    ("mhc2", 1024, 2, 1024, "std", ["D-PARAM-mhc"]),
+    ("mhc3_prime", 1024, 3, 1019, "std", ["D-PARAM-mhc", "D-SHAPE-PRIME"]),
+    ("mhc8_h7168", 1024, 8, 7168, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
+    ("valrange_s", 1024, 4, 1024, "small", ["D-VALRANGE-S"]),
+    ("valrange_m", 1024, 4, 1024, "medium", ["D-VALRANGE-M"]),
+    ("valrange_l", 1024, 4, 64, "large", ["D-VALRANGE-L"]),
+    ("valrange_asym", 1024, 4, 1024, "asym", ["D-VALRANGE-ASYM"]),
+]
+_L1_SMOKE = frozenset({"tail_1_small", "edge_h1", "mhc2", "valrange_l"})
+
+
+def _uniform(low: float, high: float, *shape: int) -> torch.Tensor:
+    return low + (high - low) * torch.rand(shape, dtype=torch.float32, device=_DEVICE)
+
+
+def generate_valrange_test_data(kind: str, n: int, mhc: int, h: int) -> tuple:
+    """x (n, mhc, h) bf16, mix (n, mhc) fp32, o_grad (n, h) bf16 for one value range.
+
+    small:  x, mix, o_grad ~ U(-1, 1)
+    medium: x, mix, o_grad ~ U(-10, 10)
+    large:  x, o_grad ~ N(0, 30) (|values| up to ~150, where one bf16 ulp is 0.5 .. 1), softmax mix
+    asym:   x, o_grad ~ U(-5, 10), softmax mix
+    mix is not a softmax in the symmetric ranges: the operator puts no constraint on it. The
+    magnitudes stay moderate because mix_grad is a float32 sum and the original tolerance
+    (atol = 1e-2) has to absorb its reduction-order difference at cancelling elements.
+    """
+    torch.manual_seed(0)
+    if kind == "small":
+        return (
+            _uniform(-1.0, 1.0, n, mhc, h).to(torch.bfloat16),
+            _uniform(-1.0, 1.0, n, mhc),
+            _uniform(-1.0, 1.0, n, h).to(torch.bfloat16),
+        )
+    if kind == "medium":
+        return (
+            _uniform(-10.0, 10.0, n, mhc, h).to(torch.bfloat16),
+            _uniform(-10.0, 10.0, n, mhc),
+            _uniform(-10.0, 10.0, n, h).to(torch.bfloat16),
+        )
+    mix = torch.randn(n, mhc, 1, dtype=torch.float32, device=_DEVICE).softmax(-2).squeeze(-1)
+    if kind == "large":
+        x = torch.randn(n, mhc, h, dtype=torch.float32, device=_DEVICE) * 30.0
+        o_grad = torch.randn(n, h, dtype=torch.float32, device=_DEVICE) * 30.0
+    elif kind == "asym":
+        x = _uniform(-5.0, 10.0, n, mhc, h)
+        o_grad = _uniform(-5.0, 10.0, n, h)
+    else:
+        raise ValueError(f"unknown value range {kind}")
+    return x.to(torch.bfloat16), mix, o_grad.to(torch.bfloat16)
+
+
+def run_l1_case(mix_kernel: ModuleType, case: tuple) -> list:
+    _, n, mhc, h, kind, _ = case
+    if kind == "std":
+        x, mix, o_grad = generate_pre_apply_mix_test_data(n, mhc, h)
+    else:
+        x, mix, o_grad = generate_valrange_test_data(kind, n, mhc, h)
+    return run_case(mix_kernel, x, mix, o_grad)
+
+
+def _l1_params() -> list:
+    params = []
+    for case in _L1_CASES:
+        marks = () if case[0] in _L1_SMOKE else pytest.mark.low_priority
+        params.append(pytest.param(case, id=case[0], marks=marks))
+    return params
+
+
+@pytest.mark.parametrize("case", _l1_params())
+def test_pre_apply_mix_l1(case: tuple, mix_kernel, isolated_kernel_cache) -> None:
+    stats = run_l1_case(mix_kernel, case)
+    print(f"  {case[0]}: {_format_stats(stats)}")
+
+
+# ========== L2: negative tests: the host must reject illegal inputs before compiling ==========
+
+
+def _build_l2_cases(mix_kernel: ModuleType, n: int = 8, mhc: int = 4, h: int = 64) -> list:
+    """Return [(name, tags, fn)]; each fn calls an entry point with one illegal input."""
+
+    def bf16(*shape: int) -> torch.Tensor:
+        return torch.empty(shape, dtype=torch.bfloat16, device=_DEVICE)
+
+    def bf16_strided(*shape: int) -> torch.Tensor:
+        # Right shape and dtype, but a stride of 2 along the last axis (not contiguous).
+        return torch.randn(*shape[:-1], 2 * shape[-1], dtype=torch.bfloat16, device=_DEVICE)[..., ::2]
+
+    x, mix, o_grad = generate_pre_apply_mix_test_data(n, mhc, h)
+    o = bf16(n, h)
+    x_grad = torch.zeros_like(x)
+    fwd, bwd = mix_kernel.mhc_pre_apply_mix_fwd, mix_kernel.mhc_pre_apply_mix_bwd
+    dtype = ["D-EXC-DTYPE"]
+    shape = ["D-EXC-SHAPE"]
+    mix_nc = torch.randn(mhc, n, dtype=torch.float32, device=_DEVICE).t()
+    return [
+        ("x_float32", dtype, lambda: fwd(x.float(), mix, o)),
+        ("x_float16", dtype, lambda: fwd(x.half(), mix, o)),
+        ("mix_bfloat16", dtype, lambda: fwd(x, mix.to(torch.bfloat16), o)),
+        ("o_float16", dtype, lambda: fwd(x, mix, o.half())),
+        ("o_grad_float32", dtype, lambda: bwd(o_grad.float(), x, mix, x_grad)),
+        ("x_grad_float32", dtype, lambda: bwd(o_grad, x, mix, x_grad.float())),
+        ("x_2d", shape, lambda: fwd(x[:, 0, :], mix, o)),
+        ("mix_wrong_mhc", shape, lambda: fwd(x, mix[:, : mhc - 1], o)),
+        ("mix_3d", shape, lambda: fwd(x, mix.view(n, mhc, 1), o)),
+        ("o_wrong_hidden", shape, lambda: fwd(x, mix, bf16(n, h + 1))),
+        ("o_wrong_tokens", shape, lambda: fwd(x, mix, bf16(n + 1, h))),
+        ("o_1d", shape, lambda: fwd(x, mix, o[0])),
+        ("o_grad_wrong_hidden", shape, lambda: bwd(o_grad[:, :-1], x, mix, x_grad)),
+        ("x_grad_wrong_shape", shape, lambda: bwd(o_grad, x, mix, bf16(n, mhc, h + 1))),
+        ("x_grad_2d", shape, lambda: bwd(o_grad, x, mix, x_grad.view(n, mhc * h))),
+        ("x_zero_mhc", shape, lambda: fwd(x[:, :0, :], mix[:, :0], o)),
+        ("x_zero_hidden", shape, lambda: fwd(x[:, :, :0], mix, o[:, :0])),
+        ("x_zero_tokens", shape, lambda: fwd(x[:0], mix[:0], o[:0])),
+        # Right shape and dtype, but not contiguous: the host must refuse instead of copying.
+        ("x_noncontiguous", shape, lambda: fwd(bf16_strided(n, mhc, h), mix, o)),
+        ("mix_noncontiguous", shape, lambda: fwd(x, mix_nc, o)),
+        ("o_noncontiguous", shape, lambda: fwd(x, mix, bf16_strided(n, h))),
+        ("o_grad_noncontiguous", shape, lambda: bwd(bf16_strided(n, h), x, mix, x_grad)),
+        ("x_grad_noncontiguous", shape, lambda: bwd(o_grad, x, mix, bf16_strided(n, mhc, h))),
+    ]
+
+
+_L2_CASE_NAMES = (
+    "x_float32",
+    "x_float16",
+    "mix_bfloat16",
+    "o_float16",
+    "o_grad_float32",
+    "x_grad_float32",
+    "x_2d",
+    "mix_wrong_mhc",
+    "mix_3d",
+    "o_wrong_hidden",
+    "o_wrong_tokens",
+    "o_1d",
+    "o_grad_wrong_hidden",
+    "x_grad_wrong_shape",
+    "x_grad_2d",
+    "x_zero_mhc",
+    "x_zero_hidden",
+    "x_zero_tokens",
+    "x_noncontiguous",
+    "mix_noncontiguous",
+    "o_noncontiguous",
+    "o_grad_noncontiguous",
+    "x_grad_noncontiguous",
+)
+
+
+@pytest.mark.parametrize("name", _L2_CASE_NAMES)
+def test_pre_apply_mix_l2(name: str, mix_kernel, isolated_kernel_cache) -> None:
+    cases = _build_l2_cases(mix_kernel)
+    assert [case[0] for case in cases] == list(_L2_CASE_NAMES), "keep _L2_CASE_NAMES in sync"
+    with pytest.raises(AssertionError):
+        next(case[2] for case in cases if case[0] == name)()
+
+
+# ========== Boundary: legal special values (NaN / Inf positions, then tolerance) ==========
+
+
+def _special_inputs(kind: str, n: int = 64, mhc: int = 4, h: int = 1024) -> tuple:
+    """Inputs for one special-value case; the sparse special values sit at fixed positions and
+    every other element stays finite, so each case has both special and finite values."""
+    x, mix, o_grad = generate_pre_apply_mix_test_data(n, mhc, h)
+    x_grad0 = torch.randn(n, mhc, h, dtype=torch.bfloat16, device=_DEVICE)
+    if kind == "zero_o_grad":
+        o_grad = torch.zeros_like(o_grad)
+    elif kind == "zero_mix":
+        mix = torch.zeros_like(mix)
+    elif kind == "signed_zero":
+        x = torch.zeros_like(x)
+        x[..., 1::2] = -0.0
+        o_grad = torch.zeros_like(o_grad)
+        o_grad[:, 1::2] = -0.0
+    elif kind in ("inf", "nan", "dbound"):
+        big16 = torch.finfo(torch.bfloat16).max
+        big32 = torch.finfo(torch.float32).max
+        tiny16 = torch.finfo(torch.bfloat16).tiny
+        tiny32 = torch.finfo(torch.float32).tiny
+        if kind == "inf":
+            x[0, 0, 0], x[0, 1, 1] = big16, -big16  # +-bf16 max: overflow only through products
+            o_grad[0, 0], o_grad[1, 1] = big16, -big16
+            mix[0, 0], mix[1, 1] = big32, -big32
+        elif kind == "nan":
+            x[0, 0, 0], o_grad[0, 0], mix[0, 0] = float("nan"), float("nan"), float("nan")
+            x[1, 1, 1], o_grad[2, 2] = float("nan"), float("nan")
+        else:
+            x[0, 0, 0], x[0, 1, 1] = tiny16, -tiny16
+            x[2, 2, 2], x[3, 3, 3] = big16, -big16
+            o_grad[0, 0], o_grad[1, 1] = tiny16, big16
+            mix[0, 0], mix[1, 1] = tiny32, big32
+    return x, mix, o_grad, x_grad0
+
+
+_BOUNDARY_CASES = [
+    ("zero_o_grad", ["D-SPECIAL-ZERO"]),
+    ("zero_mix", ["D-SPECIAL-ZERO"]),
+    ("signed_zero", ["D-SPECIAL-ZERO"]),
+    ("inf", ["D-SPECIAL-INF"]),
+    ("nan", ["D-SPECIAL-NAN"]),
+    ("dbound", ["D-SPECIAL-DBOUND"]),
+]
+_BOUNDARY_SMOKE = frozenset({"zero_o_grad", "nan"})
+
+
+def run_boundary_case(mix_kernel: ModuleType, name: str) -> list:
+    """bwd with a non-zero x_grad initial value plus fwd on special inputs."""
+    x, mix, o_grad, x_grad0 = _special_inputs(name)
+    o_ref, x_grad_ref, mix_grad_ref = golden_pre_apply_mix(x, mix, o_grad, x_grad0)
+
+    o = torch.empty(x.shape[0], x.shape[2], dtype=torch.bfloat16, device=_DEVICE)
+    mix_kernel.mhc_pre_apply_mix_fwd(x, mix, o)
+    x_grad = x_grad0.clone()
+    mix_grad = mix_kernel.mhc_pre_apply_mix_bwd(o_grad, x, mix, x_grad)
+    torch.npu.synchronize()
+    if name == "zero_o_grad":  # nothing flows into x_grad, and mix_grad is an exact zero
+        assert torch.equal(x_grad, x_grad0), "x_grad must stay untouched when o_grad is all zero"
+        assert (mix_grad == 0).all(), "mix_grad must be exactly zero when o_grad is all zero"
+    elif name == "zero_mix":  # nothing flows into o or x_grad
+        assert (o == 0).all(), "o must be exactly zero when mix is all zero"
+        assert torch.equal(x_grad, x_grad0), "x_grad must stay untouched when mix is all zero"
+    return check_special_outputs(
+        {"o": o, "x_grad": x_grad, "mix_grad": mix_grad},
+        {"o": o_ref, "x_grad": x_grad_ref, "mix_grad": mix_grad_ref},
+    )
+
+
+def _boundary_params() -> list:
+    params = []
+    for name, _tags in _BOUNDARY_CASES:
+        marks = () if name in _BOUNDARY_SMOKE else pytest.mark.low_priority
+        params.append(pytest.param(name, id=name, marks=marks))
+    return params
+
+
+@pytest.mark.parametrize("name", _boundary_params())
+def test_pre_apply_mix_boundary(name: str, mix_kernel, isolated_kernel_cache) -> None:
+    stats = run_boundary_case(mix_kernel, name)
+    print(f"  {name}: {_format_stats(stats)}")
+
+
+# Coverage summary of the cases above (the checker takes the larger of this and the tag counts).
+# No dimension is exempt: the operator is a floating-point Reduction with tiling.
+COVERAGE_MANIFEST = {
+    "D-DTYPE-bf16": 37,
+    "D-DTYPE-fp32": 37,
+    "D-PARAM-direction": 37,
+    "D-PARAM-mhc": 5,
+    "D-PARAM-hidden": 11,
+    "D-SHAPE-ALIGNED": 2,
+    "D-SHAPE-TAIL-1": 3,
+    "D-SHAPE-TAIL-MID": 1,
+    "D-SHAPE-PRIME": 2,
+    "D-SHAPE-EDGE": 3,
+    "D-VALRANGE-S": 1,
+    "D-VALRANGE-M": 1,
+    "D-VALRANGE-L": 1,
+    "D-VALRANGE-ASYM": 1,
+    "D-SPECIAL-INF": 1,
+    "D-SPECIAL-NAN": 1,
+    "D-SPECIAL-ZERO": 3,
+    "D-SPECIAL-DBOUND": 1,
+    "D-EXC-DTYPE": 6,
+    "D-EXC-SHAPE": 17,
+}
+COVERAGE_NA = {}
+
+
+# ========== Layered runners for the stand-alone --level mode ==========
+
+
+def _report(level: str, tag: str, fn, *args) -> bool:
+    """Run one case; print the layer marker and keep going after a failure."""
+    try:
+        result = fn(*args)
+    except Exception as error:  # noqa: BLE001 - report the case and continue with the next one
+        print(f"[PRECISION_FAIL] {level} {tag}: {error}")
+        return False
+    detail = f": {_format_stats(result)}" if isinstance(result, list) else ""
+    print(f"[PRECISION_PASS] {level} {tag}{detail}")
+    return True
+
+
+def run_l0(mix_kernel: ModuleType) -> bool:
+    ok = True
+    for n0, n1, h in _grid_cases():
+        ok &= _report("l0", f"grid n0={n0} n1={n1} h={h}", run_grid_case, mix_kernel, n0 * n1, h)
+    for n, h in _ACCUMULATE_CASES:
+        ok &= _report("l0", f"x_grad_accumulate n={n} h={h}", run_accumulate_case, mix_kernel, n, h)
+    ok &= _report("l0", "return_contract n=1024 h=4096", run_return_contract_case, mix_kernel)
+    for direction, n, h in _SENTINEL_CASES:
+        ok &= _report(
+            "l0",
+            f"perf_sentinel {direction} n={n} h={h}",
+            run_sentinel_case,
+            mix_kernel,
+            direction,
+            n,
+            h,
+        )
+    return ok
+
+
+def run_l1(mix_kernel: ModuleType) -> bool:
+    ok = True
+    for case in _L1_CASES:
+        name, n, mhc, h = case[:4]
+        ok &= _report("l1", f"{name} n={n} mhc={mhc} h={h}", run_l1_case, mix_kernel, case)
+    return ok
+
+
+def run_l2(mix_kernel: ModuleType) -> None:
+    """Negative tests: an illegal input that is rejected (any exception) is a PASS; an illegal
+    input that is silently accepted is a WARN. Not part of the exit code."""
+    for name, _tags, fn in _build_l2_cases(mix_kernel):
+        try:
+            fn()
+        except Exception as error:  # noqa: BLE001 - the point of the case is the rejection
+            reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+            print(f"[BOUNDARY_PASS] l2 {name}: rejected ({type(error).__name__}: {reason[:90]})")
+            continue
+        print(f"[BOUNDARY_WARN] l2 {name}: illegal input was silently accepted")
+
+
+def run_boundary(mix_kernel: ModuleType) -> None:
+    """Special-value tests: compared against the golden; a mismatch is a WARN, not an exit code."""
+    for name, _tags in _BOUNDARY_CASES:
+        try:
+            stats = run_boundary_case(mix_kernel, name)
+        except Exception as error:  # noqa: BLE001 - record the case and continue
+            print(f"[BOUNDARY_WARN] boundary {name}: {error}")
+            continue
+        print(f"[BOUNDARY_PASS] boundary {name}: {_format_stats(stats)}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="pre_apply_mix layered accuracy tests")
+    parser.add_argument("--level", default="l0", choices=["l0", "l1", "l2", "boundary", "all"])
+    args = parser.parse_args()
+
+    import tilelang
+
+    tilelang.disable_cache()  # compile afresh: stale artifacts must not hide a regression
+
+    mix_kernel = _load_kernel_module()
+    blocking_ok = True  # only L0 / L1 decide the exit code
+    if args.level in ("l0", "all"):
+        blocking_ok &= run_l0(mix_kernel)
+    if args.level in ("l1", "all"):
+        blocking_ok &= run_l1(mix_kernel)
+    if args.level in ("l2", "all"):
+        run_l2(mix_kernel)
+    if args.level in ("boundary", "all"):
+        run_boundary(mix_kernel)
+
+    if blocking_ok:
+        print("Test Passed!")
+        sys.exit(0)
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
