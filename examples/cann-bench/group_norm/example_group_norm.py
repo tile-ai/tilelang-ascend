@@ -6,7 +6,6 @@
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY
 # KIND, EITHER EXPRESS OR IMPLIED.
 # ----------------------------------------------------------------------------
-
 """GroupNorm TileLang kernel — Expert mode, double-buffer pipeline.
 
 Expert mode GroupNorm with a Pass 2 double buffer pipeline for arbitrary
@@ -18,7 +17,10 @@ Algorithm:
 Reference: torch.nn.functional.group_norm (golden_group_norm in the self-test below)
 
 Key optimizations:
-- Expert mode (AUTO_SYNC=False) with Pass 2 double buffer pipeline
+- Expert mode (AUTO_SYNC=False); manual tokens only, no barrier_all in the hot loops
+- Pass 1 statistics: two-slot mte2->v / v->mte2 token pipeline (single-buffer fallback
+  with barrier_all only when the second slot would shrink the tile)
+- Pass 2: double buffer pipeline
 - MTE2→V→MTE3 three-way flag pipeline for overlap
 - Adaptive spatial tiling via UB budget formula
 - 2D Developer mode path for S=1 inputs
@@ -37,7 +39,6 @@ import torch
 
 import tilelang
 from tilelang import language as T
-
 
 CAST_LOW2HIGH = "CAST_NONE"
 CAST_HIGH2LOW = "CAST_RINT"
@@ -74,6 +75,7 @@ def group_norm_kernel_expert(
     s_num_v1,
     split_factor,
     single_pass=0,
+    pass1_db=False,
     eps=1e-5,
     dtype="float32",
     S_orig=0,
@@ -131,6 +133,8 @@ def group_norm_kernel_expert(
                 scale_cal = T.alloc_shared([cpg_padded, 1], cal_dtype)
                 offset_cal = T.alloc_shared([cpg_padded, 1], cal_dtype)
                 temp_cal = T.alloc_shared([cpg_padded, 1], cal_dtype)
+                std_col = T.alloc_shared([cpg_padded, 1], cal_dtype)
+                total_col = T.alloc_shared([cpg_padded, 1], cal_dtype)
                 scale_bc_full = T.alloc_shared([cpg_padded, block_S], cal_dtype)
                 offset_bc_full = T.alloc_shared([cpg_padded, block_S], cal_dtype)
                 scale_bc = T.alloc_shared([cpg, block_S], cal_dtype)
@@ -141,19 +145,47 @@ def group_norm_kernel_expert(
                 T.tile.fill(sum_acc, 0.0)
                 T.tile.fill(sum_sq_acc, 0.0)
 
-                for si in T.serial(s_num):
-                    s_off = si * block_S
-                    T.copy(x[n, g, 0:cpg, s_off : s_off + block_S], data_buf, pad_value=0.0)
-                    T.barrier_all()
-                    if use_fp32:
-                        T.tile.cast(data_cal, data_buf, CAST_LOW2HIGH, tile_elem)
-                    else:
-                        T.copy(data_buf, data_cal)
-                    T.tile.add(sum_acc, sum_acc, data_cal)
-                    T.tile.mul(data_cal, data_cal, data_cal)
-                    T.tile.add(sum_sq_acc, sum_sq_acc, data_cal)
+                if pass1_db:
+                    # Pass 1: two-slot rotation with mte2->v (data ready) and v->mte2 (slot
+                    # free) tokens, so the copy of block si+1 overlaps the vector work on
+                    # block si and MTE2 is never stalled behind an all-pipe barrier.
+                    T.set_flag("v", "mte2", 0)
+                    T.set_flag("v", "mte2", 1)
+                    T.wait_flag("v", "mte2", 0)
+                    T.copy(x[n, g, 0:cpg, 0:block_S], data_buf_db[0, :, :], pad_value=0.0)
+                    T.set_flag("mte2", "v", 0)
+                    for si in T.serial(s_num):
+                        cur = si % 2
+                        nxt = (si + 1) % 2
+                        if si < s_num - 1:
+                            s_off_nxt = (si + 1) * block_S
+                            T.wait_flag("v", "mte2", nxt)
+                            T.copy(x[n, g, 0:cpg, s_off_nxt : s_off_nxt + block_S], data_buf_db[nxt, :, :], pad_value=0.0)
+                            T.set_flag("mte2", "v", nxt)
+                        T.wait_flag("mte2", "v", cur)
+                        if use_fp32:
+                            T.tile.cast(data_cal, data_buf_db[cur, :, :], CAST_LOW2HIGH, tile_elem)
+                        else:
+                            T.copy(data_buf_db[cur, :, :], data_cal)
+                        T.tile.add(sum_acc, sum_acc, data_cal)
+                        T.tile.mul(data_cal, data_cal, data_cal)
+                        T.tile.add(sum_sq_acc, sum_sq_acc, data_cal)
+                        T.set_flag("v", "mte2", cur)
+                    T.wait_flag("v", "mte2", 0)
+                    T.wait_flag("v", "mte2", 1)
+                else:
+                    for si in T.serial(s_num):
+                        s_off = si * block_S
+                        T.copy(x[n, g, 0:cpg, s_off : s_off + block_S], data_buf, pad_value=0.0)
+                        T.barrier_all()
+                        if use_fp32:
+                            T.tile.cast(data_cal, data_buf, CAST_LOW2HIGH, tile_elem)
+                        else:
+                            T.copy(data_buf, data_cal)
+                        T.tile.add(sum_acc, sum_acc, data_cal)
+                        T.tile.mul(data_cal, data_cal, data_cal)
+                        T.tile.add(sum_sq_acc, sum_sq_acc, data_cal)
 
-                T.barrier_all()
                 T.reduce_sum(sum_acc, sum_row, dim=-1)
                 T.reduce_sum(sum_sq_acc, sum_sq_row, dim=-1)
                 T.reduce_sum(sum_row, total, dim=-1)
@@ -170,7 +202,10 @@ def group_norm_kernel_expert(
 
                 T.copy(gamma[g, 0:cpg], gamma_raw, pad_value=0.0)
                 T.copy(beta[g, 0:cpg], beta_raw, pad_value=0.0)
-                T.barrier_all()
+                # gamma/beta are the only MTE2->V edge here: let V wait on a flag
+                # instead of draining every pipe.
+                T.set_flag("mte2", "v", 2)
+                T.wait_flag("mte2", "v", 2)
                 if use_fp32:
                     T.tile.cast(gamma_cal, gamma_raw, CAST_LOW2HIGH, cpg_padded)
                     T.tile.cast(beta_cal, beta_raw, CAST_LOW2HIGH, cpg_padded)
@@ -178,15 +213,18 @@ def group_norm_kernel_expert(
                     T.copy(gamma_raw, gamma_cal)
                     T.copy(beta_raw, beta_cal)
 
-                T.tile.div(scale_cal, gamma_cal, std_val[0])
-                T.tile.mul(temp_cal, scale_cal, total[0])
+                # keep mean/std in UB as [cpg_padded, 1] columns: reading them into
+                # scalars would force a UB->scalar pipe barrier each.
+                T.tile.fill(std_col, std_val)
+                T.tile.fill(total_col, total)
+                T.tile.div(scale_cal, gamma_cal, std_col)
+                T.tile.mul(temp_cal, scale_cal, total_col)
                 T.tile.sub(offset_cal, beta_cal, temp_cal)
 
                 T.tile.broadcast(scale_bc_full, scale_cal)
                 T.copy(scale_bc_full[0:cpg, 0:block_S], scale_bc)
                 T.tile.broadcast(offset_bc_full, offset_cal)
                 T.copy(offset_bc_full[0:cpg, 0:block_S], offset_bc)
-                T.barrier_all()
 
                 if split_factor <= 2:
                     if half == 0:
@@ -453,8 +491,8 @@ def _find_block_S(S, cpg, dtype_str, split3=False):
     return max_block_S
 
 
-def _get_kernel(N, G, cpg, S, S_padded, block_S, s_num, s_num_v0, s_num_v1, split_factor, single_pass, eps, dtype_str, S_orig):
-    key = (N, G, cpg, S, S_padded, block_S, s_num, s_num_v0, s_num_v1, split_factor, single_pass, eps, dtype_str, S_orig)
+def _get_kernel(N, G, cpg, S, S_padded, block_S, s_num, s_num_v0, s_num_v1, split_factor, single_pass, pass1_db, eps, dtype_str, S_orig):
+    key = (N, G, cpg, S, S_padded, block_S, s_num, s_num_v0, s_num_v1, split_factor, single_pass, pass1_db, eps, dtype_str, S_orig)
     if key not in _kernel_cache:
         _kernel_cache[key] = group_norm_kernel_expert(
             N,
@@ -468,6 +506,7 @@ def _get_kernel(N, G, cpg, S, S_padded, block_S, s_num, s_num_v0, s_num_v1, spli
             s_num_v1,
             split_factor,
             single_pass,
+            pass1_db,
             eps,
             dtype_str,
             S_orig,
@@ -572,6 +611,12 @@ def group_norm(x, gamma, beta, num_groups, epsilon=1e-5):
     s_num_v1 = s_num // split_factor
 
     single_pass = 1 if s_num == 1 else 0
+    # The two-slot Pass 1 keeps data_buf_db live during Pass 1. On the split>2 path
+    # block_S was sized assuming data_buf_db is dead there, so the two-slot form is
+    # only used when the all-buffers-live bound does not shrink the tile.
+    pass1_db = True
+    if split_factor > 2 and _find_block_S(S, cpg, dtype_str) < block_S:
+        pass1_db = False
 
     x_4d = x.reshape(N, num_groups, cpg, S)
     gamma_2d = gamma.reshape(num_groups, cpg)
@@ -589,6 +634,7 @@ def group_norm(x, gamma, beta, num_groups, epsilon=1e-5):
         s_num_v1,
         split_factor,
         single_pass,
+        pass1_db,
         epsilon,
         dtype_str,
         S_orig=S,
@@ -817,6 +863,7 @@ def run_l1():
 
 # ========== L2 (negative: invalid inputs must be rejected) ==========
 def run_l2():
+
     def _expect_reject(desc, fn):
         try:
             fn()
