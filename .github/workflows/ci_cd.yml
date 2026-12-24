@@ -254,8 +254,10 @@ jobs:
                   fi
                 fi
               fi
-              run_examples=false
-              run_pytest_only=true
+              # A mixed change still needs the selected examples and the Python tests.
+              if [[ "$run_examples" == false ]]; then
+                run_pytest_only=true
+              fi
               should_skip=false
               continue
             fi

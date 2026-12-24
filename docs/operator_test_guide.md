@@ -236,6 +236,8 @@ ci/operator_test_manifest.yaml       ← 名字已经预留好了，不用改，
 
 **一次可以提交多个测试。**几个算子写完放一个 PR 里没问题,CI 按改动文件所在的一级目录增量执行,只跑这些目录下的测试和脚本,不会跑全量。
 
+如果同一个 PR 还修改了 `testing/python/` 下的测试，CI 会保留已选中的示例目录，并运行框架测试。只修改框架测试时，仍走 Pytest 增量路径。可在仓库根目录用 Bash 4 或更高版本运行 `bash scripts/ci/test_detect_changes.sh` 检查分流逻辑，无需 NPU。
+
 ---
 
 ## 总结
