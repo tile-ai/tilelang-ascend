@@ -708,6 +708,14 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   if ((compact_column_store || compact_column_load) &&
       !analyzer->CanProve(
           (compact_column_load ? dst_extents[0] : src_extents[0]) <=
+          Integer(1))) {
+    ICHECK(src->dtype == dst->dtype)
+        << "column copy: compact column copies require matching dtypes, got "
+        << src->dtype << " -> " << dst->dtype;
+  }
+  if ((compact_column_store || compact_column_load) &&
+      !analyzer->CanProve(
+          (compact_column_load ? dst_extents[0] : src_extents[0]) <=
           Integer(1)) &&
       (target_model == "ascendc" || target_model == "auto")) {
     const Buffer &compact = compact_column_load ? dst : src;
@@ -820,6 +828,248 @@ Stmt AscendCopy::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
              Call(DataType::Handle(), builtin::call_extern(), second_args)),
          sync_all()});
     return Allocate(packed->data, packed->dtype, packed->shape, const_true(),
+                    body);
+  }
+
+  // Mixed-dtype GM <-> UB cast-on-copy: hardware MTE2/MTE3 DMA moves raw bytes
+  // without type conversion. Stage through a temporary same-dtype UB buffer and
+  // cast via copy_ub_to_ub so both AscendC and PTO lower cleanly (#1923).
+  if ((config.gm2ub || config.ub2gm) && src->dtype != dst->dtype) {
+    auto is_supported_direct_cast = [&target_model](DataType s,
+                                                    DataType d) -> bool {
+      if (s.lanes() != 1 || d.lanes() != 1) {
+        return false;
+      }
+      const DataType f16 = DataType::Float(16);
+      const DataType bf16 = DataType::BFloat(16);
+      const DataType f32 = DataType::Float(32);
+      const DataType i8 = DataType::Int(8);
+      const DataType u8 = DataType::UInt(8);
+      const DataType i16 = DataType::Int(16);
+      const DataType i32 = DataType::Int(32);
+      const DataType i64 = DataType::Int(64);
+      if (target_model == "pto" && (s == i64 || d == i64)) {
+        return false;
+      }
+      // Matches dav-c220 hardware vconv pairs (excluding int32->f16 which
+      // requires an explicit deq_scale and sub-byte int4).
+      return (s == f16 && d == f32) || (s == f32 && d == f16) ||
+             (s == bf16 && d == f32) || (s == f32 && d == bf16) ||
+             (s == i32 && d == f32) || (s == f32 && d == i32) ||
+             (s == i16 && d == f32) || (s == f32 && d == i16) ||
+             (s == i64 && d == f32) || (s == f32 && d == i64) ||
+             (s == i16 && d == f16) || (s == f16 && d == i16) ||
+             (s == i8 && d == f16) || (s == f16 && d == i8) ||
+             (s == u8 && d == f16) || (s == f16 && d == u8) ||
+             (s == f16 && d == i32) || (s == bf16 && d == i32) ||
+             (s == i32 && d == i16) || (s == i32 && d == i64) ||
+             (s == i64 && d == i32);
+    };
+    ICHECK(is_supported_direct_cast(src->dtype, dst->dtype))
+        << "cast-on-copy between GM and UB does not support direct cast "
+        << src->dtype << " -> " << dst->dtype;
+
+    const Buffer &ub_buf = config.gm2ub ? dst : src;
+    const Array<PrimExpr> &ub_extents =
+        config.gm2ub ? dst_extents : src_extents;
+    const Array<Range> &ub_range = config.gm2ub ? dst_range : src_range;
+    const std::vector<int> &ub_active = config.gm2ub ? dst_active : src_active;
+    const DataType stage_dtype = config.gm2ub ? src->dtype : dst->dtype;
+
+    const int ub_col_idx = static_cast<int>(ub_buf->shape.size()) - 1;
+    PrimExpr stage_cols = ub_extents[ub_col_idx];
+    if (!stage_cols->IsInstance<IntImmNode>()) {
+      ICHECK(analyzer->CanProve(ub_range[ub_col_idx]->min == Integer(0)))
+          << "cast-on-copy: dynamic UB column extent requires zero column "
+             "slice offset, got "
+          << ub_range[ub_col_idx]->min;
+      stage_cols = ub_buf->shape[ub_col_idx];
+    }
+    ICHECK(stage_cols->IsInstance<IntImmNode>())
+        << "cast-on-copy: UB inner dimension must be a compile-time constant, "
+           "got "
+        << stage_cols;
+
+    PrimExpr stage_rows = Integer(1);
+    if (ub_buf->shape.size() > 1) {
+      if (fold_copy) {
+        const auto &fold_info = config.gm2ub ? dst_fold : src_fold;
+        if (fold_info.full_rows->IsInstance<IntImmNode>()) {
+          stage_rows = fold_info.full_rows;
+        } else {
+          ICHECK(false) << "cast-on-copy: folded UB row count must be a "
+                           "compile-time constant, got "
+                        << fold_info.full_rows;
+        }
+      } else if (ub_active.size() >= 2) {
+        const int row_idx = ub_active[ub_active.size() - 2];
+        const int col_idx = ub_active.back();
+        for (int d = row_idx + 1; d < col_idx; ++d) {
+          ICHECK(is_one(ub_buf->shape[d]))
+              << "cast-on-copy: non-unit intermediate UB dimension " << d
+              << " with extent " << ub_buf->shape[d] << " is unsupported";
+        }
+        stage_rows = ub_extents[row_idx];
+        if (!stage_rows->IsInstance<IntImmNode>()) {
+          ICHECK(analyzer->CanProve(ub_range[row_idx]->min == Integer(0)))
+              << "cast-on-copy: dynamic UB row extent requires zero row slice "
+                 "offset, got "
+              << ub_range[row_idx]->min;
+          stage_rows = ub_buf->shape[row_idx];
+        }
+      }
+    }
+    ICHECK(stage_rows->IsInstance<IntImmNode>())
+        << "cast-on-copy: UB row dimension must be a compile-time constant, "
+           "got "
+        << stage_rows;
+
+    PrimExpr ub_buf_cols = ub_buf->shape[ub_col_idx];
+    ICHECK(ub_buf_cols->IsInstance<IntImmNode>())
+        << "cast-on-copy: UB trailing buffer dimension must be a compile-time "
+           "constant, got "
+        << ub_buf_cols;
+
+    const int64_t stage_cols_val = stage_cols.as<IntImmNode>()->value;
+    const int64_t stage_rows_val = stage_rows.as<IntImmNode>()->value;
+    const int64_t ub_buf_cols_val = ub_buf_cols.as<IntImmNode>()->value;
+    const int64_t stage_bits = stage_dtype.bits() * stage_dtype.lanes();
+    const int64_t ub_bits = ub_buf->dtype.bits() * ub_buf->dtype.lanes();
+
+    if (stage_rows_val > 1) {
+      if (target_model == "pto") {
+        ICHECK(ub_buf_cols_val > 1)
+            << "cast-on-copy on PTO does not support multi-row single-column "
+               "UB buffers of shape ("
+            << stage_rows_val << ", 1)";
+      } else {
+        ICHECK((ub_buf_cols_val * ub_bits) % 256 == 0)
+            << "cast-on-copy on AscendC requires 32-byte aligned UB row width "
+               "for multi-row copies, got "
+            << ub_buf_cols_val << " elements of " << ub_buf->dtype;
+      }
+    }
+
+    const Buffer &ub_new_buf = config.gm2ub ? dst_new_buffer : src_new_buffer;
+    const Array<PrimExpr> &ub_new_idx =
+        config.gm2ub ? dst_new_indices : src_new_indices;
+    PrimExpr ub_offset =
+        analyzer->Simplify(ub_new_buf.OffsetOf(ub_new_idx).back());
+    if (const auto *off_imm = ub_offset.as<IntImmNode>()) {
+      if (target_model == "pto" && (ub_buf_cols_val * ub_bits) % 256 != 0) {
+        const int64_t col_off = off_imm->value % ub_buf_cols_val;
+        ICHECK((col_off * ub_bits) % 256 == 0)
+            << "cast-on-copy: UB column slice offset must be 32-byte aligned, "
+               "got "
+            << col_off << " elements of " << ub_buf->dtype;
+      } else {
+        ICHECK((off_imm->value * ub_bits) % 256 == 0)
+            << "cast-on-copy: UB slice offset must be 32-byte aligned, got "
+            << off_imm->value << " elements of " << ub_buf->dtype;
+      }
+    }
+
+    PrimExpr stage_row_stride = stage_cols;
+    if (stage_rows_val > 1 && (stage_cols_val * stage_bits) % 256 != 0) {
+      int64_t aligned_bits = ((stage_cols_val * stage_bits + 255) / 256) * 256;
+      stage_row_stride = Integer(aligned_bits / stage_bits);
+    }
+
+    Array<PrimExpr> stage_shape;
+    if (ub_buf->shape.size() > 1) {
+      stage_shape = {stage_rows, stage_row_stride};
+    } else {
+      stage_shape = {stage_cols};
+    }
+    Buffer stage = decl_buffer(stage_shape, stage_dtype,
+                               T.FreshBufferName("copy_cast_ub"), "shared.ub");
+
+    PrimExpr cast_len = analyzer->Simplify(stage_rows * stage_cols);
+
+    auto sync_all = []() {
+      return Evaluate(
+          Call(DataType::Handle(), ascend_pipe_barrier(), {StringImm("ALL")}));
+    };
+
+    Array<PrimExpr> first_args;
+    Array<PrimExpr> second_args;
+    if (config.gm2ub) {
+      std::ostringstream dma_name;
+      dma_name << "tl::ascend::copy_gm_to_ub<" << get_dtype(src) << ", "
+               << stage_row_stride;
+      if (ub_buf->shape.size() > 1) {
+        dma_name << ", " << stage_rows;
+      }
+      dma_name << ">";
+      PrimExpr pad_val = padValue;
+      if (pad_val->dtype != src->dtype) {
+        pad_val = Cast(src->dtype, pad_val);
+      }
+      first_args = {StringImm(dma_name.str()),
+                    src_ptr,
+                    stage.access_ptr(2),
+                    strideN,
+                    validRow_src,
+                    validCol_src,
+                    pad_val};
+      if (ub_buf->shape.size() > 1) {
+        first_args.push_back(stage_rows);
+      }
+      first_args.push_back(stage_cols);
+
+      std::ostringstream cast_name;
+      cast_name << "tl::ascend::copy_ub_to_ub<" << get_dtype(dst) << ", "
+                << get_dtype(src) << ", " << cast_len << ">";
+      second_args = {StringImm(cast_name.str()),
+                     stage.access_ptr(1),
+                     dst_ptr,
+                     stage_rows,
+                     stage_cols,
+                     stage_row_stride,
+                     stage_rows,
+                     stage_cols,
+                     ub_buf_cols};
+    } else {
+      std::ostringstream cast_name;
+      cast_name << "tl::ascend::copy_ub_to_ub<" << get_dtype(dst) << ", "
+                << get_dtype(src) << ", " << cast_len << ">";
+      first_args = {StringImm(cast_name.str()),
+                    src_ptr,
+                    stage.access_ptr(2),
+                    stage_rows,
+                    stage_cols,
+                    ub_buf_cols,
+                    stage_rows,
+                    stage_cols,
+                    stage_row_stride};
+
+      std::ostringstream dma_name;
+      dma_name << "tl::ascend::copy_ub_to_gm<" << get_dtype(dst) << ", "
+               << stage_row_stride;
+      if (ub_buf->shape.size() > 1) {
+        dma_name << ", " << stage_rows;
+      }
+      dma_name << ">";
+      second_args = {StringImm(dma_name.str()),
+                     stage.access_ptr(1),
+                     dst_ptr,
+                     strideN,
+                     validRow_dst,
+                     validCol_dst};
+      if (ub_buf->shape.size() > 1) {
+        second_args.push_back(stage_rows);
+      }
+      second_args.push_back(stage_cols);
+    }
+
+    Stmt body = SeqStmt(
+        {sync_all(),
+         Evaluate(Call(DataType::Handle(), builtin::call_extern(), first_args)),
+         sync_all(),
+         Evaluate(
+             Call(DataType::Handle(), builtin::call_extern(), second_args)),
+         sync_all()});
+    return Allocate(stage->data, stage->dtype, stage->shape, const_true(),
                     body);
   }
 

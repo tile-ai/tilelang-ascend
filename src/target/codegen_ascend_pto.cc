@@ -1464,12 +1464,36 @@ void CodeGenTileLangAscendPto::CopyUBToUBNzCodegen(const CallNode *call) {
   this->stream << func_call << "(" << src_name << ", " << dst_name << ");\n";
 }
 
+static std::string PtoCastRoundMode(DataType dst_dtype, DataType src_dtype) {
+  const DataType f16 = DataType::Float(16);
+  const DataType bf16 = DataType::BFloat(16);
+  const DataType f32 = DataType::Float(32);
+  const DataType i4 = DataType::Int(4);
+  const DataType i8 = DataType::Int(8);
+  const DataType u8 = DataType::UInt(8);
+  const DataType i16 = DataType::Int(16);
+  const DataType i32 = DataType::Int(32);
+  const DataType i64 = DataType::Int(64);
+  if ((dst_dtype == f32 &&
+       (src_dtype == f16 || src_dtype == bf16 || src_dtype == i16)) ||
+      (dst_dtype == f16 &&
+       (src_dtype == i8 || src_dtype == u8 || src_dtype == i4)) ||
+      (dst_dtype == i16 && src_dtype == i32) ||
+      (dst_dtype == i32 && src_dtype == i64) ||
+      (dst_dtype == i64 && src_dtype == i32)) {
+    return "pto::RoundMode::CAST_NONE";
+  }
+  return "pto::RoundMode::CAST_RINT";
+}
+
 void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
   BufferInfo src_info = GetBufferInfo(call->args[1]);
   BufferInfo dst_info = GetBufferInfo(call->args[2]);
 
   bool is_cast = src_info.dtype != dst_info.dtype;
   std::string api_name = is_cast ? "TCVT" : "TMOV";
+  std::string round_mode =
+      is_cast ? PtoCastRoundMode(dst_info.dtype, src_info.dtype) : "";
 
   if (call->args.size() > 6) {
     auto src_tile_rows = Downcast<IntImm>(call->args[3])->value;
@@ -1479,13 +1503,20 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
     auto dst_tile_cols = Downcast<IntImm>(call->args[7])->value;
     auto dst_buf_cols = Downcast<IntImm>(call->args[8])->value;
 
-    bool src_strided = (src_tile_cols != src_buf_cols);
-    bool dst_strided = (dst_tile_cols != dst_buf_cols);
+    ShapeInfo src_shape_info = GetSliceInfo(src_info.access_ptr);
+    ShapeInfo dst_shape_info = GetSliceInfo(dst_info.access_ptr);
+
+    // Flatten2DPass aligns 2D shared.ub row pitches to 32 bytes; use the
+    // physical column pitch from buffer_shapess_ when available.
+    int64_t src_phys_cols =
+        src_shape_info.row > 1 ? src_shape_info.col : src_buf_cols;
+    int64_t dst_phys_cols =
+        dst_shape_info.row > 1 ? dst_shape_info.col : dst_buf_cols;
+
+    bool src_strided = (src_tile_cols != src_phys_cols);
+    bool dst_strided = (dst_tile_cols != dst_phys_cols);
 
     if (!src_strided && !dst_strided) {
-      ShapeInfo src_shape_info = GetSliceInfo(src_info.access_ptr);
-      ShapeInfo dst_shape_info = GetSliceInfo(dst_info.access_ptr);
-
       // Use the GetSliceInfo results (derived from buffer_shapess_, which
       // reflects the swapped/aligned physical layout) directly instead of
       // overriding slice fields with the tile parameters from call->args.
@@ -1496,7 +1527,7 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
       this->PrintIndent();
       this->stream << api_name << "(" << dst_name << ", " << src_name;
       if (is_cast) {
-        this->stream << ", pto::RoundMode::CAST_NONE";
+        this->stream << ", " << round_mode;
       }
       this->stream << ");\n";
     } else {
@@ -1507,8 +1538,30 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
       int32_t src_aligned_cols = GetValidShape(tile_cols, src_type);
       int32_t dst_aligned_cols = GetValidShape(tile_cols, dst_type);
 
-      std::string src_offset_str = PrintExpr(src_info.offset);
-      std::string dst_offset_str = PrintExpr(dst_info.offset);
+      auto format_phys_offset = [&](const PrimExpr &offset_expr,
+                                    int64_t logical_cols,
+                                    int64_t phys_cols) -> std::string {
+        std::string raw = PrintExpr(offset_expr);
+        if (phys_cols == logical_cols || logical_cols <= 0) {
+          return raw;
+        }
+        if (const auto *imm = offset_expr.as<IntImmNode>()) {
+          if (imm->value == 0) {
+            return "0";
+          }
+          int64_t phys = (imm->value / logical_cols) * phys_cols +
+                         (imm->value % logical_cols);
+          return std::to_string(phys);
+        }
+        return "((" + raw + ") / " + std::to_string(logical_cols) + " * " +
+               std::to_string(phys_cols) + " + (" + raw + ") % " +
+               std::to_string(logical_cols) + ")";
+      };
+
+      std::string src_offset_str =
+          format_phys_offset(src_info.offset, src_buf_cols, src_phys_cols);
+      std::string dst_offset_str =
+          format_phys_offset(dst_info.offset, dst_buf_cols, dst_phys_cols);
       auto src_addr = buffer_address_map_.at(src_info.var);
       auto dst_addr = buffer_address_map_.at(dst_info.var);
 
@@ -1517,7 +1570,7 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
                    << ", " << dst_type << ", " << tile_rows << ", " << tile_cols
                    << ", " << src_aligned_cols << ", " << dst_aligned_cols
                    << ">(" << PrintExpr(src_addr) << ", " << PrintExpr(dst_addr)
-                   << ", " << src_buf_cols << ", " << dst_buf_cols << ", "
+                   << ", " << src_phys_cols << ", " << dst_phys_cols << ", "
                    << src_offset_str << ", " << dst_offset_str << ");\n";
     }
   } else {
@@ -1530,7 +1583,7 @@ void CodeGenTileLangAscendPto::CopyUBToUBCodegen(const CallNode *call) {
     this->PrintIndent();
     this->stream << api_name << "(" << dst_name << ", " << src_name;
     if (is_cast) {
-      this->stream << ", pto::RoundMode::CAST_NONE";
+      this->stream << ", " << round_mode;
     }
     this->stream << ");\n";
   }

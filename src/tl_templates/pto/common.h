@@ -101,8 +101,22 @@ copy_ub_to_ub_strided(int32_t src_base, int32_t dst_base, int32_t src_buf_cols,
                  dst_base + (dst_offset + __i * dst_buf_cols) * sizeof(DstT));
     if constexpr (std::is_same_v<SrcT, DstT>) {
       pto::TMOV(row_dst, row_src);
-    } else {
+    } else if constexpr ((std::is_same_v<DstT, float> &&
+                          (std::is_same_v<SrcT, half> ||
+                           std::is_same_v<SrcT, bfloat16_t> ||
+                           std::is_same_v<SrcT, int16_t>)) ||
+                         (std::is_same_v<DstT, half> &&
+                          (std::is_same_v<SrcT, int8_t> ||
+                           std::is_same_v<SrcT, uint8_t>)) ||
+                         (std::is_same_v<DstT, int16_t> &&
+                          std::is_same_v<SrcT, int32_t>) ||
+                         (std::is_same_v<DstT, int32_t> &&
+                          std::is_same_v<SrcT, int64_t>) ||
+                         (std::is_same_v<DstT, int64_t> &&
+                          std::is_same_v<SrcT, int32_t>)) {
       pto::TCVT(row_dst, row_src, pto::RoundMode::CAST_NONE);
+    } else {
+      pto::TCVT(row_dst, row_src, pto::RoundMode::CAST_RINT);
     }
   }
 }
@@ -307,6 +321,9 @@ AICORE PTO_INLINE void copy_gm_to_ub_dynamic(
     const pto::Stride<stride1, stride2, stride3, stride4, stride5> &stride,
     int32_t ub_shape_addr, int32_t ub_offset, int32_t valid_row,
     int32_t valid_col) {
+  if (valid_row <= 0 || valid_col <= 0) {
+    return;
+  }
   constexpr uint8_t len = sizeof(T2);
   pto::Shape<shape1, shape2, shape3, pto::DYNAMIC, pto::DYNAMIC> dynamic_shape;
   dynamic_shape.shape[3] = valid_row;
@@ -371,6 +388,9 @@ AICORE PTO_INLINE void copy_ub_to_gm_dynamic(
     const pto::Stride<stride1, stride2, stride3, stride4, stride5> &stride,
     int32_t ub_shape_addr, int32_t ub_offset, int32_t valid_row,
     int32_t valid_col) {
+  if (valid_row <= 0 || valid_col <= 0) {
+    return;
+  }
   pto::Shape<shape1, shape2, shape3, pto::DYNAMIC, pto::DYNAMIC> dynamic_shape;
   dynamic_shape.shape[3] = valid_row;
   dynamic_shape.shape[4] = valid_col;
