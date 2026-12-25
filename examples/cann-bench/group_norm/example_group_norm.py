@@ -23,6 +23,7 @@ Key optimizations:
 - Pass 2: double buffer pipeline
 - MTE2→V→MTE3 three-way flag pipeline for overlap
 - Adaptive spatial tiling via UB budget formula
+- Centered affine y = (x - mean) * (gamma / std) + beta: the mean is not folded into the offset
 - 2D Developer mode path for S=1 inputs
 
 Interface: group_norm(x, gamma, beta, num_groups, epsilon) -> y
@@ -131,14 +132,14 @@ def group_norm_kernel_expert(
                 gamma_cal = T.alloc_shared([cpg_padded, 1], cal_dtype)
                 beta_cal = T.alloc_shared([cpg_padded, 1], cal_dtype)
                 scale_cal = T.alloc_shared([cpg_padded, 1], cal_dtype)
-                offset_cal = T.alloc_shared([cpg_padded, 1], cal_dtype)
-                temp_cal = T.alloc_shared([cpg_padded, 1], cal_dtype)
                 std_col = T.alloc_shared([cpg_padded, 1], cal_dtype)
-                total_col = T.alloc_shared([cpg_padded, 1], cal_dtype)
+                mean_col = T.alloc_shared([cpg_padded, 1], cal_dtype)
                 scale_bc_full = T.alloc_shared([cpg_padded, block_S], cal_dtype)
-                offset_bc_full = T.alloc_shared([cpg_padded, block_S], cal_dtype)
+                beta_bc_full = T.alloc_shared([cpg_padded, block_S], cal_dtype)
+                mean_bc_full = T.alloc_shared([cpg_padded, block_S], cal_dtype)
                 scale_bc = T.alloc_shared([cpg, block_S], cal_dtype)
-                offset_bc = T.alloc_shared([cpg, block_S], cal_dtype)
+                beta_bc = T.alloc_shared([cpg, block_S], cal_dtype)
+                mean_bc = T.alloc_shared([cpg, block_S], cal_dtype)
                 data_buf_db = T.alloc_shared([2, cpg, block_S], dtype)
                 out_buf_db = T.alloc_shared([2, cpg, block_S], dtype)
 
@@ -146,23 +147,25 @@ def group_norm_kernel_expert(
                 T.tile.fill(sum_sq_acc, 0.0)
 
                 if pass1_db:
+                    # Slot tokens live on event ids 4/5: the compiler's copy_gm_to_ub padding
+                    # helper uses id 0 on mte2->v and v->mte2 for partial blocks.
                     # Pass 1: two-slot rotation with mte2->v (data ready) and v->mte2 (slot
                     # free) tokens, so the copy of block si+1 overlaps the vector work on
                     # block si and MTE2 is never stalled behind an all-pipe barrier.
-                    T.set_flag("v", "mte2", 0)
-                    T.set_flag("v", "mte2", 1)
-                    T.wait_flag("v", "mte2", 0)
+                    T.set_flag("v", "mte2", 4)
+                    T.set_flag("v", "mte2", 5)
+                    T.wait_flag("v", "mte2", 4)
                     T.copy(x[n, g, 0:cpg, 0:block_S], data_buf_db[0, :, :], pad_value=0.0)
-                    T.set_flag("mte2", "v", 0)
+                    T.set_flag("mte2", "v", 4)
                     for si in T.serial(s_num):
                         cur = si % 2
                         nxt = (si + 1) % 2
                         if si < s_num - 1:
                             s_off_nxt = (si + 1) * block_S
-                            T.wait_flag("v", "mte2", nxt)
+                            T.wait_flag("v", "mte2", nxt + 4)
                             T.copy(x[n, g, 0:cpg, s_off_nxt : s_off_nxt + block_S], data_buf_db[nxt, :, :], pad_value=0.0)
-                            T.set_flag("mte2", "v", nxt)
-                        T.wait_flag("mte2", "v", cur)
+                            T.set_flag("mte2", "v", nxt + 4)
+                        T.wait_flag("mte2", "v", cur + 4)
                         if use_fp32:
                             T.tile.cast(data_cal, data_buf_db[cur, :, :], CAST_LOW2HIGH, tile_elem)
                         else:
@@ -170,9 +173,9 @@ def group_norm_kernel_expert(
                         T.tile.add(sum_acc, sum_acc, data_cal)
                         T.tile.mul(data_cal, data_cal, data_cal)
                         T.tile.add(sum_sq_acc, sum_sq_acc, data_cal)
-                        T.set_flag("v", "mte2", cur)
-                    T.wait_flag("v", "mte2", 0)
-                    T.wait_flag("v", "mte2", 1)
+                        T.set_flag("v", "mte2", cur + 4)
+                    T.wait_flag("v", "mte2", 4)
+                    T.wait_flag("v", "mte2", 5)
                 else:
                     for si in T.serial(s_num):
                         s_off = si * block_S
@@ -213,18 +216,21 @@ def group_norm_kernel_expert(
                     T.copy(gamma_raw, gamma_cal)
                     T.copy(beta_raw, beta_cal)
 
-                # keep mean/std in UB as [cpg_padded, 1] columns: reading them into
-                # scalars would force a UB->scalar pipe barrier each.
+                # y = (x - mean) * (gamma / std) + beta, applied per tile. Folding the mean into
+                # the offset (beta - mean * gamma / std) loses beta when |mean * gamma / std| is
+                # much larger than |beta|, e.g. for a non-zero constant group, so the mean stays a
+                # separate operand. mean/std are kept in UB as [cpg_padded, 1] columns: reading
+                # them into scalars would force a UB->scalar pipe barrier each.
                 T.tile.fill(std_col, std_val)
-                T.tile.fill(total_col, total)
+                T.tile.fill(mean_col, total)
                 T.tile.div(scale_cal, gamma_cal, std_col)
-                T.tile.mul(temp_cal, scale_cal, total_col)
-                T.tile.sub(offset_cal, beta_cal, temp_cal)
 
                 T.tile.broadcast(scale_bc_full, scale_cal)
                 T.copy(scale_bc_full[0:cpg, 0:block_S], scale_bc)
-                T.tile.broadcast(offset_bc_full, offset_cal)
-                T.copy(offset_bc_full[0:cpg, 0:block_S], offset_bc)
+                T.tile.broadcast(beta_bc_full, beta_cal)
+                T.copy(beta_bc_full[0:cpg, 0:block_S], beta_bc)
+                T.tile.broadcast(mean_bc_full, mean_col)
+                T.copy(mean_bc_full[0:cpg, 0:block_S], mean_bc)
 
                 if split_factor <= 2:
                     if half == 0:
@@ -232,7 +238,7 @@ def group_norm_kernel_expert(
                         T.set_flag("mte3", "mte2", 1)
                         T.wait_flag("mte3", "mte2", 0)
                         T.copy(x[n, g, 0:cpg, 0:block_S], data_buf_db[0, :, :], pad_value=0.0)
-                        T.set_flag("mte2", "v", 0)
+                        T.set_flag("mte2", "v", 4)
 
                         for si in T.serial(1, s_num_v0):
                             cur = (si - 1) % 2
@@ -240,14 +246,15 @@ def group_norm_kernel_expert(
                             s_off_nxt = si * block_S
                             T.wait_flag("mte3", "mte2", nxt)
                             T.copy(x[n, g, 0:cpg, s_off_nxt : s_off_nxt + block_S], data_buf_db[nxt, :, :], pad_value=0.0)
-                            T.set_flag("mte2", "v", nxt)
-                            T.wait_flag("mte2", "v", cur)
+                            T.set_flag("mte2", "v", nxt + 4)
+                            T.wait_flag("mte2", "v", cur + 4)
                             if use_fp32:
                                 T.tile.cast(data_cal, data_buf_db[cur, :, :], CAST_LOW2HIGH, tile_elem)
                             else:
                                 T.copy(data_buf_db[cur, :, :], data_cal)
+                            T.tile.sub(data_cal, data_cal, mean_bc)
                             T.tile.mul(data_cal, data_cal, scale_bc)
-                            T.tile.add(data_cal, data_cal, offset_bc)
+                            T.tile.add(data_cal, data_cal, beta_bc)
                             if use_fp32:
                                 T.tile.cast(out_buf_db[cur, :, :], data_cal, CAST_HIGH2LOW, tile_elem)
                             else:
@@ -260,13 +267,14 @@ def group_norm_kernel_expert(
 
                         last_cur = (s_num_v0 - 1) % 2
                         s_off_last = (s_num_v0 - 1) * block_S
-                        T.wait_flag("mte2", "v", last_cur)
+                        T.wait_flag("mte2", "v", last_cur + 4)
                         if use_fp32:
                             T.tile.cast(data_cal, data_buf_db[last_cur, :, :], CAST_LOW2HIGH, tile_elem)
                         else:
                             T.copy(data_buf_db[last_cur, :, :], data_cal)
+                        T.tile.sub(data_cal, data_cal, mean_bc)
                         T.tile.mul(data_cal, data_cal, scale_bc)
-                        T.tile.add(data_cal, data_cal, offset_bc)
+                        T.tile.add(data_cal, data_cal, beta_bc)
                         if use_fp32:
                             T.tile.cast(out_buf_db[last_cur, :, :], data_cal, CAST_HIGH2LOW, tile_elem)
                         else:
@@ -291,7 +299,7 @@ def group_norm_kernel_expert(
                         s_off_0 = s_num_v0 * block_S
                         T.wait_flag("mte3", "mte2", 0)
                         T.copy(x[n, g, 0:cpg, s_off_0 : s_off_0 + block_S], data_buf_db[0, :, :], pad_value=0.0)
-                        T.set_flag("mte2", "v", 0)
+                        T.set_flag("mte2", "v", 4)
 
                         for si in T.serial(1, s_num_v1):
                             cur = (si - 1) % 2
@@ -299,14 +307,15 @@ def group_norm_kernel_expert(
                             s_off_nxt = (si + s_num_v0) * block_S
                             T.wait_flag("mte3", "mte2", nxt)
                             T.copy(x[n, g, 0:cpg, s_off_nxt : s_off_nxt + block_S], data_buf_db[nxt, :, :], pad_value=0.0)
-                            T.set_flag("mte2", "v", nxt)
-                            T.wait_flag("mte2", "v", cur)
+                            T.set_flag("mte2", "v", nxt + 4)
+                            T.wait_flag("mte2", "v", cur + 4)
                             if use_fp32:
                                 T.tile.cast(data_cal, data_buf_db[cur, :, :], CAST_LOW2HIGH, tile_elem)
                             else:
                                 T.copy(data_buf_db[cur, :, :], data_cal)
+                            T.tile.sub(data_cal, data_cal, mean_bc)
                             T.tile.mul(data_cal, data_cal, scale_bc)
-                            T.tile.add(data_cal, data_cal, offset_bc)
+                            T.tile.add(data_cal, data_cal, beta_bc)
                             if use_fp32:
                                 T.tile.cast(out_buf_db[cur, :, :], data_cal, CAST_HIGH2LOW, tile_elem)
                             else:
@@ -319,13 +328,14 @@ def group_norm_kernel_expert(
 
                         last_cur = (s_num_v1 - 1) % 2
                         s_off_last = (s_num_v1 - 1 + s_num_v0) * block_S
-                        T.wait_flag("mte2", "v", last_cur)
+                        T.wait_flag("mte2", "v", last_cur + 4)
                         if use_fp32:
                             T.tile.cast(data_cal, data_buf_db[last_cur, :, :], CAST_LOW2HIGH, tile_elem)
                         else:
                             T.copy(data_buf_db[last_cur, :, :], data_cal)
+                        T.tile.sub(data_cal, data_cal, mean_bc)
                         T.tile.mul(data_cal, data_cal, scale_bc)
-                        T.tile.add(data_cal, data_cal, offset_bc)
+                        T.tile.add(data_cal, data_cal, beta_bc)
                         if use_fp32:
                             T.tile.cast(out_buf_db[last_cur, :, :], data_cal, CAST_HIGH2LOW, tile_elem)
                         else:
@@ -353,8 +363,9 @@ def group_norm_kernel_expert(
                                 T.tile.cast(data_cal, data_buf, CAST_LOW2HIGH, tile_elem)
                             else:
                                 T.copy(data_buf, data_cal)
+                            T.tile.sub(data_cal, data_cal, mean_bc)
                             T.tile.mul(data_cal, data_cal, scale_bc)
-                            T.tile.add(data_cal, data_cal, offset_bc)
+                            T.tile.add(data_cal, data_cal, beta_bc)
                             if use_fp32:
                                 T.tile.cast(out_buf_db[0, :, :], data_cal, CAST_HIGH2LOW, tile_elem)
                             else:
@@ -408,8 +419,6 @@ def group_norm_kernel_2d(
                 gamma_cal = T.alloc_shared([cpg_padded], cal_dtype)
                 beta_cal = T.alloc_shared([cpg_padded], cal_dtype)
                 scale_1d = T.alloc_shared([cpg_padded], cal_dtype)
-                offset_1d = T.alloc_shared([cpg_padded], cal_dtype)
-                temp_1d = T.alloc_shared([cpg_padded], cal_dtype)
 
                 T.copy(x[n, g, 0:cpg], data_1d, pad_value=0.0)
                 if use_fp32:
@@ -435,11 +444,11 @@ def group_norm_kernel_2d(
                 else:
                     T.copy(gamma_1d, gamma_cal)
                     T.copy(beta_1d, beta_cal)
+                # centered form, see the expert kernel
+                T.tile.sub(data_cal, data_cal, total[0])
                 T.tile.div(scale_1d, gamma_cal, std_val[0])
-                T.tile.mul(temp_1d, scale_1d, total[0])
-                T.tile.sub(offset_1d, beta_cal, temp_1d)
                 T.tile.mul(data_cal, data_cal, scale_1d)
-                T.tile.add(data_cal, data_cal, offset_1d)
+                T.tile.add(data_cal, data_cal, beta_cal)
                 if use_fp32:
                     T.tile.cast(data_1d, data_cal, CAST_HIGH2LOW, cpg_padded)
                 else:
@@ -459,7 +468,8 @@ def _find_block_S(S, cpg, dtype_str, split3=False):
     # split>2 (serial path): data_buf_db is dead-code-eliminated AND the
     # planner reliably frees Pass-1's data_buf/sums before the serial loop
     # (verified empirically: cb15@224, cb20@32 both run) — Pass-2 live set
-    # is data_buf + data_cal + scale_bc/offset_bc + out_buf_db + staging:
+    # is data_buf + data_cal + scale_bc/beta_bc/mean_bc + out_buf_db + staging (the
+    # mean tile reuses storage the planner frees after Pass 1):
     #   per = cpg * (3*dtype + 3*cal) + 2*cpg_padded*cal
     UB_BUDGET = 192 * 1024
     UB_STAGING = 160 * 1024  # the two [cpg_padded, block_S] staging buffers
@@ -747,6 +757,8 @@ def _gen_input(shape, dtype, value_range, seed_offset=0):
         x.view(-1)[0] = float("nan")
     elif value_range == "zero":
         x = torch.zeros(shape, dtype=torch.float32)
+    elif isinstance(value_range, tuple) and value_range[0] == "const":
+        x = torch.full(shape, value_range[1], dtype=torch.float32)
     else:
         lo, hi = value_range
         x = torch.empty(shape, dtype=torch.float32).uniform_(lo, hi)
@@ -774,7 +786,10 @@ def _run_case(name, shape, dtype, num_groups, eps, value_range, level="l0"):
     # cann-bench contract: the operator must return a contiguous tensor
     # (view/transpose/expand-style metadata wrapping of padded output is rejected)
     assert y.is_contiguous(), f"{level} {name}: output is non-contiguous (strides {y.stride()}, shape {tuple(y.shape)})"
-    ref = golden_group_norm(x.cpu().float(), gamma.cpu().float(), beta.cpu().float(), num_groups, eps).to(_DTYPE_MAP[dtype_str])
+    if isinstance(value_range, tuple) and value_range[0] == "const":
+        ref = _golden64(x.cpu(), gamma.cpu(), beta.cpu(), num_groups, eps).to(_DTYPE_MAP[dtype_str])
+    else:
+        ref = golden_group_norm(x.cpu().float(), gamma.cpu().float(), beta.cpu().float(), num_groups, eps).to(_DTYPE_MAP[dtype_str])
 
     if level in ("l0", "l1"):
         atol, rtol = get_precision(dtype_str)
@@ -819,6 +834,8 @@ BOUNDARY_CASES = [
     (16, [2, 64, 67, 71], "float16", 8, 1e-7, "nan"),  # NaN injection
     (17, [8, 127, 33, 31], "float32", 1, 1e-4, "zero"),  # all-zero input
     (19, [4, 128, 255, 257], "float16", 32, 1e-3, (-65504, 65504)),  # fp16 range bound
+    (21, [4, 16, 8, 8], "float32", 1, 1e-5, ("const", 128.0)),  # non-zero constant group
+    (22, [2, 16, 1, 1], "float16", 1, 1e-5, ("const", 128.0)),  # non-zero constant group, S=1
 ]
 
 # Coverage manifest (dimension -> number of L1/L2/Boundary cases covering it).
@@ -841,6 +858,7 @@ COVERAGE_MANIFEST = {
     "D-SPECIAL-INF": 1,
     "D-SPECIAL-NAN": 1,
     "D-SPECIAL-ZERO": 1,
+    "D-SPECIAL-CONST": 3,
     "D-SPECIAL-DBOUND": 1,
     "D-EXC-DTYPE": 1,
     "D-EXC-SHAPE": 1,
@@ -900,12 +918,53 @@ def run_l2():
     assert not failures, f"L2 negative tests failed for: {failures}"
 
 
+def _golden64(x, gamma, beta, num_groups, eps):
+    """float64 reference for x of shape [N, C, ...] with per-channel gamma/beta."""
+    xf, gf, bf = x.double(), gamma.double(), beta.double()
+    n, c = xf.shape[0], xf.shape[1]
+    s = xf.numel() // (n * c)
+    grp = xf.reshape(n, num_groups, c // num_groups, s) if s > 1 else xf.reshape(n, num_groups, c // num_groups, 1)
+    mean = grp.mean(dim=(2, 3), keepdim=True)
+    var = grp.var(dim=(2, 3), unbiased=False, keepdim=True)
+    y = (grp - mean) / torch.sqrt(var + eps) * gf.reshape(1, num_groups, c // num_groups, 1)
+    return (y + bf.reshape(1, num_groups, c // num_groups, 1)).reshape(xf.shape)
+
+
+def _run_const_group(name, shape, dtype, atol):
+    """Non-zero constant group with a small beta and a float64 reference: y must equal beta."""
+    _cleanup_npu()
+    x = torch.full(shape, 128.0, dtype=torch.float32).to(_DTYPE_MAP[dtype]).npu()
+    gamma = torch.ones(shape[1], dtype=_DTYPE_MAP[dtype]).npu()
+    beta = torch.full((shape[1],), 0.001, dtype=_DTYPE_MAP[dtype]).npu()
+    y = group_norm(x, gamma, beta, 1, 1e-5)
+    ref = _golden64(x.cpu(), gamma.cpu(), beta.cpu(), 1, 1e-5)
+    try:
+        torch.testing.assert_close(y.cpu().double(), ref, atol=atol, rtol=0)
+        print(
+            f"[PRECISION_PASS] boundary {name} shape={shape} dtype={dtype} constant-group max_diff={(y.cpu().double() - ref).abs().max():.3e}"
+        )
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[PRECISION_FAIL] boundary {name} shape={shape} dtype={dtype} constant-group: {str(e).splitlines()[0][:100]}")
+        return False
+
+
 # ========== Boundary (special values) ==========
 def run_boundary():
     failures = [
         cid for cid, shape, dtype, g, eps, vr in BOUNDARY_CASES if not _run_case(f"cb{cid}", shape, dtype, g, eps, vr, level="boundary")
     ]
     assert not failures, f"boundary tests failed for cann-bench cases: {failures}"
+    # The folded affine x*(gamma/std) + (beta - mean*gamma/std) returns 0 instead of beta for
+    # these inputs (|mean*gamma/std| ~ 4e4 rounds beta away in float32).
+    const_cases = [
+        ("const2d", [2, 16], "float32", 1e-6),
+        ("const4d_s1", [2, 16, 1, 1], "float32", 1e-6),
+        ("const4d", [2, 16, 8, 8], "float32", 1e-6),
+        ("const4d_fp16", [2, 16, 8, 8], "float16", 1e-5),
+    ]
+    failed = [name for name, shape, dtype, atol in const_cases if not _run_const_group(name, shape, dtype, atol)]
+    assert not failed, f"constant-group tests failed: {failed}"
 
 
 def main():
