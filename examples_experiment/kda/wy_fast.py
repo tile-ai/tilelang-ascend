@@ -19,8 +19,9 @@ Ascend toolchain adaptations (validated on 910B3):
 3. GM<->UB and L0C->GM cast-on-copy are broken: bf16 staging buffers + explicit
    UB-internal cast copies are used for every dtype transition.
 4. beta [B, S, H] column extraction (stride=H inside a row) is not a legal
-   strided T.copy: a flat-view span copy + arith_progression + reinterpretcast
-   + tile.gather implements it.
+   strided T.copy: the host transposes beta to [B, H, S] (contiguous) so the
+   kernel reads the current (chunk, head) column as one contiguous span of
+   BS elements; no gather chain and no H-dependent UB staging.
 5. Loop structure: the cross-core pipeline pass supports exactly ONE Pipelined
    body per kernel, so both the DV-block loop and the DK-block loop run as
    T.serial (generic baseline path). Block sizes are chosen as the
@@ -116,18 +117,12 @@ def wy_fast_fwd(B, S, H, DK, DV, chunk_size=64, block_DK=None, block_DV=None):
 
             # ---- shared prologue: A_c + beta column ----
             A_l1 = T.alloc_shared([BS, BS], "bfloat16")
-            beta_tile = T.alloc_shared([BS * H], "bfloat16")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt_bf = T.alloc_shared([BS], "bfloat16")
             bt = T.alloc_shared([BS], "float32")
 
-            # beta column: flat span copy of the chunk's [BS, H] block, then a
-            # byte-offset gather picks the column h (stride H elements).
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 2, H * 2)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt_bf, beta_tile, off_u32, 0)
+            # beta column: the host passes beta transposed to [B, H, S], so the
+            # current (chunk, head) column is contiguous in BetaFlat.
+            T.copy(BetaFlat[bb, bh * S + s0 : bh * S + s0 + BS], bt_bf)
             T.copy(bt_bf, bt)  # bf16 -> fp32 (UB-internal cast)
 
             T.copy(A[bb, s0 : s0 + BS, bh, :], A_l1)
@@ -232,12 +227,12 @@ def wy_fast_fwd(B, S, H, DK, DV, chunk_size=64, block_DK=None, block_DV=None):
                 T.copy(w_frag, w_ub)
                 T.copy(w_ub, w_half)
                 T.copy(w_half, W[bb, s0 : s0 + BS, bh, i_k * bDK : (i_k + 1) * bDK])
-                # kg = k * 2^(g_n - g): column broadcast via Broadcast DMA
-                # + full-tile 2D chain
+                # kg = k * 2^(g_n - g): subtract the raw gates first, then scale
+                # by ln2 (scaling first loses precision for large |g|).
                 T.copy(G[bb, s0 + BS - 1, bh, i_k * bDK : (i_k + 1) * bDK], gn_ub)
-                T.tile.mul(gn_ub, gn_ub, LN2)
                 T.tile.broadcast(gn2d_ub, gn_ub, axis=0)
-                T.tile.sub(gn2d_ub, gn2d_ub, gL_ub)
+                T.tile.sub(gn2d_ub, gn2d_ub, g_ub)
+                T.tile.mul(gn2d_ub, gn2d_ub, LN2)
                 T.tile.exp(gn2d_ub, gn2d_ub)
                 T.tile.mul(kg_ub, k_ub, gn2d_ub)
                 T.copy(kg_ub, kg_half)
@@ -257,7 +252,7 @@ def wy_fast(k, v, beta, gk, A, chunk_size=64, use_kg=True):
     DV = v.shape[-1]
     _check_shape(B, S, H, DK, DV, chunk_size)
     _check_dtype(k, v, beta, gk, A)
-    beta_flat = beta.view(B, S * H)
+    beta_flat = beta.transpose(1, 2).contiguous().view(B, H * S)
 
     kernel = wy_fast_fwd(B, S, H, DK, DV, chunk_size)
     w, u, kg = kernel(k, v, beta_flat, gk, A)

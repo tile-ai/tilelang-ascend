@@ -199,6 +199,7 @@ def test_wy_fast_l1():
         ("l1_d160_144", (2, 512, 4, 160, 144), 205, ["D-SHAPE-TAIL-MID"]),
         ("l1_heads", (2, 1024, 12, 64, 64), 206, ["D-VALRANGE-M"]),
         ("l1_narrow", (4, 256, 2, 32, 32), 207, ["D-SHAPE-EDGE"]),
+        ("l1_big_heads", (1, 64, 2048, 32, 32), 209, ["D-SHAPE-EDGE"]),
         ("l1_bench", (1, 8192, 64, 128, 128), 201, ["D-SHAPE-ALIGNED"]),
     ]
     ok = True
@@ -363,6 +364,19 @@ def test_wy_fast_boundary():
     k_asym = k + 5.0
     run_case("bnd_val_asym", k_asym, v, beta, gk, A, ["D-VALRANGE-ASYM"])
 
+    # bnd_gk_huge_neg: large negative gates where g_n - g must be exact
+    # (g = -1e7, g_n = -1e7 - 1, k = 1 -> kg = 2^-1 = 0.5). Subtracting the
+    # raw gates first avoids fp32 cancellation (regression for PR review).
+    B2, S2, H2, DK2, DV2 = 1, 64, 1, 32, 32
+    k2 = torch.ones(B2, S2, H2, DK2).to(torch.bfloat16)
+    v2 = torch.zeros(B2, S2, H2, DV2).to(torch.bfloat16)
+    beta2 = torch.zeros(B2, S2, H2).to(torch.bfloat16)
+    gk2 = torch.full((B2, S2, H2, DK2), -1.0e7, dtype=torch.float32)
+    gk2[:, -1, :, :] = -1.0e7 - 1.0
+    A2 = torch.zeros(B2, S2, H2, 64).to(torch.bfloat16)
+    A2[0, :, 0, :] = torch.eye(64, dtype=torch.bfloat16)
+    run_case("bnd_gk_huge_neg", k2, v2, beta2, gk2, A2, ["D-VALRANGE-L"])
+
     # bnd_dbound: dtype-bound gates near the fp32 exp2 overflow edge
     # (2^120 ~ 1.3e36 finite; 2^(g[n]-g) differences up to 2^240 -> inf edges)
     gk_dbound = gk.clone()
@@ -370,7 +384,7 @@ def test_wy_fast_boundary():
     gk_dbound[..., 1] = -120.0
     run_case("bnd_dbound", k, v, beta, gk_dbound, A, ["D-SPECIAL-DBOUND"])
 
-    assert len(results) == 10, "Boundary suite incomplete"  # non-blocking sanity
+    assert len(results) == 11, "Boundary suite incomplete"  # non-blocking sanity
 
 
 # ============================================================================
