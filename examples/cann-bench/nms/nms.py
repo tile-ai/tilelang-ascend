@@ -114,11 +114,13 @@ def _sort_kernel(N, N_aligned, dtype="float"):
             sort_pairs_ub = T.alloc_ub((N_aligned * 2,), dtype)
             idx_ub = T.alloc_ub((N_aligned,), dtype)
             T.copy(scores[0:N], scores_ub[0:N])
-            T.barrier_all()  # MTE2 -> V
+            T.set_flag("mte2", "v", 0)  # MTE2 -> V: only V waits for the copy
+            T.wait_flag("mte2", "v", 0)
             T.tile.sort(sort_pairs_ub, scores_ub, N)  # desc (val, idx) pairs
-            T.barrier_all()  # V -> V (gather_mask consumer)
+            T.pipe_barrier("v")  # V -> V (gather_mask consumer)
             T.tile.gather_mask(idx_ub, sort_pairs_ub, "P1010")  # odd = indices
-            T.barrier_all()  # V -> MTE3
+            T.set_flag("v", "mte3", 0)  # V -> MTE3: only MTE3 waits for gather_mask
+            T.wait_flag("v", "mte3", 0)
             T.copy(idx_ub[0:N], sort_idx_out[0:N])
 
     return main
@@ -163,7 +165,8 @@ def _gather_kernel(N, dtype="float"):
             outw2 = T.alloc_ub((2, N_pad), dtype)
             T.copy(boxes[0 : N * 4], tab[0 : N * 4])
             T.copy(sort_idx[0:N], idx_ub[0:N])
-            T.barrier_all()  # MTE2 -> V
+            T.set_flag("mte2", "v", 0)  # MTE2 -> V: only V waits for the copies
+            T.wait_flag("mte2", "v", 0)
             T.set_flag("mte3", "v", 0)  # both slots writable
             T.set_flag("mte3", "v", 1)
             # --- c = 0 (slot 0) ---
@@ -261,7 +264,8 @@ def _iou_bitmap_kernel(N, BM, BN, NCG, NRB, N_pad_rows, NW16, thr, dtype="float"
                 T.copy(coords[1, bx * BM : bx * BM + BM], y1_i, pad_value=0.0)
                 T.copy(coords[2, bx * BM : bx * BM + BM], x2_i, pad_value=0.0)
                 T.copy(coords[3, bx * BM : bx * BM + BM], y2_i, pad_value=0.0)
-                T.barrier_all()  # MTE2 -> V
+                T.set_flag("mte2", "v", 0)  # MTE2 -> V: only V waits for the copies
+                T.wait_flag("mte2", "v", 0)
                 # areas, bit-exact order (x2-x1)*(y2-y1)
                 T.tile.sub(w, x2_j, x1_j)
                 T.tile.sub(h, y2_j, y1_j)
@@ -269,7 +273,10 @@ def _iou_bitmap_kernel(N, BM, BN, NCG, NRB, N_pad_rows, NW16, thr, dtype="float"
                 T.tile.sub(ti0, x2_i, x1_i)
                 T.tile.sub(ti1, y2_i, y1_i)
                 T.tile.mul(area_i, ti0, ti1)
-                T.barrier_all()  # V -> S (scalar reads of area_i[k] below)
+                # No explicit V -> S barrier before the scalar reads below: the
+                # compiler emits PipeBarrier<PIPE_ALL>() ahead of every GetValue
+                # that feeds a tensor-scalar operand (seen in the generated
+                # AscendC source).
                 for k in T.serial(BM):
                     # 13 tensor-scalar ops, frozen order == golden formula:
                     # w = clamp0(min(x2i,x2j) - max(x1i,x1j)), h likewise,
@@ -290,7 +297,8 @@ def _iou_bitmap_kernel(N, BM, BN, NCG, NRB, N_pad_rows, NW16, thr, dtype="float"
                     T.tile.div(tmp, tmp, u)
                     # pack keep-bits (iou <= thr) directly into the row region
                     T.tile.compare(cmpb[k, :CMPB], tmp, thr, "LE")
-                T.barrier_all()  # V -> MTE3
+                T.set_flag("v", "mte3", 0)  # V -> MTE3: only MTE3 waits for compare
+                T.wait_flag("v", "mte3", 0)
                 T.reinterpretcast(cmp16, cmpb, "uint16_t")
                 T.copy(
                     cmp16,
@@ -333,7 +341,9 @@ def _greedy_kernel(N, N_pad_rows, B, NB, NW16, dtype="float"):
             T.copy(idx[0:N], idx_ub[0:N])
             T.tile.fill(keepmask, -1)  # all keepable (uint16 Duplicate)
             cnt[0] = 0
-            T.barrier_all()  # MTE2/V -> S (decisions read keepmask bits)
+            # No barrier before the loop: the first iteration's barrier below
+            # (NB >= 1) already orders the idx copy and the keepmask fill
+            # before every scalar read.
             for c in T.serial(NB):
                 T.copy(bitmap[c * B : (c + 1) * B, 0:NW16], chunk)
                 T.barrier_all()  # MTE2 -> V/S
@@ -361,7 +371,9 @@ def _greedy_kernel(N, N_pad_rows, B, NB, NW16, dtype="float"):
                                     kc = T.cast(cnt[0], "int32")
                                     kept[kc] = T.cast(idx_ub[kk], "int64")
                                     cnt[0] = cnt[0] + 1
-                T.barrier_all()  # V -> MTE2 (next batch chunk DMA)
+                # No end-of-chunk barrier: every vector op in this body is
+                # immediately followed by the V -> S barrier above, so nothing
+                # is still reading `chunk` when the next copy is issued.
             T.barrier_all()  # S -> MTE3
             T.copy(kept[0:N], out[0:N])
             T.copy(cnt, out[N : N + 1])
