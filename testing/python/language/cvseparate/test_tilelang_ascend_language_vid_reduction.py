@@ -41,6 +41,16 @@ Scenarios covered (mirroring patterns from
     buffers: with skip-set (indirect GM addressing) buffers kept whole,
     the count must stay whole too (the always-halved workspace slot must
     not drive count halving).
+11. **tensor bitwise_lshift** — ``tl.ascend_bitwise_lshift`` (tensor
+    shift form) count halved together with the UB buffers so
+    ``tile_bitwise_lshift_tensor`` iterates over ``block_M // 2`` rows.
+12. **select (tensor & scalar modes + skip-set)** — ``tl.ascend_select``
+    count halved on whole-halved data buffers (handling both AscendC and
+    PTO's workspace-shifted ABI and ``src1_type == 1`` trailing dtype
+    args), and preserved on skip-set buffers.
+13. **createvecindex & arith_progression** — count halved and
+    ``firstValue`` shifted by ``vid * half_count (* diffValue)`` so AIV 1
+    continues the sequence without UB overrun or duplicated values.
 """
 
 import re
@@ -870,6 +880,302 @@ def test_vid_reduction_skip_set_round(setup_random_seed, target):
         for j in range(BI):
             ref[c, j] = torch.round(kvf[c // 4, idxf[c // 4, c % 4, 0, j], 0, :])
     torch.testing.assert_close(out.float().cpu(), ref, rtol=0, atol=0)
+
+
+# ============================================================
+# 11) tensor bitwise_lshift (tl.ascend_bitwise_lshift)
+# ============================================================
+
+
+def tile_bitwise_lshift_tensor_kernel(M, N, block_M, block_N, dtype="int32"):
+    m_num = M // block_M
+    n_num = N // block_N
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),
+        S: T.Tensor((M, N), dtype),
+        B: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(m_num * n_num, threads=2, is_npu=True) as (cid):
+            bx = cid // n_num
+            by = cid % n_num
+            a_ub = T.alloc_shared((block_M, block_N), dtype)
+            s_ub = T.alloc_shared((block_M, block_N), dtype)
+            b_ub = T.alloc_shared((block_M, block_N), dtype)
+            T.copy(A[bx * block_M, by * block_N], a_ub)
+            T.copy(S[bx * block_M, by * block_N], s_ub)
+            T.tile.bitwise_lshift(b_ub, a_ub, s_ub)
+            T.copy(b_ub, B[bx * block_M, by * block_N])
+
+    return main
+
+
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_tile_bitwise_lshift_tensor(setup_random_seed, target):
+    M, N, block_M, block_N = 128, 64, 64, 64
+    func = tilelang.compile(
+        tile_bitwise_lshift_tensor_kernel(M, N, block_M, block_N), out_idx=[2], pass_configs=pass_configs, target=target
+    )
+    if target == "ascendc":
+        src = func.get_kernel_source()
+        half = block_M * block_N // 2
+        assert f"GetWithOffset<int>({half}," in src
+        m = re.search(r"tl::ascend::tile_bitwise_lshift_tensor<int>\([^;]*\);", src)
+        assert m is not None, "tile_bitwise_lshift_tensor call not found in generated source"
+        assert f", {block_M // 2}, {block_N}," in m.group(0), m.group(0)
+    a = torch.randint(-1000, 1000, (M, N), dtype=torch.int32).npu()
+    s = torch.randint(0, 16, (M, N), dtype=torch.int32).npu()
+    torch.npu.synchronize()
+    out = func(a, s)
+    torch.npu.synchronize()
+    ref = torch.bitwise_left_shift(a.cpu(), s.cpu())
+    torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+
+
+# ============================================================
+# 12) select tile op (tensor & scalar modes + skip-set)
+# ============================================================
+
+
+def _bit_pack_mask_cpu(mask_bool: torch.Tensor) -> torch.Tensor:
+    last = mask_bool.shape[-1]
+    leading = mask_bool.shape[:-1]
+    reshaped = mask_bool.reshape(-1, last // 8, 8)
+    packed = torch.zeros(reshaped.shape[:2], dtype=torch.uint8)
+    for i in range(8):
+        packed |= reshaped[:, :, i].to(torch.uint8) << i
+    return packed.reshape(*leading, last // 8)
+
+
+def tile_select_tensor_kernel(M, N, block_M, block_N, dtype="float16"):
+    m_num = M // block_M
+    n_num = N // block_N
+    mask_n = N // 8
+    block_mask_n = block_N // 8
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),
+        B: T.Tensor((M, N), dtype),
+        Mask: T.Tensor((M, mask_n), "uint8"),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(m_num * n_num, threads=2, is_npu=True) as (cid):
+            bx = cid // n_num
+            by = cid % n_num
+            a_ub = T.alloc_shared((block_M, block_N), dtype)
+            b_ub = T.alloc_shared((block_M, block_N), dtype)
+            mask_ub = T.alloc_shared((block_M, block_mask_n), "uint8")
+            c_ub = T.alloc_shared((block_M, block_N), dtype)
+            T.copy(A[bx * block_M, by * block_N], a_ub)
+            T.copy(B[bx * block_M, by * block_N], b_ub)
+            T.copy(Mask[bx * block_M, by * block_mask_n], mask_ub)
+            T.tile.select(c_ub, mask_ub, a_ub, b_ub, "VSEL_TENSOR_TENSOR_MODE")
+            T.copy(c_ub, C[bx * block_M, by * block_N])
+
+    return main
+
+
+def tile_select_scalar_kernel(M, N, block_M, block_N, dtype="float16"):
+    m_num = M // block_M
+    n_num = N // block_N
+    mask_n = N // 8
+    block_mask_n = block_N // 8
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), dtype),
+        Mask: T.Tensor((M, mask_n), "uint8"),
+        C: T.Tensor((M, N), dtype),
+    ):
+        with T.Kernel(m_num * n_num, threads=2, is_npu=True) as (cid):
+            bx = cid // n_num
+            by = cid % n_num
+            a_ub = T.alloc_shared((block_M, block_N), dtype)
+            mask_ub = T.alloc_shared((block_M, block_mask_n), "uint8")
+            c_ub = T.alloc_shared((block_M, block_N), dtype)
+            T.copy(A[bx * block_M, by * block_N], a_ub)
+            T.copy(Mask[bx * block_M, by * block_mask_n], mask_ub)
+            T.tile.select(c_ub, mask_ub, a_ub, 1.0, "VSEL_TENSOR_SCALAR_MODE")
+            T.copy(c_ub, C[bx * block_M, by * block_N])
+
+    return main
+
+
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_tile_select_tensor_and_scalar(setup_random_seed, target):
+    M, N, block_M, block_N = 128, 256, 64, 256
+    half = block_M * block_N // 2
+    a = torch.randn(M, N, dtype=torch.float16).npu()
+    b = torch.randn(M, N, dtype=torch.float16).npu()
+    mask_bool = torch.randint(0, 2, (M, N)).bool()
+    mask_packed = _bit_pack_mask_cpu(mask_bool).npu()
+
+    fn_tensor = tilelang.compile(tile_select_tensor_kernel(M, N, block_M, block_N), out_idx=[3], pass_configs=pass_configs, target=target)
+    if target == "ascendc":
+        src = fn_tensor.get_kernel_source()
+        assert f"GetWithOffset<half>({half}," in src
+        m = re.search(r"AscendC::Select[^(]*\([^;]*\);", src)
+        assert m is not None, "Select call not found in generated source"
+        assert m.group(0).endswith(f", {half});"), m.group(0)
+    torch.npu.synchronize()
+    out_tensor = fn_tensor(a, b, mask_packed)
+    torch.npu.synchronize()
+    ref_tensor = torch.where(mask_bool.npu(), a, b)
+    torch.testing.assert_close(out_tensor, ref_tensor, rtol=1e-3, atol=1e-3)
+
+    fn_scalar = tilelang.compile(tile_select_scalar_kernel(M, N, block_M, block_N), out_idx=[2], pass_configs=pass_configs, target=target)
+    if target == "ascendc":
+        src = fn_scalar.get_kernel_source()
+        assert f"GetWithOffset<half>({half}," in src
+        m = re.search(r"AscendC::Select[^(]*\([^;]*\);", src)
+        assert m is not None, "Select scalar call not found in generated source"
+        assert m.group(0).endswith(f", {half});"), m.group(0)
+    torch.npu.synchronize()
+    out_scalar = fn_scalar(a, mask_packed)
+    torch.npu.synchronize()
+    ref_scalar = torch.where(mask_bool.npu(), a, torch.ones_like(a))
+    torch.testing.assert_close(out_scalar, ref_scalar, rtol=1e-3, atol=1e-3)
+
+
+def skip_set_select_kernel(B, SKV, G, D, BI, dtype="float16"):
+    block_num = B * 4
+    mask_d = D // 8
+
+    @T.prim_func
+    def main(
+        KV: T.Tensor((B, SKV, G, D), dtype),
+        IDX: T.Tensor((B, 4, G, BI), "int32"),
+        Mask: T.Tensor((2, mask_d), "uint8"),
+        ws: T.Tensor((block_num, BI, D), dtype),
+    ):
+        with T.Kernel(block_num, threads=2, is_npu=True) as (cid):
+            b_i = cid // 4
+            s_i = cid % 4
+            g_i = 0
+            idx_ub = T.alloc_shared((BI,), "int32")
+            kv_ub = T.alloc_shared((D,), dtype)
+            mask_ub = T.alloc_shared((2, mask_d), "uint8")
+            T.copy(IDX[b_i, s_i, g_i, 0:BI], idx_ub)
+            T.copy(Mask[0:2, 0:mask_d], mask_ub)
+            for bi_i in range(BI):
+                T.copy(KV[b_i, idx_ub[bi_i], g_i, :D], kv_ub)
+                T.tile.select(kv_ub, mask_ub, kv_ub, 0.0, "VSEL_TENSOR_SCALAR_MODE")
+                T.copy(kv_ub, ws[cid, bi_i, :])
+
+    return main
+
+
+@pytest.mark.parametrize("target", ["ascendc"])
+def test_vid_reduction_skip_set_select(setup_random_seed, target):
+    B, SKV, G, D, BI = 2, 8, 1, 256, 4
+    func = tilelang.compile(skip_set_select_kernel(B, SKV, G, D, BI), out_idx=[3], pass_configs=pass_configs, target=target)
+    src = func.get_kernel_source()
+    assert f"GetWithOffset<half>({D}," in src
+    m = re.search(r"AscendC::Select[^(]*\([^;]*\);", src)
+    assert m is not None, "Select call not found in generated source"
+    assert m.group(0).endswith(f", {D});"), m.group(0)
+    KV = torch.randn(B, SKV, G, D, dtype=torch.float16).npu()
+    IDX = torch.randint(0, SKV, (B, 4, G, BI), dtype=torch.int32).npu()
+    mask_bool = torch.randint(0, 2, (1, D)).bool()
+    mask_packed = _bit_pack_mask_cpu(mask_bool).repeat(2, 1).npu()
+    torch.npu.synchronize()
+    out = func(KV, IDX, mask_packed)
+    torch.npu.synchronize()
+    kvf = KV.cpu()
+    idxf = IDX.cpu()
+    block_num = B * 4
+    ref = torch.empty(block_num, BI, D, dtype=torch.float16)
+    for c in range(block_num):
+        for j in range(BI):
+            row = kvf[c // 4, idxf[c // 4, c % 4, 0, j], 0, :]
+            ref[c, j] = torch.where(mask_bool[0], row, torch.zeros_like(row))
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-3, atol=1e-3)
+
+
+# ============================================================
+# 13) createvecindex & arith_progression (count halved + firstValue shifted)
+# ============================================================
+
+
+def tile_createvecindex_kernel(M, N, block_M, block_N, first_value=5, dtype="int32"):
+    m_num = M // block_M
+    n_num = N // block_N
+
+    @T.prim_func
+    def main(C: T.Tensor((M, N), dtype)):
+        with T.Kernel(m_num * n_num, threads=2, is_npu=True) as (cid):
+            bx = cid // n_num
+            by = cid % n_num
+            c_ub = T.alloc_shared((block_M, block_N), dtype)
+            T.tile.createvecindex(c_ub, first_value)
+            T.copy(c_ub, C[bx * block_M, by * block_N])
+
+    return main
+
+
+@pytest.mark.parametrize("target", ["ascendc", pytest.param("pto", marks=pytest.mark.low_priority)])
+def test_vid_reduction_tile_createvecindex(setup_random_seed, target):
+    M, N, block_M, block_N, first_value = 128, 64, 64, 64, 5
+    func = tilelang.compile(
+        tile_createvecindex_kernel(M, N, block_M, block_N, first_value), out_idx=[0], pass_configs=pass_configs, target=target
+    )
+    if target == "ascendc":
+        src = func.get_kernel_source()
+        half = block_M * block_N // 2
+        assert f"GetWithOffset<int>({half}," in src
+        m = re.search(r"AscendC::CreateVecIndex<[^>]+>\([^;]*\);", src)
+        assert m is not None, "CreateVecIndex call not found in generated source"
+        assert m.group(0).endswith(f", {half});"), m.group(0)
+    torch.npu.synchronize()
+    out = func()
+    torch.npu.synchronize()
+    tile_ref = (first_value + torch.arange(block_M * block_N, dtype=torch.int32)).reshape(block_M, block_N)
+    ref = tile_ref.repeat(M // block_M, N // block_N)
+    torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+
+
+def tile_arith_progression_kernel(M, N, block_M, block_N, first_value=1.5, diff_value=0.5, dtype="float32"):
+    m_num = M // block_M
+    n_num = N // block_N
+
+    @T.prim_func
+    def main(C: T.Tensor((M, N), dtype)):
+        with T.Kernel(m_num * n_num, threads=2, is_npu=True) as (cid):
+            bx = cid // n_num
+            by = cid % n_num
+            c_ub = T.alloc_shared((block_M, block_N), dtype)
+            T.tile.arith_progression(c_ub, first_value, diff_value)
+            T.copy(c_ub, C[bx * block_M, by * block_N])
+
+    return main
+
+
+# PTO is not parametrized here: PTO arith_progression ignores diff_value/count
+# independently of AscendVidReduction.
+@pytest.mark.parametrize("target", ["ascendc"])
+def test_vid_reduction_tile_arith_progression(setup_random_seed, target):
+    M, N, block_M, block_N = 128, 64, 64, 64
+    first_value, diff_value = 1.5, 0.5
+    func = tilelang.compile(
+        tile_arith_progression_kernel(M, N, block_M, block_N, first_value, diff_value),
+        out_idx=[0],
+        pass_configs=pass_configs,
+        target=target,
+    )
+    src = func.get_kernel_source()
+    half = block_M * block_N // 2
+    assert f"GetWithOffset<float>({half}," in src
+    m = re.search(r"tl::ascend::ArithProgression<[^>]+>\([^;]*\);", src)
+    assert m is not None, "ArithProgression call not found in generated source"
+    assert m.group(0).endswith(f", {half});"), m.group(0)
+    torch.npu.synchronize()
+    out = func()
+    torch.npu.synchronize()
+    tile_ref = (first_value + diff_value * torch.arange(block_M * block_N, dtype=torch.float32)).reshape(block_M, block_N)
+    ref = tile_ref.repeat(M // block_M, N // block_N)
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":

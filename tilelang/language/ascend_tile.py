@@ -888,7 +888,7 @@ def select(
     size_0 = math.prod(src0_extent)
 
     if isinstance(src1, BufferLoad):
-        assert selMode in ["VSEL_CMPMASK_SPR", "VSEL_TENSOR_TENSOR_MODE"], "selMode must be VSEL_CMPMASK_SPR or VSEL_TENSOR_TENSOR_MODE"
+        assert selMode == "VSEL_TENSOR_SCALAR_MODE", "selMode must be VSEL_TENSOR_SCALAR_MODE"
 
         src1_type = 0
         buffer_1 = src1.buffer

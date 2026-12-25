@@ -1480,21 +1480,29 @@ void CodeGenTileLangAscend::SelectCodegen(const CallNode *op,
   // For para3:src1_type
   int src1_type = std::stoi(PrintExpr(op->args[3]));
   if (src1_type == 0) {
-    if (op->args[4].as<CallNode>()) {
-      auto var_name4 = PrintBufferOffset(op->args[4].as<CallNode>(), false);
-      this->PrintIndent();
-      this->stream << "AscendC::PipeBarrier<PIPE_ALL>();\n";
-      this->PrintIndent();
-      this->stream << "auto " << var_name4 << "_scalar = " << var_name4
-                   << ".GetValue(" << PrintExpr(op->args[4]) << ");\n";
-      var_names.push_back(var_name4 + "_scalar");
-    }
+    std::string src0_dtype =
+        getType(GetAccessPtrDtype(op->args[2].as<CallNode>()));
+    std::string mask_dtype =
+        getType(GetAccessPtrDtype(op->args[1].as<CallNode>()));
+    op_name_temp += "<" + src0_dtype + ", " + mask_dtype + ">";
 
-    auto var_name5 = Downcast<StringImm>(op->args[5])->value;
-    var_names.push_back("AscendC::SELMODE::" + var_name5);
+    const CallNode *src1_access = op->args[4].as<CallNode>();
+    ICHECK(src1_access != nullptr)
+        << "SelectCodegen: src1_type == 0 expects tvm_access_ptr at args[4]";
+    auto var_name4 = PrintBufferOffset(src1_access, false);
+    std::string scalar_name = name_supply_->FreshName("select_scalar");
+    this->PrintIndent();
+    this->stream << "AscendC::PipeBarrier<PIPE_ALL>();\n";
+    this->PrintIndent();
+    this->stream << "auto " << scalar_name << " = " << var_name4 << ".GetValue("
+                 << PrintScalarBufferIndex(src1_access, op->args[5]) << ");\n";
+    var_names.push_back("static_cast<" + src0_dtype + ">(" + scalar_name + ")");
 
-    auto var_name6 = PrintExpr(op->args[6]);
-    var_names.push_back(var_name6);
+    auto var_name6 = Downcast<StringImm>(op->args[6])->value;
+    var_names.push_back("AscendC::SELMODE::" + var_name6);
+
+    auto var_name7 = PrintExpr(op->args[7]);
+    var_names.push_back(var_name7);
   } else if (src1_type == 1) {
     auto src0_dtype = Downcast<StringImm>(op->args[7])->value;
     auto mask_dtype = Downcast<StringImm>(op->args[8])->value;
@@ -1520,6 +1528,7 @@ void CodeGenTileLangAscend::SelectCodegen(const CallNode *op,
     var_names.push_back(var_name6);
   }
 
+  this->PrintIndent();
   this->stream << op_name_temp << "(";
   for (int i = 0; i < var_names.size(); i++) {
     this->stream << var_names[i];
