@@ -27,6 +27,9 @@ Implementation notes:
 - The dbeta [B,S,H] scatter stages through a GM scratch with an explicit
   MTE3->MTE2 flag sync.
 - Loop-carried reduce uses clear=True + T.tile.add accumulation.
+- beta is transposed host-side to [B,H,S] once per call, so each kernel reads
+  only its own head's beta as a contiguous [BS] span; the UB footprint is
+  independent of H.
 - out_idx uses absolute indices (auto-injected GM workspace params append
   to the kernel signature and shift negative indices).
 - Host wrappers keep no internal torch.npu.synchronize (the benchmark
@@ -80,7 +83,7 @@ def wy_bwd_k1_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
     @T.prim_func
     def main(
         K: T.Tensor((B, S, H, DK), "float32"),  # type: ignore
-        BetaFlat: T.Tensor((B, S * H), "float32"),  # type: ignore
+        BetaT: T.Tensor((B, H, S), "float32"),  # type: ignore
         G: T.Tensor((B, S, H, DK), "float32"),  # type: ignore
         dw: T.Tensor((B, S, H, DK), "float32"),  # type: ignore
         dA_part: T.Tensor((B, S, H, BS), "float32"),  # type: ignore
@@ -92,9 +95,6 @@ def wy_bwd_k1_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDK], "float32")
             k_ub = T.alloc_shared([BS, bDK], "float32")
@@ -106,10 +106,7 @@ def wy_bwd_k1_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             kbg_l1 = T.alloc_shared([BS, bDK], "float32")
             dAp_frag = T.alloc_fragment([BS, BS], "float32")
 
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaT[bb, bh, s0 : s0 + BS], bt)
 
             for i_k in T.Pipelined(DK // bDK, num_stages=2):
                 T.copy(
@@ -168,7 +165,7 @@ def wy_bwd_k2_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
     @T.prim_func
     def main(
         K: T.Tensor((B, S, H, DK), "float32"),  # type: ignore
-        BetaFlat: T.Tensor((B, S * H), "float32"),  # type: ignore
+        BetaT: T.Tensor((B, H, S), "float32"),  # type: ignore
         G: T.Tensor((B, S, H, DK), "float32"),  # type: ignore
         A: T.Tensor((B, S, H, BS), "float32"),  # type: ignore
         dw: T.Tensor((B, S, H, DK), "float32"),  # type: ignore
@@ -185,9 +182,6 @@ def wy_bwd_k2_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDK], "float32")
             k_ub = T.alloc_shared([BS, bDK], "float32")
@@ -208,10 +202,7 @@ def wy_bwd_k2_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             dw_l1 = T.alloc_shared([BS, bDK], "float32")
             x_frag = T.alloc_fragment([BS, bDK], "float32")
 
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaT[bb, bh, s0 : s0 + BS], bt)
             T.tile.fill(acc, 0.0)
 
             for i_k in T.Pipelined(DK // bDK, num_stages=2):
@@ -306,7 +297,7 @@ def wy_bwd_v1_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
     @T.prim_func
     def main(
         V: T.Tensor((B, S, H, DV), "float32"),  # type: ignore
-        BetaFlat: T.Tensor((B, S * H), "float32"),  # type: ignore
+        BetaT: T.Tensor((B, H, S), "float32"),  # type: ignore
         du: T.Tensor((B, S, H, DV), "float32"),  # type: ignore
         Msk: T.Tensor((BS, BS), "float32"),  # type: ignore
         dA_part: T.Tensor((B, S, H, BS), "float32"),  # type: ignore
@@ -319,9 +310,6 @@ def wy_bwd_v1_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDV], "float32")
             msk_ub = T.alloc_shared([BS, BS], "float32")
@@ -334,10 +322,7 @@ def wy_bwd_v1_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             dAv_ub = T.alloc_shared([BS, BS], "float32")
             dA_sum_ub = T.alloc_shared([BS, BS], "float32")
 
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaT[bb, bh, s0 : s0 + BS], bt)
             T.copy(Msk[0:BS, 0:BS], msk_ub)
 
             for i_v in T.Pipelined(DV // bDV, num_stages=2):
@@ -402,7 +387,7 @@ def wy_bwd_v2_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
     @T.prim_func
     def main(
         V: T.Tensor((B, S, H, DV), "float32"),  # type: ignore
-        BetaFlat: T.Tensor((B, S * H), "float32"),  # type: ignore
+        BetaT: T.Tensor((B, H, S), "float32"),  # type: ignore
         A: T.Tensor((B, S, H, BS), "float32"),  # type: ignore
         du: T.Tensor((B, S, H, DV), "float32"),  # type: ignore
         dbeta_flat: T.Tensor((GRID, BS), "float32"),  # type: ignore
@@ -416,9 +401,6 @@ def wy_bwd_v2_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDV], "float32")
             v_ub = T.alloc_shared([BS, bDV], "float32")
@@ -434,10 +416,7 @@ def wy_bwd_v2_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             y_frag = T.alloc_fragment([BS, bDV], "float32")
             dbeta2 = T.alloc_shared([BS], "float32")
 
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaT[bb, bh, s0 : s0 + BS], bt)
             # resume the dbeta accumulator from the k2-kernel
             T.copy(dbeta_flat[cid, 0:BS], acc)
 
@@ -661,18 +640,20 @@ def wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64):
     device = k.device
     # strict lower-triangular mask constant (cached; one-shot construction)
     msk = _get_msk(device, chunk_size)
-    beta_flat = beta.view(B, S * H)
+    # transposed [B,H,S] layout so each kernel reads only its own head's beta
+    # as a contiguous [BS] span (no [BS*H] staging tile, UB stays H-independent)
+    beta_t = beta.permute(0, 2, 1).contiguous()
 
     # six single-gemm-group kernels (multi-gemm-group loops corrupt the L0
     # staging on this toolchain)
     k1 = wy_bwd_k1_kernel(B, S, H, DK, chunk_size, _pick_block_d(DK))
-    dA_part = k1(k, beta_flat, gk, dw)
+    dA_part = k1(k, beta_t, gk, dw)
     k2 = wy_bwd_k2_kernel(B, S, H, DK, chunk_size, _pick_block_d(DK))
-    dk2, dg2, dbeta_flat = k2(k, beta_flat, gk, A, dw, dk, dg)
+    dk2, dg2, dbeta_flat = k2(k, beta_t, gk, A, dw, dk, dg)
     v1 = wy_bwd_v1_kernel(B, S, H, DV, chunk_size, _pick_block_d(DV))
-    s_out = v1(v, beta_flat, du, msk, dA_part)
+    s_out = v1(v, beta_t, du, msk, dA_part)
     v2 = wy_bwd_v2_kernel(B, S, H, DV, chunk_size, _pick_block_d(DV))
-    dv, dbeta = v2(v, beta_flat, A, du, dbeta_flat)
+    dv, dbeta = v2(v, beta_t, A, du, dbeta_flat)
     zda = wy_bwd_zda_kernel(B, S, H, chunk_size)
     dA = zda(s_out, A, msk)
     # no internal synchronize: the benchmark harness owns synchronization
