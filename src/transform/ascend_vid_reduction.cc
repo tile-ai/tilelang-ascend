@@ -23,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace tvm {
 namespace tl {
@@ -659,7 +660,8 @@ private:
         // scalar_op: size = math.prod(src0_extent), assert size_0 == size_2
         "tl.ascend_leaky_relu", "tl.ascend_axpy",
         // bitwise_shift: size = math.prod(src0_extent), assert size_0 == size_2
-        "tl.ascend_bitwise_lshifts", "tl.ascend_bitwise_rshift",
+        "tl.ascend_bitwise_lshift", "tl.ascend_bitwise_lshifts",
+        "tl.ascend_bitwise_rshift",
         // compare: dst_size = math.prod(src0_extent)
         "tl.ascend_compare", "tl.ascend_compare_scalar",
         // sin/cos: size = math.prod(src_extent), assert size_0 == size_2
@@ -702,6 +704,179 @@ private:
     }
 
     return Call(tile_call->dtype, tile_call->op, new_args, tile_call->span);
+  }
+
+  static DataType PromoteSequenceArithDType(DataType a, DataType b) {
+    if (a.is_float() || b.is_float()) {
+      int max_bits = 32;
+      if (a.is_float() && a.bits() > max_bits) {
+        max_bits = a.bits();
+      }
+      if (b.is_float() && b.bits() > max_bits) {
+        max_bits = b.bits();
+      }
+      return DataType::Float(max_bits);
+    }
+    if (a == b) {
+      return a;
+    }
+    return a.bits() >= b.bits() ? a : b;
+  }
+
+  // Modify tl.ascend_select under threads=2:
+  //   AscendC (no tmp): [dst(0), mask(1), src0(2), src1_type(3), ...]
+  //   PTO (with tmp):   [dst(0), mask(1), src0(2), tmp(3), src1_type(4), ...]
+  //   src1_type == 0: ..., buf1_ptr, offset, selMode, size_0
+  //   src1_type == 1: ..., src1_scalar, selMode, size_0, src0_dtype, mask_dtype
+  //   src1_type == 2: ..., src1_ptr, selMode, size_0
+  // Note: for src1_type == 1, size_0 is NOT args.back() (trailing dtype
+  // strings follow it), so tl.ascend_select cannot go through ModifyTileOpSize.
+  PrimExpr ModifyAscendSelect(const CallNode *op) {
+    if (op->args.size() < 7) {
+      return IRMutatorWithAnalyzer::VisitExpr_(op);
+    }
+    const size_t type_idx = op->args[3].as<IntImmNode>() != nullptr ? 3 : 4;
+    if (type_idx >= op->args.size()) {
+      return IRMutatorWithAnalyzer::VisitExpr_(op);
+    }
+    const auto *type_imm = op->args[type_idx].as<IntImmNode>();
+    if (type_imm == nullptr || type_imm->value < 0 || type_imm->value > 2) {
+      return IRMutatorWithAnalyzer::VisitExpr_(op);
+    }
+    const int64_t src1_type = type_imm->value;
+    const size_t size_idx = src1_type == 0 ? type_idx + 4 : type_idx + 3;
+    if (size_idx >= op->args.size()) {
+      return IRMutatorWithAnalyzer::VisitExpr_(op);
+    }
+
+    const PrimExpr &count = op->args[size_idx];
+    // Decide halving strictly from count-sized data buffer operands (dst, src0,
+    // and tensor src1), ignoring the PTO workspace slot (args[3] when
+    // type_idx == 4), bit-packed mask (args[1], extent = count / 8), and
+    // scalar BufferLoad source (src1_type == 0).
+    std::vector<size_t> data_arg_indices = {0, 2};
+    if (src1_type == 2) {
+      data_arg_indices.push_back(type_idx + 1);
+    }
+    bool found = false;
+    for (size_t idx : data_arg_indices) {
+      const CallNode *access = op->args[idx].as<CallNode>();
+      if (access == nullptr || !access->op.same_as(builtin::tvm_access_ptr()) ||
+          access->args.size() < 4) {
+        continue;
+      }
+      if (!analyzer_->CanProveEqual(access->args[3], count)) {
+        continue;
+      }
+      if (!IsWholeHalvedAccess(op->args[idx])) {
+        return IRMutatorWithAnalyzer::VisitExpr_(op);
+      }
+      found = true;
+    }
+    if (!found) {
+      return IRMutatorWithAnalyzer::VisitExpr_(op);
+    }
+
+    Array<PrimExpr> new_args = op->args;
+    PrimExpr simplified = analyzer_->Simplify(count);
+    if (const IntImmNode *int_imm = simplified.as<IntImmNode>()) {
+      int64_t new_value = int_imm->value / threads_cnt_;
+      if (new_value < 1) {
+        new_value = 1;
+      }
+      new_args.Set(size_idx, IntImm(count.dtype(), new_value));
+    } else {
+      new_args.Set(size_idx, VisitExpr(indexdiv(count, threads_cnt_)));
+    }
+    for (size_t i = 0; i < new_args.size(); ++i) {
+      if (i != size_idx) {
+        new_args.Set(i, VisitExpr(new_args[i]));
+      }
+    }
+    return Call(op->dtype, op->op, new_args, op->span);
+  }
+
+  // Modify tl.ascend_createvecindex / tl.ascend_arith_progression:
+  //   createvecindex:    [template(0), dst(1), firstValue(2), calCount(3)]
+  //   arith_progression: [template(0), dst(1), first(2), diff(3), count(4)]
+  // When dst is a whole-halved UB buffer and count equals its original extent,
+  // halve count and shift firstValue by vid * half_count (* diffValue) so AIV 1
+  // continues the sequence instead of repeating AIV 0's values or overrunning
+  // the halved UB allocation.
+  PrimExpr ModifyAscendSequenceOp(const CallNode *op, bool has_diff) {
+    const size_t count_idx = has_diff ? 4 : 3;
+    if (op->args.size() <= count_idx || !vid_.defined()) {
+      return IRMutatorWithAnalyzer::VisitExpr_(op);
+    }
+    const CallNode *dst_access = op->args[1].as<CallNode>();
+    if (dst_access == nullptr ||
+        !dst_access->op.same_as(builtin::tvm_access_ptr()) ||
+        dst_access->args.size() < 4) {
+      return IRMutatorWithAnalyzer::VisitExpr_(op);
+    }
+    const PrimExpr &count = op->args[count_idx];
+    if (!analyzer_->CanProveEqual(dst_access->args[3], count) ||
+        !IsWholeHalvedAccess(op->args[1])) {
+      return IRMutatorWithAnalyzer::VisitExpr_(op);
+    }
+
+    PrimExpr simplified_count = analyzer_->Simplify(count);
+    PrimExpr half_count;
+    if (const IntImmNode *int_imm = simplified_count.as<IntImmNode>()) {
+      int64_t new_value = int_imm->value / threads_cnt_;
+      if (new_value < 1) {
+        new_value = 1;
+      }
+      half_count = IntImm(count.dtype(), new_value);
+    } else {
+      half_count = VisitExpr(indexdiv(count, threads_cnt_));
+    }
+
+    PrimExpr first_value = VisitExpr(op->args[2]);
+    PrimExpr step_count =
+        vid_ * (half_count.dtype() == vid_.dtype()
+                    ? half_count
+                    : Cast(vid_.dtype(), half_count));
+    PrimExpr shifted_first;
+    PrimExpr diff_value;
+    if (has_diff) {
+      diff_value = VisitExpr(op->args[3]);
+      DataType arith_dtype =
+          PromoteSequenceArithDType(first_value.dtype(), diff_value.dtype());
+      PrimExpr cast_steps = step_count.dtype() == arith_dtype
+                                ? step_count
+                                : Cast(arith_dtype, step_count);
+      PrimExpr cast_diff = diff_value.dtype() == arith_dtype
+                               ? diff_value
+                               : Cast(arith_dtype, diff_value);
+      PrimExpr cast_first = first_value.dtype() == arith_dtype
+                                ? first_value
+                                : Cast(arith_dtype, first_value);
+      shifted_first = analyzer_->Simplify(cast_first + cast_steps * cast_diff);
+    } else {
+      DataType arith_dtype =
+          PromoteSequenceArithDType(first_value.dtype(), first_value.dtype());
+      PrimExpr cast_steps = step_count.dtype() == arith_dtype
+                                ? step_count
+                                : Cast(arith_dtype, step_count);
+      PrimExpr cast_first = first_value.dtype() == arith_dtype
+                                ? first_value
+                                : Cast(arith_dtype, first_value);
+      shifted_first = analyzer_->Simplify(cast_first + cast_steps);
+    }
+
+    Array<PrimExpr> new_args = op->args;
+    new_args.Set(0, VisitExpr(new_args[0]));
+    new_args.Set(1, VisitExpr(new_args[1]));
+    new_args.Set(2, shifted_first);
+    if (has_diff) {
+      new_args.Set(3, diff_value);
+    }
+    new_args.Set(count_idx, half_count);
+    for (size_t i = count_idx + 1; i < new_args.size(); ++i) {
+      new_args.Set(i, VisitExpr(new_args[i]));
+    }
+    return Call(op->dtype, op->op, new_args, op->span);
   }
 
   BufferLoad ExtractBufferLoadFromRegion(const Call &region_call) const {
@@ -890,6 +1065,18 @@ private:
 
     if (IsTileOp(op_name)) {
       return ModifyTileOpSize(op);
+    }
+
+    if (op_name == "tl.ascend_select") {
+      return ModifyAscendSelect(op);
+    }
+
+    if (op_name == "tl.ascend_createvecindex") {
+      return ModifyAscendSequenceOp(op, /*has_diff=*/false);
+    }
+
+    if (op_name == "tl.ascend_arith_progression") {
+      return ModifyAscendSequenceOp(op, /*has_diff=*/true);
     }
 
     // Handle tl.ascend_reduce: modify M dimension if buffer is vid-reduced

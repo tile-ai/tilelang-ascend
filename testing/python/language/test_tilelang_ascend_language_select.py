@@ -442,6 +442,66 @@ def test_select_cmpmask_op(dtype, target):
     run_test_mod3(dtype, target)
 
 
+def select_kernel_buffer_load_scalar(N, dtype="float32"):
+    mask_width = N // 8
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((N,), dtype),  # type: ignore
+        S: T.Tensor((2, 8), dtype),  # type: ignore
+        Mask: T.Tensor((mask_width,), "uint8"),  # type: ignore
+        C: T.Tensor((N,), dtype),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (cid, vid):
+            a_ub = T.alloc_ub((N,), dtype)
+            s_ub = T.alloc_ub((2, 8), dtype)
+            c_ub = T.alloc_ub((N,), dtype)
+            mask_ub = T.alloc_ub((mask_width,), "uint8")
+
+            with T.Scope("V"):
+                T.copy(A, a_ub)
+                T.copy(S, s_ub)
+                T.copy(Mask, mask_ub)
+                T.barrier_all()
+                T.tile.select(c_ub, mask_ub, a_ub, s_ub[1, 3], "VSEL_TENSOR_SCALAR_MODE")
+                T.barrier_all()
+                T.copy(c_ub, C)
+
+    return main
+
+
+# PTO SelectCodegen does not support src1_type == 0 (BufferLoad scalar).
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+    ],
+)
+@pytest.mark.parametrize("target", ["ascendc"])
+def test_select_buffer_load_scalar_op(dtype, target):
+    device = "npu"
+    torch.manual_seed(0)
+    tilelang.cache.clear_cache()
+
+    N = 256
+    func_def = select_kernel_buffer_load_scalar(N, dtype=dtype)
+    func = tilelang.compile(func_def, out_idx=[-1], pass_configs=PASS_CONFIGS, target=target)
+
+    tdtype = TORCH_DTYPE[dtype]
+    a = torch.randn(N).to(device).to(tdtype)
+    s = torch.arange(16, dtype=torch.float32).reshape(2, 8).to(device).to(tdtype)
+    raw_mask_bool_cpu = torch.randint(0, 2, (N,)).bool()
+    mask_packed = bit_pack_mask_cpu(raw_mask_bool_cpu).to(device)
+
+    torch.npu.synchronize()
+    c = func(a, s, mask_packed)
+    torch.npu.synchronize()
+
+    ref_c = torch.where(raw_mask_bool_cpu.to(device), a, s[1, 3].expand_as(a))
+    torch.testing.assert_close(c, ref_c, rtol=RTOL[dtype], atol=ATOL[dtype])
+
+
 # -----------------------------------------------------------------------------
 # Standalone command-line entry point
 # -----------------------------------------------------------------------------

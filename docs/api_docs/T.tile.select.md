@@ -64,7 +64,7 @@ selMode 决定 selMask 的解释方式，共 3 种模式：
 **src1 类型与 selMode 对应关系**：
 - src1 为 `PrimExpr` / `float`（标量）→ 必须使用 `"VSEL_TENSOR_SCALAR_MODE"`
 - src1 为 `Buffer` / `BufferRegion`（张量）→ 必须使用 `"VSEL_CMPMASK_SPR"` 或 `"VSEL_TENSOR_TENSOR_MODE"`
-- src1 为 `BufferLoad`（单元素访问）→ 必须使用 `"VSEL_CMPMASK_SPR"` 或 `"VSEL_TENSOR_TENSOR_MODE"`
+- src1 为 `BufferLoad`（单元素访问）→ 必须使用 `"VSEL_TENSOR_SCALAR_MODE"`
 
 ### 2.4 约束条件
 
