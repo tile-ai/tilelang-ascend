@@ -42,7 +42,9 @@ UB_BUDGET = 192 * 1024
 UB_SAFETY_MARGIN = 8 * 1024
 PASS2_REUSE_FACTOR = 0.5
 DEFAULT_ROWS = 2
-
+# Every row of a multi-row UB tile must start on a 32-byte boundary, so a multi-row tile's
+# column width is a multiple of 32; the columns beyond H are padded inside the tile.
+MULTIROW_TILE_ALIGN = 32
 PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: False,
     tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: True,
@@ -110,14 +112,24 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
                         T.wait_flag("mte2", "v", 5)
                         T.tile.broadcast(as_tile, as_ub, axis=1)
 
-                    if n_full == 1 and not has_partial:
-                        T.copy(x[row_start : row_start + ROWS, 0:block_H], a_raw[0, :, :])
-                        T.copy(x[row_start : row_start + ROWS, H_orig : H_orig + block_H], b_raw[0, :, :])
-                        if has_ws:
-                            T.copy(weight_scale[0, 0:block_H], wsa_ub[0, 0, :])
-                            T.copy(weight_scale[0, H_orig : H_orig + block_H], wsb_ub[0, 0, :])
-                        if has_qs:
-                            T.copy(quant_scale[0, 0:block_H], qs_ub[0, 0, :])
+                    if n_total == 1:
+                        if has_partial:
+                            # One padded tile: load the valid columns, zero-fill the rest.
+                            T.copy(x[row_start : row_start + ROWS, 0:H_orig], a_raw[0, :, :], pad_value=0)
+                            T.copy(x[row_start : row_start + ROWS, H_orig:TwoH_orig], b_raw[0, :, :], pad_value=0)
+                            if has_ws:
+                                T.copy(weight_scale[0, 0:H_orig], wsa_ub[0, 0, :], pad_value=0)
+                                T.copy(weight_scale[0, H_orig:TwoH_orig], wsb_ub[0, 0, :], pad_value=0)
+                            if has_qs:
+                                T.copy(quant_scale[0, 0:H_orig], qs_ub[0, 0, :], pad_value=0)
+                        else:
+                            T.copy(x[row_start : row_start + ROWS, 0:block_H], a_raw[0, :, :])
+                            T.copy(x[row_start : row_start + ROWS, H_orig : H_orig + block_H], b_raw[0, :, :])
+                            if has_ws:
+                                T.copy(weight_scale[0, 0:block_H], wsa_ub[0, 0, :])
+                                T.copy(weight_scale[0, H_orig : H_orig + block_H], wsb_ub[0, 0, :])
+                            if has_qs:
+                                T.copy(quant_scale[0, 0:block_H], qs_ub[0, 0, :])
                         T.set_flag("mte2", "v", 0)
                         T.wait_flag("mte2", "v", 0)
                         T.tile.cast(a_ub, a_raw[0, :, :], "CAST_NONE", tile_elems)
@@ -280,7 +292,8 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
                                 T.tile.mul(swiglu_ub[0, :, :], swiglu_ub[0, :, :], qs_tile)
                             T.set_flag("v", "mte3", 0)
                             T.wait_flag("v", "mte3", 0)
-                            T.copy(swiglu_ub[0, :, :partial], swiglu_ws[row_start : row_start + ROWS, pa_off:H_orig])
+                            # Full-tile GM region; the compiler clips it to the valid columns.
+                            T.copy(swiglu_ub[0, :, :], swiglu_ws[row_start : row_start + ROWS, pa_off : pa_off + block_H])
                             T.tile.abs(abs_ub, swiglu_ub[0, :, :])
                             T.reduce_max(abs_ub, running_max, dim=-1, clear=False)
 
@@ -307,7 +320,7 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
 
                             T.wait_flag("mte3", "mte2", nxt)
                             if has_partial and (j == n_total - 2):
-                                T.copy(swiglu_ws[row_start : row_start + ROWS, ca_n:H_orig], swiglu_ub[nxt, :, :partial])
+                                T.copy(swiglu_ws[row_start : row_start + ROWS, ca_n : ca_n + block_H], swiglu_ub[nxt, :, :], pad_value=0)
                             else:
                                 T.copy(swiglu_ws[row_start : row_start + ROWS, ca_n : ca_n + block_H], swiglu_ub[nxt, :, :])
                             T.set_flag("mte2", "v", nxt)
@@ -331,10 +344,7 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
                         T.tile.cast(y_ub[last, :, :], q_fp16_ub, "CAST_RINT", tile_elems)
                         T.set_flag("v", "mte3", last)
                         T.wait_flag("v", "mte3", last)
-                        if has_partial:
-                            T.copy(y_ub[last, :, :partial], y[row_start : row_start + ROWS, ca_l:H_orig])
-                        else:
-                            T.copy(y_ub[last, :, :], y[row_start : row_start + ROWS, ca_l : ca_l + block_H])
+                        T.copy(y_ub[last, :, :], y[row_start : row_start + ROWS, ca_l : ca_l + block_H])
                         T.set_flag("mte3", "mte2", last)
 
                         T.wait_flag("mte3", "mte2", 0)
@@ -385,9 +395,16 @@ def _find_max_tile(total_dim, rows, n_cal_p1, n_input, n_1d_cal, n_cal_p2, n_fp1
         return max(16, ((total_dim + 15) // 16) * 16)
 
     align = 256 if total_dim >= 256 else 16
+    if rows > 1:
+        # A multi-row tile needs a 32-byte aligned row, so its width is a multiple of 32.
+        align = 256 if total_dim >= 256 else MULTIROW_TILE_ALIGN
     max_tile = (effective_budget // per_unit // align) * align
     max_tile = min(max_tile, ((total_dim + align - 1) // align) * align)
-    max_tile = min(max_tile, total_dim)
+    if rows == 1:
+        max_tile = min(max_tile, total_dim)
+    else:
+        # Keep one tile that is wider than H: the extra columns are padded inside the tile.
+        max_tile = max(max_tile, align)
 
     for t in range(max_tile, 0, -align):
         if total_dim % t == 0:

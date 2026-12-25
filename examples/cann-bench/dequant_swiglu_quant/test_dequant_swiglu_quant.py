@@ -227,21 +227,32 @@ L1_CASES = [
     (18, 32768, 128, torch.int32, True, False, False),  # very large M
     (19, 4001, 1024, torch.int32, True, True, True),
     (20, 16384, 256, torch.int32, True, False, False),
+    # Unaligned H with an M that keeps the multi-row path (per review): one padded tile. The
+    # official unaligned-H cases all have an odd M and take the single-row path instead.
+    ("unaligned_h_fp16", 512, 33, torch.float16, False, False, True),  # x = [512, 66]
+    ("unaligned_h_int32_qs", 512, 33, torch.int32, True, True, False),
+    ("unaligned_h_int32_partial", 512, 4097, torch.int32, True, True, False),  # full blocks + 1-column tail
+    ("tiny_h_fp16", 512, 5, torch.float16, False, False, False),
+    ("half_row_unaligned_h_fp16", 512, 24, torch.float16, False, False, True),  # H % 16 == 8
+    ("half_row_unaligned_h_bf16_qs", 512, 40, torch.bfloat16, False, True, False),
+    # Smallest padded tiles (block_H = 32).
+    ("min_padded_h_fp16", 512, 16, torch.float16, False, False, True),
+    ("min_padded_h_int32", 512, 8, torch.int32, True, False, True),
 ]
 
 # Coverage manifest (dimension -> number of L1/L2/Boundary cases covering it).
 COVERAGE_CATEGORY = "Vector"
 COVERAGE_MANIFEST = {
-    "D-DTYPE-fp16": 3,
-    "D-DTYPE-bf16": 4,
-    "D-DTYPE-int32": 11,
-    "D-SHAPE-ALIGNED": 13,
-    "D-SHAPE-UNALIGNED": 5,
-    "D-SHAPE-PRIME": 3,
-    "D-SHAPE-EDGE": 3,
-    "D-PARAM-activate_left": 18,
-    "D-PARAM-quant_scale": 8,
-    "D-PARAM-weight_scale": 11,
+    "D-DTYPE-fp16": 7,
+    "D-DTYPE-bf16": 5,
+    "D-DTYPE-int32": 14,
+    "D-SHAPE-ALIGNED": 17,
+    "D-SHAPE-UNALIGNED": 9,
+    "D-SHAPE-PRIME": 5,
+    "D-SHAPE-EDGE": 5,
+    "D-PARAM-activate_left": 22,
+    "D-PARAM-quant_scale": 11,
+    "D-PARAM-weight_scale": 14,
     "D-SPECIAL-ZERO": 1,
     "D-SPECIAL-INF": 1,
     "D-SPECIAL-NAN": 1,
