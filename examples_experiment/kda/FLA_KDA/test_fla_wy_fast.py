@@ -275,9 +275,53 @@ def test_fla_wy_fast_fwd_coverage():
     print("Test pass! fwd dtype semantics: native fp32 >= upstream precision")
 
 
+def test_fla_wy_fast_kg_extreme_gate():
+    """kg precision with large, close gates (difference-before-scale)."""
+    B, S, H, DK, DV = 1, 64, 1, 64, 32
+    k = torch.ones(B, S, H, DK).to(torch.bfloat16)
+    v = torch.zeros(B, S, H, DV).to(torch.bfloat16)
+    beta = torch.ones(B, S, H).to(torch.bfloat16)
+    gk = torch.full((B, S, H, DK), -1e7, dtype=torch.float32)
+    gk[:, -1, :, :] = -1e7 - 1
+    A = torch.eye(64, dtype=torch.bfloat16).view(1, 64, 1, 64).repeat(B, 1, H, 1)
+    w, u, kg = fla_wy_fast_fwd(k.npu(), v.npu(), beta.npu(), gk.npu(), A.npu())
+    torch.npu.synchronize()
+    gw, gu, gkg = fla_wy_fast_fwd_ref(k, v, beta, gk, A)
+    atol, rtol, max_abs_limit, required_ratio = 2**-10, 2**-6, 1e0, 0.99
+    check_output("kg", kg, gkg, atol, rtol, max_abs_limit, required_ratio)
+    # first chunk's first 63 rows: kg = k * 2^(g_n - g) = 0.5 exactly
+    err = (kg[0, :63, 0, :].float() - 0.5).abs().max().item()
+    assert err <= atol + rtol * 0.5, f"kg extreme-gate deviation too large: {err:.3e}"
+    print("Test pass! kg extreme-gate cancellation regression")
+
+
+def test_fla_wy_fast_large_heads():
+    """Per-head beta loads at large H (fwd bf16 H=2048, bwd fp32 H=1024)."""
+    B, S, H, DK, DV = 1, 64, 2048, 64, 32
+    npu_in, cpu_in = make_fwd_inputs(B, S, H, DK, DV, 64, 501)
+    w, u, kg = fla_wy_fast_fwd(*npu_in)
+    torch.npu.synchronize()
+    gw, gu, gkg = fla_wy_fast_fwd_ref(*cpu_in)
+    atol, rtol, max_abs_limit, required_ratio = 2**-10, 2**-6, 1e0, 0.99
+    check_output("w", w, gw, atol, rtol, max_abs_limit, required_ratio)
+    check_output("u", u, gu, atol, rtol, max_abs_limit, required_ratio)
+    check_output("kg", kg, gkg, atol, rtol, max_abs_limit, required_ratio)
+
+    B, S, H, DK, DV = 1, 64, 1024, 32, 32
+    npu_in, cpu_in = make_bwd_inputs(B, S, H, DK, DV, 64, 502)
+    dA, dk2, dv, dbeta, dg2 = fla_wy_fast_bwd(*npu_in)
+    torch.npu.synchronize()
+    gdA, gdk2, gdv, gdbeta, gdg2 = fla_wy_fast_bwd_ref(*cpu_in)
+    atol, rtol, max_abs_limit, required_ratio = 2**-16, 2**-10, 1e-2, 0.99
+    for name, got, ref in (("dA", dA, gdA), ("dk2", dk2, gdk2), ("dv", dv, gdv), ("dbeta", dbeta, gdbeta), ("dg2", dg2, gdg2)):
+        check_output(name, got, ref, atol, rtol, max_abs_limit, required_ratio)
+
+
 if __name__ == "__main__":
     tilelang.cache.clear_cache()
     torch.manual_seed(0)
     test_fla_wy_fast_l0_l1()
     test_fla_wy_fast_fwd_coverage()
+    test_fla_wy_fast_kg_extreme_gate()
+    test_fla_wy_fast_large_heads()
     print("Kernel Output Match!")

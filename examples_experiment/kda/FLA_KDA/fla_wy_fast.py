@@ -89,9 +89,6 @@ def fla_wy_fwd_u_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             a_bf = T.alloc_shared([BS, BS], "bfloat16")
             a_ub = T.alloc_shared([BS, BS], "float32")
             A_l1 = T.alloc_shared([BS, BS], "float32")
-            beta_tile = T.alloc_shared([BS * H], "bfloat16")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt_bf = T.alloc_shared([BS], "bfloat16")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDV], "float32")
@@ -104,10 +101,7 @@ def fla_wy_fwd_u_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
 
             T.copy(A[bb, s0 : s0 + BS, bh, :], a_bf)
             T.copy(a_bf, a_ub)
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 2, H * 2)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt_bf, beta_tile, off_u32, 0)
+            T.copy(BetaFlat[bb, bh * S + s0 : bh * S + s0 + BS], bt_bf)
             T.copy(bt_bf, bt)
 
             for i_v in T.Pipelined(DV // bDV, num_stages=2):
@@ -159,9 +153,6 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             a_bf = T.alloc_shared([BS, BS], "bfloat16")
             a_ub = T.alloc_shared([BS, BS], "float32")
             A_l1 = T.alloc_shared([BS, BS], "float32")
-            beta_tile = T.alloc_shared([BS * H], "bfloat16")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt_bf = T.alloc_shared([BS], "bfloat16")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDK], "float32")
@@ -182,10 +173,7 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
 
             T.copy(A[bb, s0 : s0 + BS, bh, :], a_bf)
             T.copy(a_bf, a_ub)
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 2, H * 2)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt_bf, beta_tile, off_u32, 0)
+            T.copy(BetaFlat[bb, bh * S + s0 : bh * S + s0 + BS], bt_bf)
             T.copy(bt_bf, bt)
 
             for i_k in T.Pipelined(DK // bDK, num_stages=2):
@@ -213,14 +201,15 @@ def fla_wy_fwd_wkg_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
                     w_half,
                     W[bb, s0 : s0 + BS, bh, i_k * bDK : (i_k + 1) * bDK],
                 )
-                # kg = k * 2^(g_n - g): column broadcast, full-tile 2D chain.
+                # kg = k * 2^(g_n - g): the difference is computed before
+                # the ln2 scale to avoid cancellation for large close gates.
                 T.copy(
                     G[bb, s0 + BS - 1, bh, i_k * bDK : (i_k + 1) * bDK],
                     gn_ub,
                 )
-                T.tile.mul(gn_ub, gn_ub, LN2)
                 T.tile.broadcast(gn2d_ub, gn_ub, axis=0)
-                T.tile.sub(gn2d_ub, gn2d_ub, gL_ub)
+                T.tile.sub(gn2d_ub, gn2d_ub, g_ub)
+                T.tile.mul(gn2d_ub, gn2d_ub, LN2)
                 T.tile.exp(gn2d_ub, gn2d_ub)
                 T.tile.mul(kg_ub, k_ub, gn2d_ub)
                 T.copy(kg_ub, kg_half)
@@ -272,16 +261,10 @@ def fla_wy_bwd_s_fused_kernel(B, S, H, DK, DV, chunk_size=64, block_DK=64, block
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d_k = T.alloc_shared([BS, bDK], "float32")
             bt2d_v = T.alloc_shared([BS, bDV], "float32")
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaFlat[bb, bh * S + s0 : bh * S + s0 + BS], bt)
 
             k_ub = T.alloc_shared([BS, bDK], "float32")
             g_ub = T.alloc_shared([BS, bDK], "float32")
@@ -354,9 +337,6 @@ def fla_wy_bwd_k1_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDK], "float32")
             k_ub = T.alloc_shared([BS, bDK], "float32")
@@ -378,10 +358,7 @@ def fla_wy_bwd_k1_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             kbg_lo_l1 = T.alloc_shared([BS, bDK], "float16")
             dAp_frag = T.alloc_fragment([BS, BS], "float32")
 
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaFlat[bb, bh * S + s0 : bh * S + s0 + BS], bt)
 
             for i_k in T.Pipelined(DK // bDK, num_stages=2):
                 T.copy(
@@ -465,9 +442,6 @@ def fla_wy_bwd_k2_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDK], "float32")
             k_ub = T.alloc_shared([BS, bDK], "float32")
@@ -498,10 +472,7 @@ def fla_wy_bwd_k2_kernel(B, S, H, DK, chunk_size=64, block_DK=64):
             dw_lo_l1 = T.alloc_shared([BS, bDK], "float16")
             x_frag = T.alloc_fragment([BS, bDK], "float32")
 
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaFlat[bb, bh * S + s0 : bh * S + s0 + BS], bt)
             T.tile.fill(acc, 0.0)
 
             for i_k in T.Pipelined(DK // bDK, num_stages=2):
@@ -612,9 +583,6 @@ def fla_wy_bwd_v1_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDV], "float32")
             msk_ub = T.alloc_shared([BS, BS], "float32")
@@ -637,10 +605,7 @@ def fla_wy_bwd_v1_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             dAv_ub = T.alloc_shared([BS, BS], "float32")
             dA_sum_ub = T.alloc_shared([BS, BS], "float32")
 
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaFlat[bb, bh * S + s0 : bh * S + s0 + BS], bt)
             T.copy(Msk[0:BS, 0:BS], msk_ub)
 
             for i_v in T.Pipelined(DV // bDV, num_stages=2):
@@ -716,9 +681,6 @@ def fla_wy_bwd_v2_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDV], "float32")
             v_ub = T.alloc_shared([BS, bDV], "float32")
@@ -744,10 +706,7 @@ def fla_wy_bwd_v2_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             y_frag = T.alloc_fragment([BS, bDV], "float32")
             dbeta2 = T.alloc_shared([BS, 1], "float32")
 
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaFlat[bb, bh * S + s0 : bh * S + s0 + BS], bt)
             # resume the dbeta accumulator from the k2-kernel
             T.copy(dbeta_flat[cid, 0:BS], acc)
 
@@ -836,9 +795,6 @@ def fla_wy_bwd_v2_fp32_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             bh = bbh % H
             s0 = bs * BS
 
-            beta_tile = T.alloc_shared([BS * H], "float32")
-            off_i32 = T.alloc_shared([BS], "int32")
-            off_u32 = T.alloc_shared([BS], "uint32")
             bt = T.alloc_shared([BS], "float32")
             bt2d = T.alloc_shared([BS, bDV], "float32")
             v_ub = T.alloc_shared([BS, bDV], "float32")
@@ -852,10 +808,7 @@ def fla_wy_bwd_v2_fp32_kernel(B, S, H, DV, chunk_size=64, block_DV=64):
             y_frag = T.alloc_fragment([BS, bDV], "float32")
             dbeta2 = T.alloc_shared([BS, 1], "float32")
 
-            T.copy(BetaFlat[bb, s0 * H : (s0 + BS) * H], beta_tile)
-            T.tile.arith_progression(off_i32, bh * 4, H * 4)
-            T.reinterpretcast(off_u32, off_i32, "uint32_t")
-            T.tile.gather(bt, beta_tile, off_u32, 0)
+            T.copy(BetaFlat[bb, bh * S + s0 : bh * S + s0 + BS], bt)
             # resume the dbeta accumulator from the k2-kernel
             T.copy(dbeta_flat[cid, 0:BS], acc)
 
@@ -1149,7 +1102,7 @@ def fla_wy_fast_fwd(k, v, beta, gk, A, chunk_size=64, use_kg=True):
     B, S, H, DK = k.shape
     DV = v.shape[-1]
     _check_shape(B, S, H, chunk_size, A)
-    beta_flat = beta.view(B, S * H)
+    beta_flat = beta.permute(0, 2, 1).contiguous().view(B, S * H)
 
     u_kernel = fla_wy_fwd_u_kernel(B, S, H, DV, chunk_size, _pick_block_d(DV))
     u = u_kernel(v, beta_flat, A)
@@ -1172,7 +1125,7 @@ def fla_wy_fast_bwd(k, v, beta, gk, A, dw, du, dk, dg, chunk_size=64):
     grid = (S // chunk_size) * B * H
     # strict lower-triangular constant (cached)
     msk = _get_msk(device, chunk_size)
-    beta_flat = beta.view(B, S * H)
+    beta_flat = beta.permute(0, 2, 1).contiguous().view(B, S * H)
 
     bDK = _pick_block_d(DK)
     bDV = _pick_block_d(DV)
