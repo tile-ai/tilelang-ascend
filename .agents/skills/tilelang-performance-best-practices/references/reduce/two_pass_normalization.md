@@ -51,7 +51,7 @@
 | 约束 | 说明 |
 |------|------|
 | 中间计算精度 | fp16/bf16 输入必须 cast 到 fp32 计算，否则无法满足 MERE/MARE 阈值 |
-| rsqrt 精度 | `T.tile.rsqrt` 为查表近似，精度约 1e-3；fp32 rtol=1e-4 需加 Newton 迭代（见优化 4） |
+| rsqrt 精度 | `T.tile.rsqrt` 为查表近似，精度约 1e-3；fp32 rtol=1e-4 需加 Newton 迭代（见优化 4），且 Newton 项必须做 inf 保护 |
 | pass_configs 编译期固定 | `pass_configs` 是 decorator 参数，jit 闭包内不能动态切换（催生双 kernel 策略） |
 
 ---
@@ -91,6 +91,15 @@
 **问题**：`T.tile.rsqrt` 精度约 1e-3（查表近似），对 fp32 rtol=1e-4 不足。
 
 **实现**：`y1 = y0 * (1.5 - 0.5 * x * y0²)`，精度提升到 ~1e-6。
+
+**inf 保护（必须）**：`T.tile.rsqrt` 的输入 `mean(x²) + eps` 按 fp32 计算，fp32/bf16 输入在 `D · x² > FLT_MAX` 时（如全 1e20）会溢出为 +inf。`rsqrt(+inf) = 0` 本身是对的（reference 输出 0），但 Newton 项会计算 `0 * inf = NaN` 并污染整行。只夹 **Newton 项的操作数**，不要夹 `rsqrt` 的输入（否则归一化因子变成 `rsqrt(FLT_MAX) ≈ 5.4e-20`，输出是 5.4 而不是 0）：
+
+```python
+T.tile.rsqrt(inv_rms_ub, sum_sq_row)
+T.tile.min(sum_sq_row, sum_sq_row, FLT_MAX)  # 仅保护 Newton 项；sum_sq_row 有限时是空操作
+T.tile.mul(newton_ub, inv_rms_ub, inv_rms_ub)  # y0²
+T.tile.mul(newton_ub, newton_ub, sum_sq_row)  # y0² · min(x, FLT_MAX)，不再出现 0 * inf
+```
 
 > **UB buffer 命名约束**：不能命名为 `tmp_ub`（与 `AscendMemoryPlanning` pass 内部临时 buffer 冲突），用 `newton_ub` 等语义化命名。
 
@@ -139,6 +148,7 @@ profiler 子进程清除 `linecache.cache`，导致 `OSError: could not get sour
 - [ ] 单遍扫描已实施（n_num=1）？
 - [ ] output_ub 已分离（fp16/bf16）？
 - [ ] rsqrt Newton 迭代已加？
+- [ ] Newton 项已做 inf 保护（`T.tile.min(s, s, FLT_MAX)` 只夹 Newton 操作数，不夹 `rsqrt` 输入）？
 - [ ] gamma 广播用 `broadcast + mul`？
 - [ ] UB buffer 无 `tmp_ub` 命名？
 - [ ] mul_add_dst 已实测验证？

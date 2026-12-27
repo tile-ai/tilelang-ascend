@@ -48,6 +48,9 @@ HYBRID_CONFIGS = {
 
 CAST_NONE = "CAST_NONE"
 CAST_RINT = "CAST_RINT"
+# Largest finite fp32 value (acc_dtype is always fp32). Bounds the rsqrt Newton term's operand
+# so that sum(x^2) overflowing to +inf cannot turn into 0 * inf = NaN.
+FLT_MAX = 3.4028234663852886e38
 
 
 # ========== Kernel: Simple (n_num=1, Hybrid mode) ==========
@@ -99,6 +102,11 @@ def _rms_norm_simple(S, D, block_M, block_N, eps=1e-6, dtype="float16"):
             T.tile.mul(sum_sq_row, sum_sq_row, inv_n)
             T.tile.add(sum_sq_row, sum_sq_row, eps_val)
             T.tile.rsqrt(inv_rms_ub, sum_sq_row)
+            # sum(x^2) overflows fp32 to +inf for finite fp32/bf16 input once D * x^2 > FLT_MAX
+            # (e.g. all 1e20). rsqrt(+inf) = 0 is the correct factor (reference output is 0), but
+            # the Newton term below would evaluate 0 * inf = NaN and poison the whole row. Clamp
+            # only this operand: a no-op while sum_sq_row is finite; it is not read afterwards.
+            T.tile.min(sum_sq_row, sum_sq_row, FLT_MAX)
             T.tile.mul(newton_ub, inv_rms_ub, inv_rms_ub)
             T.tile.mul(newton_ub, newton_ub, sum_sq_row)
             half_neg = T.cast(-0.5, acc_dtype)
@@ -192,6 +200,9 @@ def _rms_norm_pipeline(S, D, block_M, block_N, eps=1e-6, dtype="float16"):
                 T.tile.mul(sum_sq_row, sum_sq_row, inv_n)
                 T.tile.add(sum_sq_row, sum_sq_row, eps_val)
                 T.tile.rsqrt(inv_rms_ub, sum_sq_row)
+                # Same sum(x^2)-overflow guard as the simple kernel: keep 0 * inf out of the
+                # Newton term (see _rms_norm_simple for the full explanation).
+                T.tile.min(sum_sq_row, sum_sq_row, FLT_MAX)
                 T.tile.mul(newton_ub, inv_rms_ub, inv_rms_ub)
                 T.tile.mul(newton_ub, newton_ub, sum_sq_row)
                 half_neg = T.cast(-0.5, acc_dtype)

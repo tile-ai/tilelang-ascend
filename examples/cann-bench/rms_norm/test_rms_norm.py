@@ -20,8 +20,12 @@ all levels also run under pytest where a failure raises AssertionError):
   Boundary  special values: inf / NaN / all-zero inputs and the fp16
             dynamic-range bound (±65504), plus a D=1 degenerate-dimension
             check (not covered by any cann-bench case)
+  Finite-large  finite inputs whose sum(x^2) overflows fp32 (simple and
+            pipeline kernels, fp32/bf16) plus a no-overflow control; guards
+            the rsqrt Newton term against 0 * inf = NaN (not covered by
+            any cann-bench case)
 
-Judgement: L0/L1 use mixed tolerance (assert_close); Boundary uses the
+Judgement: L0/L1/finite-large use mixed tolerance (assert_close); Boundary uses the
 online cann-bench matched-ratio metric (both-NaN / both-±inf / finite
 mixed tolerance, ratio >= 0.99) — MERE/MARE are printed as diagnostics
 only.
@@ -89,12 +93,12 @@ def check_precision(actual, golden, dtype_str, label=""):
     matched = both-NaN | both-±inf (same sign) | |diff| <= atol + rtol*|golden|
     Gate: matched_ratio >= 0.99 (the repo-wide required_ratio standard).
 
-    Rationale: on ±inf inputs the kernel's Newton rsqrt refinement turns
-    0*inf into NaN and contaminates the affected row (kernel [NaN, NaN]
-    vs golden [NaN, 0]) — a deviation of one element per injected inf
-    that the online matched-ratio metric accepts (cb15: 2 / 2,000,006
-    positions) but a strict bit-pattern gate would not.  MERE/MARE are
-    printed as diagnostics only.
+    Rationale: on ±inf inputs the reference itself is NaN at the inf
+    positions (inf * 0), so assert_close (equal_nan=False by default)
+    cannot be used here. The kernel guards its rsqrt Newton term against
+    0*inf (see rms_norm.py), so ±inf rows are evaluated by the same
+    x * rsqrt(mean(x^2) + eps) * gamma expression as the reference.
+    MERE/MARE are printed as diagnostics only.
     """
     a, g = actual.float(), golden.float()
     both_nan = torch.isnan(a) & torch.isnan(g)
@@ -298,6 +302,27 @@ def test_rms_norm_boundary():
     assert not failures, f"boundary tests failed for: {failures}"
 
 
+# ========== Finite large values: sum(x^2) overflows fp32 ==========
+# Not covered by any cann-bench case: the largest fp32/bf16 value range in the cases above is
+# +-100, and the only large-value case (cb19) is fp16, whose squares cannot overflow the
+# fp32 accumulator. Once D * x^2 > FLT_MAX the statistic mean(x^2) + eps is +inf, rsqrt
+# gives 0 and the reference output is 0; without the Newton-term guard in rms_norm.py the
+# kernel produced NaN for the whole row.
+# (name, shape, dtype, value_range)
+FINITE_LARGE_CASES = [
+    ("fp32_simple", [64, 128], "float32", (1e20, 1e20)),  # x^2 overflows -> simple kernel
+    ("fp32_pipeline", [8, 512, 8192], "float32", (1e18, 1e18)),  # sum overflows; pipeline
+    ("bf16_pipeline", [8, 512, 8192], "bfloat16", (1e20, 1e20)),  # pipeline kernel
+    ("fp32_no_overflow", [64, 128], "float32", (1e18, 1e18)),  # control: ref is 1
+]
+
+
+def test_rms_norm_finite_large():
+    """Finite inputs whose sum(x^2) overflows fp32: output must be 0 (reference), never NaN."""
+    failures = [name for name, shape, dtype, vr in FINITE_LARGE_CASES if not _run_case(name, shape, dtype, 1e-6, vr, level="l1")]
+    assert not failures, f"finite large-value tests failed for: {failures}"
+
+
 def main():
     parser = argparse.ArgumentParser(description="RMSNorm layered test suite (cann-bench cases)")
     parser.add_argument(
@@ -319,6 +344,8 @@ def main():
         test_rms_norm_l2()
     if args.level in ("boundary", "all"):
         test_rms_norm_boundary()
+    if args.level == "all":
+        test_rms_norm_finite_large()
 
     print("Test Passed!")
 
