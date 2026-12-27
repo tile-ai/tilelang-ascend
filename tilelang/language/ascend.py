@@ -416,7 +416,7 @@ def shmem_ub_get_nbi(dst: Buffer, src: Buffer, nelems: PrimExpr, newPe: PrimExpr
     )
 
 
-def gemm_v0(A, B, C, transpose_A=False, transpose_B=False, init=False, kL0Size=128, n_actual=None, use_hf32=False):
+def gemm_v0(A, B, C, transpose_A=False, transpose_B=False, init=False, kL0Size=128, n_actual=None, use_hf32=False, bias=None):
     """
     Performs a block-level General Matrix Multiplication (GEMM).
 
@@ -449,6 +449,14 @@ def gemm_v0(A, B, C, transpose_A=False, transpose_B=False, init=False, kL0Size=1
             the AscendC backend; silently ignored for other dtypes and on the pto
             backend (pto has its own gemm path without this mode). Defaults to
             False (full fp32).
+        bias (Union[Buffer, BufferRegion], optional): A per-column bias vector
+            fused into the first accumulating multiply via the hardware bias table
+            (C2), computing C = op(A) x op(B) + bias without a separate vector pass
+            or UB round-trip. Must be a one-dimensional L1 buffer of length N, with
+            dtype equal to the accumulator dtype (the L1 -> bias-table copy is a
+            raw byte copy with no conversion). Defaults to None (no bias).
+            AscendC backend only; ignored with a clear error on dtype/shape
+            mismatch at the Python layer.
         kL0Size (int, optional, advanced): K-axis tile size for L1->L0 data movement.
             Controls how the K dimension is split when copying from L1 to L0A/L0B.
             Must be a multiple of 16 and ≤ 4095. Defaults to 128.
@@ -527,15 +535,38 @@ def gemm_v0(A, B, C, transpose_A=False, transpose_B=False, init=False, kL0Size=1
         if isinstance(_na, int):
             assert 0 < _na <= N, f"gemm_v0 n_actual ({_na}) must be in (0, N={N}]"
             assert _na % 16 == 0, f"gemm_v0 n_actual ({_na}) must be a multiple of 16 (fractal column granularity)"
+    # Fused-bias argument validation and pointer. The bias vector rides the
+    # call as an extra argument; the template string selects the TBias path.
+    if bias is not None:
+        assert not use_hf32, "gemm_v0 bias + use_hf32 is not supported (the bias path has no HF32 mode)"
+        bias_shape = _retrieve_shape(bias)
+        assert len(bias_shape) in (1, 2) and bias_shape[-1] == N, (
+            f"T.gemm_v0 bias must be a per-column vector of length {N}, shaped (N,) or (1, N), but got {tuple(bias_shape)}"
+        )
+        assert _dtype(bias) == _dtype(A), (
+            f"T.gemm_v0 bias dtype must equal the input dtype ({_dtype(A)}) -- "
+            f"the C2 bias table is staged at the input dtype granularity and "
+            f"Mmad converts on read (catlass 20_matmul_bias semantics), but got {_dtype(bias)}"
+        )
+    if bias is not None:
+        # C++ helper: matmul_bias<T1, T2, TBias, M, N, K, transpose_A, transpose_B, kL0Size>
+        template = (
+            f"matmul_bias<{_dtype(A)}, {_dtype(C)}, {_dtype(bias)}, {M}, {N}, {K}, "
+            f"{str(transpose_A).lower()}, {str(transpose_B).lower()}, {kL0Size}>"
+        )
+    else:
+        template = (
+            f"gemm_v0<{_dtype(A)}, {_dtype(C)}, {M}, {N}, {K}, {str(transpose_A).lower()}, "
+            f"{str(transpose_B).lower()}, {kL0Size}, {str(use_hf32).lower()}>"
+        )
+    args = [Aptr, Bptr, Cptr, init, n_actual]
+    if bias is not None:
+        args.append(_retrieve_ptr(bias, "r"))
     return T.call_intrin(
         "handle",
         tir.op.Op.get("tl.ascend_gemm_v0"),
-        f"gemm_v0<{_dtype(A)}, {_dtype(C)}, {M}, {N}, {K}, {str(transpose_A).lower()}, {str(transpose_B).lower()}, {kL0Size}, {str(use_hf32).lower()}>",
-        Aptr,
-        Bptr,
-        Cptr,
-        init,
-        n_actual,
+        template,
+        *args,
     )
 
 

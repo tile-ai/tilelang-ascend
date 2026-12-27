@@ -1929,6 +1929,13 @@ void CodeGenTileLangAscendPto::CallExternCodegen(const CallNode *op) {
 
 void CodeGenTileLangAscendPto::GemmV0Codegen(const CallNode *op) {
   std::string template_args = Downcast<StringImm>(op->args[0])->value;
+  // The fused-bias path has no pto implementation: the template selects the
+  // C2-table Mmad and the trailing bias operand, neither of which the pto
+  // gemm path knows. Fail loudly instead of misinterpreting the call.
+  if (template_args.find("matmul_bias<") != std::string::npos) {
+    LOG(FATAL) << "gemm_v0 bias is not supported by the pto target; use the "
+                  "ascendc target";
+  }
 
   ShapeInfo a_info = GetSliceInfo(op->args[1].as<CallNode>());
   ShapeInfo b_info = GetSliceInfo(op->args[2].as<CallNode>());

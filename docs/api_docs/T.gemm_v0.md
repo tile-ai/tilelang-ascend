@@ -18,6 +18,7 @@ def gemm_v0(
     init: bool = False,
     kL0Size: int = 128,
     n_actual: int = None,
+    bias: Buffer | BufferRegion = None,
 )
 ```
 
@@ -33,6 +34,7 @@ def gemm_v0(
 | init | 输入 | 是否在计算前将累加器 C 清零（`True`：清零后计算 C=A×B；`False`：在现有 C 上累加 C+=A×B） | 布尔 | 可选（默认 `False`） |
 | kL0Size | 输入 | K 轴分块大小，控制 L1→L0A/L0B 的数据搬运粒度，须为 16 的倍数且 ≤ 4095 | 整数 | 可选（默认 `128`） |
 | n_actual | 输入 | 运行时输出列数（≤ N 且为 16 的倍数），仅 transpose_B 路径生效。当前仅 ascendc 后端支持 | 整数 | 可选（默认 `None`） |
+| bias | 输入 | 逐列偏置向量，经硬件 bias 表（C2）融合进首次累乘：C = A×B + bias，免独立向量核加法与 UB 往返。形状须为 `(N,)` 或 `(1, N)`（N 为 gemm 分块列数），dtype 须等于输入 dtype（C2 表按输入 dtype 粒度装载，Mmad 读取时转换）。当前仅 ascendc 后端支持，pto 后端会显式报错 | 张量（tensor） | 可选（默认 `None`） |
 
 > **类型说明**：
 > - **tensor**：通过 `T.alloc_L1`、`T.alloc_L0C` 等分配的缓冲区（Buffer），或其切片（BufferRegion）
@@ -115,3 +117,17 @@ B_L1 = T.alloc_L1((block_N, block_K), "float16")  # B 的 shape 为 (N, K)
 C_L0 = T.alloc_L0C((block_M, block_N), "float")
 T.gemm_v0(A_L1, B_L1, C_L0, transpose_B=True, init=True)
 ```
+
+**示例 4：融合 bias（C = A×B + bias，硬件随路加法）**
+
+```python
+A_L1 = T.alloc_L1((block_M, block_K), "float16")
+B_L1 = T.alloc_L1((block_K, block_N), "float16")
+BIAS_L1 = T.alloc_L1((1, block_N), "float16")  # 逐列偏置, dtype 与输入一致
+C_L0 = T.alloc_L0C((block_M, block_N), "float")
+
+T.copy(BIAS[0, by * block_N], BIAS_L1)  # GM → L1 线性装载
+T.gemm_v0(A_L1, B_L1, C_L0, init=True, bias=BIAS_L1)
+```
+
+> bias 经 Mmad 四操作数模式融合：C2 bias 表作为累加器初值参与首次乘加，省掉 L0C→GM workspace 往返与 V 核逐元素加法两段开销。`bias + use_hf32` 组合暂不支持。
