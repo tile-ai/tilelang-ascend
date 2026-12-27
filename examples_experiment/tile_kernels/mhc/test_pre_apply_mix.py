@@ -4,8 +4,13 @@ Layers (DESIGN.md section 9):
   L0        the TileKernels test grid (20 shapes; fwd then bwd on each), the x_grad accumulate
             semantics, the return-value contract and the performance sentinels
   L1        functional: hidden that is not a multiple of 64 (clipped tail tile), mhc != 4,
-            very small n / hidden
-  L2        negative: wrong dtype, mismatched shapes and non-contiguous tensors must be rejected
+            very small n / hidden; plus the bwd UB budget: the shapes that used to overrun the UB
+            (the host now tiles them smaller), the largest supported mhc, and a compile-only check
+            that the scratch bound of the host-side check is not smaller than the scratch the
+            compiler really allocates
+  L2        negative: wrong dtype, mismatched shapes and non-contiguous tensors must be rejected;
+            bwd shapes that do not fit into the UB of one vector core must be rejected on the host,
+            before anything is compiled or launched
   Boundary  legal special values: all-zero o_grad, all-zero mix, NaN / Inf propagation
 
 The file is both a Pytest module and a stand-alone layered runner. CI runs it through
@@ -30,6 +35,7 @@ evaluated through autograd.
 import argparse
 import importlib.util
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -401,12 +407,21 @@ _L1_CASES = [
     ("mhc2", 1024, 2, 1024, "std", ["D-PARAM-mhc"]),
     ("mhc3_prime", 1024, 3, 1019, "std", ["D-PARAM-mhc", "D-SHAPE-PRIME"]),
     ("mhc8_h7168", 1024, 8, 7168, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
+    # bwd UB budget (see the two UB sections below). The host reserves a fixed bound for the
+    # scratch of the reduce_sum; these shapes sit where that matters: two of them used to pass the
+    # host check and then overrun the UB (mhc=8 at h=1728, mhc=80 at h=192; the host now tiles them
+    # at 576 and 64), one is the largest mhc bwd supports, and one has a large real scratch that
+    # the host used to under-estimate (the kernel still fitted).
+    ("ub_fit_mhc8_h1728", 64, 8, 1728, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
+    ("ub_fit_mhc80_h192", 64, 80, 192, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
+    ("ub_boundary_mhc225_h128", 64, 225, 128, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
+    ("ub_fits_mhc48_h256", 64, 48, 256, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
     ("valrange_s", 1024, 4, 1024, "small", ["D-VALRANGE-S"]),
     ("valrange_m", 1024, 4, 1024, "medium", ["D-VALRANGE-M"]),
     ("valrange_l", 1024, 4, 64, "large", ["D-VALRANGE-L"]),
     ("valrange_asym", 1024, 4, 1024, "asym", ["D-VALRANGE-ASYM"]),
 ]
-_L1_SMOKE = frozenset({"tail_1_small", "edge_h1", "mhc2", "valrange_l"})
+_L1_SMOKE = frozenset({"tail_1_small", "edge_h1", "mhc2", "valrange_l", "ub_fit_mhc8_h1728", "ub_fit_mhc80_h192"})
 
 
 def _uniform(low: float, high: float, *shape: int) -> torch.Tensor:
@@ -555,6 +570,142 @@ def test_pre_apply_mix_l2(name: str, mix_kernel, isolated_kernel_cache) -> None:
         next(case[2] for case in cases if case[0] == name)()
 
 
+# ========== L2: bwd shapes that do not fit into the UB of one vector core ==========
+# The host derives h_blk from the UB budget and refuses a shape before anything is compiled when
+# even the smallest tile (h_blk = 64) does not fit. With the fixed scratch bound of the kernel
+# module that is mhc >= 226 for bwd, whatever hidden is.
+
+
+def _ub_reject_cases() -> list:
+    """[(name, mhc, hidden, tags)]: bwd shapes the host has to refuse before compiling."""
+    return [
+        # The reviewer's crash shape: the host used to under-estimate the reduce scratch, let the
+        # call through with 195,200 B and the kernel then touched UB beyond the 196,352 B of one
+        # vector core.
+        ("ub_reject_mhc240_h128", 240, 128, ["D-EXC-SHAPE"]),
+        # The first mhc past the limit; mhc=225 is still accepted (L1 ub_boundary_mhc225_h128).
+        ("ub_reject_mhc226_h128", 226, 128, ["D-EXC-SHAPE"]),
+    ]
+
+
+_UB_REJECT_N = 8  # the shape is refused before any launch, so the token count does not matter
+
+
+def check_ub_rejection(mix_kernel: ModuleType, mhc: int, hidden: int) -> str:
+    """bwd must refuse (mhc, hidden) on the host; returns the rejection message.
+
+    Raises AssertionError when the call goes through, when a kernel was compiled for the shape,
+    when the device reports an error, or when the message does not name the UB bytes.
+    """
+    x, mix, o_grad = generate_pre_apply_mix_test_data(_UB_REJECT_N, mhc, hidden)
+    x_grad = torch.zeros_like(x)
+    h_blk = mix_kernel._select_h_blk(hidden, mix_kernel._h_blk_limits(mhc)[1])
+    needed = mix_kernel._ub_bytes(mhc, h_blk, is_bwd=True)
+    assert needed > mix_kernel._UB_CAPACITY_BYTES, f"mhc={mhc} hidden={hidden} is inside the bwd UB budget ({needed} B)"
+    cached = set(mix_kernel._bwd_kernel_cache)
+    try:
+        mix_kernel.mhc_pre_apply_mix_bwd(o_grad, x, mix, x_grad)
+    except AssertionError as error:
+        message = str(error)
+    else:
+        raise AssertionError(f"bwd accepted mhc={mhc} hidden={hidden}, whose kernel needs {needed} B of UB")
+    # A kernel that had been launched against a wrong UB budget would report the overrun here.
+    torch.npu.synchronize()
+    assert f"{needed} bytes of UB" in message, f"the rejection must name the UB bytes, got: {message}"
+    assert set(mix_kernel._bwd_kernel_cache) == cached, "bwd compiled a kernel for a shape it must refuse"
+    return message
+
+
+@pytest.mark.parametrize(
+    ("mhc", "hidden"),
+    [(case[1], case[2]) for case in _ub_reject_cases()],
+    ids=[case[0] for case in _ub_reject_cases()],
+)
+def test_pre_apply_mix_l2_ub_reject(mhc: int, hidden: int, mix_kernel, isolated_kernel_cache) -> None:
+    print(f"  mhc={mhc} hidden={hidden}: {check_ub_rejection(mix_kernel, mhc, hidden)}")
+
+
+# ========== bwd reduce scratch: the host-side bound against the compiler ==========
+# The host-side UB check of bwd reserves mix_kernel._BWD_REDUCE_SCRATCH bytes for the scratch the
+# compiler allocates for T.reduce_sum. The real size varies with (mhc, h_blk). This compile-only
+# check reads it out of the generated code for the pairs with the largest measured scratch and for
+# the ends of the supported range, so that the bound is known to cover what the compiler does.
+
+# (mhc, h_blk). A pair wider than the bwd limit of its mhc is compiled at that limit instead.
+_SCRATCH_CHECK_PAIRS = (
+    (225, 64),
+    (224, 64),
+    (192, 64),
+    (160, 64),
+    (128, 64),
+    (112, 128),
+    (96, 128),
+    (80, 192),
+    (72, 192),
+    (64, 192),
+    (56, 256),
+    (56, 192),
+    (48, 256),
+    (40, 256),
+    (32, 448),
+    (32, 384),
+    (16, 896),
+    (16, 832),
+    (8, 1728),
+    (4, 3072),
+    (2, 5184),
+    (1, 7808),
+)
+# "tmp_ub = ascend_ub.GetWithOffset<uint8_t>(SIZE, OFFSET)": OFFSET is where the declared buffers
+# end, SIZE is the scratch the compiler allocates after them.
+_TMP_UB = re.compile(r"tmp_ub = ascend_ub\.GetWithOffset<uint8_t>\((\d+), (\d+)\)")
+
+
+def measure_bwd_reduce_scratch(mix_kernel: ModuleType) -> list:
+    """Compile bwd (no launch) for the pairs of _SCRATCH_CHECK_PAIRS; returns
+    [(mhc, h_blk, scratch, declared_end, host_estimate)]."""
+    rows = []
+    num_vec_cores = mix_kernel._num_vec_cores(torch.device(_DEVICE))
+    for mhc, h_blk in _SCRATCH_CHECK_PAIRS:
+        h_blk = min(h_blk, mix_kernel._h_blk_limits(mhc)[1])
+        if any(row[:2] == (mhc, h_blk) for row in rows):
+            continue  # the pair was clamped onto one that is already compiled
+        source = mix_kernel._pre_apply_mix_bwd_kernel(mhc, h_blk, h_blk, num_vec_cores).get_kernel_source()
+        match = _TMP_UB.search(source)
+        assert match is not None, f"the generated bwd kernel for mhc={mhc} h_blk={h_blk} has no tmp_ub"
+        scratch, declared_end = int(match.group(1)), int(match.group(2))
+        rows.append((mhc, h_blk, scratch, declared_end, mix_kernel._ub_bytes(mhc, h_blk, True)))
+    return rows
+
+
+def check_bwd_reduce_scratch(mix_kernel: ModuleType) -> list:
+    """The scratch the compiler allocates must not exceed the bound of the host-side check, and
+    the host estimate must be an upper bound of the UB the compiled kernel really needs."""
+    rows = measure_bwd_reduce_scratch(mix_kernel)
+    bound = mix_kernel._BWD_REDUCE_SCRATCH
+    for mhc, h_blk, scratch, declared_end, host_estimate in rows:
+        assert declared_end + bound == host_estimate, (
+            f"mhc={mhc} h_blk={h_blk}: the declared buffers end at {declared_end} B, the host formula says {host_estimate - bound} B"
+        )
+        assert scratch <= bound, (
+            f"mhc={mhc} h_blk={h_blk}: the compiler allocates {scratch} B of reduce scratch, more than the "
+            f"{bound} B the host-side check reserves"
+        )
+        assert declared_end + scratch <= host_estimate, (
+            f"mhc={mhc} h_blk={h_blk}: the kernel needs {declared_end + scratch} B, the host estimates {host_estimate} B"
+        )
+    return rows
+
+
+# Compiling the pairs above takes minutes (the mhc=225 kernel alone 17 s), so this waits for the
+# scheduled full run like the other non-core cases.
+@pytest.mark.low_priority
+def test_pre_apply_mix_bwd_scratch_bound(mix_kernel, isolated_kernel_cache) -> None:
+    rows = check_bwd_reduce_scratch(mix_kernel)
+    for mhc, h_blk, scratch, declared_end, host_estimate in rows:
+        print(f"  mhc={mhc} h_blk={h_blk}: reduce scratch {scratch} B, declared buffers {declared_end} B, host estimate {host_estimate} B")
+
+
 # ========== Boundary: legal special values (NaN / Inf positions, then tolerance) ==========
 
 
@@ -642,12 +793,12 @@ def test_pre_apply_mix_boundary(name: str, mix_kernel, isolated_kernel_cache) ->
 # Coverage summary of the cases above (the checker takes the larger of this and the tag counts).
 # No dimension is exempt: the operator is a floating-point Reduction with tiling.
 COVERAGE_MANIFEST = {
-    "D-DTYPE-bf16": 37,
-    "D-DTYPE-fp32": 37,
-    "D-PARAM-direction": 37,
-    "D-PARAM-mhc": 5,
-    "D-PARAM-hidden": 11,
-    "D-SHAPE-ALIGNED": 2,
+    "D-DTYPE-bf16": 41,
+    "D-DTYPE-fp32": 41,
+    "D-PARAM-direction": 41,
+    "D-PARAM-mhc": 8,
+    "D-PARAM-hidden": 15,
+    "D-SHAPE-ALIGNED": 6,
     "D-SHAPE-TAIL-1": 3,
     "D-SHAPE-TAIL-MID": 1,
     "D-SHAPE-PRIME": 2,
@@ -661,7 +812,7 @@ COVERAGE_MANIFEST = {
     "D-SPECIAL-ZERO": 3,
     "D-SPECIAL-DBOUND": 1,
     "D-EXC-DTYPE": 6,
-    "D-EXC-SHAPE": 17,
+    "D-EXC-SHAPE": 19,
 }
 COVERAGE_NA = {}
 
@@ -706,7 +857,23 @@ def run_l1(mix_kernel: ModuleType) -> bool:
     for case in _L1_CASES:
         name, n, mhc, h = case[:4]
         ok &= _report("l1", f"{name} n={n} mhc={mhc} h={h}", run_l1_case, mix_kernel, case)
+    ok &= _report_scratch_bound(mix_kernel)
     return ok
+
+
+def _report_scratch_bound(mix_kernel: ModuleType) -> bool:
+    """The scratch cross-check of the bwd UB budget; blocking like the other L1 cases."""
+    try:
+        rows = check_bwd_reduce_scratch(mix_kernel)
+    except Exception as error:  # noqa: BLE001 - report the case and continue
+        print(f"[PRECISION_FAIL] l1 bwd_scratch_bound: {error}")
+        return False
+    mhc, h_blk, scratch = max(rows, key=lambda row: row[2])[:3]
+    print(
+        f"[PRECISION_PASS] l1 bwd_scratch_bound: {len(rows)} (mhc, h_blk) pairs compiled, largest reduce "
+        f"scratch {scratch} B at mhc={mhc} h_blk={h_blk} (bound {mix_kernel._BWD_REDUCE_SCRATCH} B)"
+    )
+    return True
 
 
 def run_l2(mix_kernel: ModuleType) -> None:
@@ -720,6 +887,14 @@ def run_l2(mix_kernel: ModuleType) -> None:
             print(f"[BOUNDARY_PASS] l2 {name}: rejected ({type(error).__name__}: {reason[:90]})")
             continue
         print(f"[BOUNDARY_WARN] l2 {name}: illegal input was silently accepted")
+    # The UB rejections are stricter than "any exception": see check_ub_rejection.
+    for name, mhc, hidden, _tags in _ub_reject_cases():
+        try:
+            message = check_ub_rejection(mix_kernel, mhc, hidden)
+        except Exception as error:  # noqa: BLE001 - record the case and continue
+            print(f"[BOUNDARY_WARN] l2 {name}: {error}")
+            continue
+        print(f"[BOUNDARY_PASS] l2 {name}: refused before compile ({message[:100]})")
 
 
 def run_boundary(mix_kernel: ModuleType) -> None:

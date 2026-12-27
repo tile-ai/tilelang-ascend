@@ -30,7 +30,11 @@ Strategy:
     valid ranges on store), so hidden may be any positive integer; when a token fits in one tile
     narrower than h_blk (hidden < 64), x_grad is written back one row per copy;
   - h_blk is derived on the host from the UB budget of one vector core; shapes whose kernel
-    would need more UB than that are rejected before anything is compiled.
+    would need more UB than that are rejected before anything is compiled. The bwd budget
+    reserves a fixed upper bound of 20,480 bytes for the scratch the compiler allocates for the
+    reduce_sum (its real size varies with mhc and h_blk), so bwd accepts mhc up to 225 at any
+    hidden and rejects mhc >= 226 before anything is compiled; the tiles get narrower as mhc
+    grows.
 
 The host entry points keep the TileKernels signatures. They only assert shape, dtype and
 contiguity, choose h_blk, check the UB budget, query the number of vector cores of the
@@ -61,7 +65,12 @@ _BWD_PASS_CONFIGS = {
 _UB_CAPACITY_BYTES = 196352  # what the generated code hands to pipe.InitBuffer (one vector core)
 _H_BLK_ALIGN = 64  # bf16 rows are 128 B and fp32 rows 256 B wide at this alignment
 _FWD_UB_MARGIN = 4096  # fwd has no scratch; keep a margin on top of the buffer total
-_BWD_REDUCE_SCRATCH = 8192  # reduce_sum scratch is allocated by the compiler (7,520 B at h_blk=3072)
+# bwd only: a safe upper bound on the scratch the compiler allocates for T.reduce_sum(prod, ...).
+# It is NOT the size the compiler allocates: that size depends on (mhc, h_blk) and was at most
+# 16,448 B over 129 compile-only measurements (mhc=241, h_blk=64). The compiled kernel requests
+# only the space it needs; this constant is used by the host-side UB check alone, so it only
+# decides which h_blk is picked and which shapes are rejected before anything is compiled.
+_BWD_REDUCE_SCRATCH = 20480
 _FWD_H_BLK_LIMIT = 6144  # same upper bound as the TileKernels forward
 
 
