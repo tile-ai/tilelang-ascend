@@ -64,21 +64,36 @@ def test_expand_comprehensive(n0: int, n1: int, mhc_mult: int, h: int, expand_ex
     torch.testing.assert_close(x_grad_tl, x_ref.grad)
 
 
-@pytest.mark.parametrize(("mhc_mult", "h"), [(4, 6000), (8, 7168)])
-def test_expand_bwd_rejects_shapes_exceeding_ub(mhc_mult: int, h: int, expand_example) -> None:
+@pytest.mark.parametrize(("direction", "mhc_mult", "h"), [("bwd", 8192, 512), ("fwd", 8192, 512)])
+def test_expand_rejects_shapes_exceeding_ub(direction: str, mhc_mult: int, h: int, expand_example) -> None:
     import torch
 
-    o_grad = torch.randn(8, mhc_mult, h, dtype=torch.bfloat16, device="npu")
-    with pytest.raises(AssertionError, match="UB"):
-        expand_example.expand_to_mhc_bwd(o_grad)
+    n = 1
+    if direction == "bwd":
+        o_grad = torch.randn(n, mhc_mult, h, dtype=torch.bfloat16, device="npu")
+        with pytest.raises(AssertionError, match="UB"):
+            expand_example.expand_to_mhc_bwd(o_grad)
+    else:
+        x = torch.randn(n, h, dtype=torch.bfloat16, device="npu")
+        o = torch.empty(n, mhc_mult, h, dtype=torch.bfloat16, device="npu")
+        with pytest.raises(AssertionError, match="UB"):
+            expand_example.expand_to_mhc_fwd(x, o)
 
 
 @pytest.mark.parametrize("h", [7168, 4096])
-def test_expand_fwd_mhc8(h: int, expand_example, isolated_kernel_cache) -> None:
+def test_expand_mhc8(h: int, expand_example, isolated_kernel_cache) -> None:
     import torch
 
     n = 64
+    mhc = 8
     x = torch.randn(n, h, dtype=torch.bfloat16, device="npu")
-    o = torch.empty(n, 8, h, dtype=torch.bfloat16, device="npu")
+    o = torch.empty(n, mhc, h, dtype=torch.bfloat16, device="npu")
     expand_example.expand_to_mhc_fwd(x, o)
-    torch.testing.assert_close(o, expand_example.expand_to_mhc_fwd_ref(x, 8))
+    torch.testing.assert_close(o, expand_example.expand_to_mhc_fwd_ref(x, mhc))
+
+    o_grad = torch.randn(n, mhc, h, dtype=torch.bfloat16, device="npu")
+    x_grad_tl = expand_example.expand_to_mhc_bwd(o_grad)
+    x_ref = x.clone().requires_grad_()
+    torch.autograd.backward([expand_example.expand_to_mhc_fwd_ref(x_ref, mhc)], [o_grad])
+    assert x_ref.grad is not None
+    torch.testing.assert_close(x_grad_tl, x_ref.grad)

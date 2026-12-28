@@ -296,16 +296,9 @@ def _align_up_16(h: int) -> int:
 
 def _ub_bytes(mhc: int, h_pad: int, is_bwd: bool) -> int:
     """UB bytes the compiled kernel allocates for one (mhc, h_pad) pair."""
-    if not is_bwd:
-        return _fwd_h_blk_ub_bytes(mhc, h_pad, _select_fwd_h_blk(mhc, h_pad))
-    h_blk = _select_h_blk(h_pad)
-    tail = h_pad % h_blk
-    tile = (10 * mhc + 6) * h_blk
-    rem = (6 * mhc + 6) * tail
-    scratch = 0 if h_pad >= h_blk else 2 * mhc * tail
-    if h_pad < h_blk:
-        tile = 0
-    return tile + rem + scratch
+    if is_bwd:
+        return _bwd_h_blk_ub_bytes(mhc, h_pad, _select_bwd_h_blk(mhc, h_pad))
+    return _fwd_h_blk_ub_bytes(mhc, h_pad, _select_fwd_h_blk(mhc, h_pad))
 
 
 def _check_ub_fits(mhc: int, h_pad: int, is_bwd: bool) -> None:
