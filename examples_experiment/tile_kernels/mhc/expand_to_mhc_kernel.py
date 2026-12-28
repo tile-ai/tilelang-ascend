@@ -259,12 +259,12 @@ def _fwd_h_blk_ub_bytes(mhc: int, h_pad: int, h_blk: int) -> int:
     return (4 + 2 * mhc) * h_blk + (2 + 2 * mhc) * tail + 32
 
 
-def _select_fwd_h_blk(h: int) -> int:
+def _select_fwd_h_blk(mhc: int, h: int) -> int:
     """Prefer one whole-token tile when it fits in UB (contiguous mhc-row write, no tail)."""
-    if _fwd_h_blk_ub_bytes(4, h, h) <= _UB_CAPACITY_BYTES and h % 16 == 0:
+    if _fwd_h_blk_ub_bytes(mhc, h, h) <= _UB_CAPACITY_BYTES and h % 16 == 0:
         return h
     blk = _select_h_blk(h)
-    while blk > 16 and _fwd_h_blk_ub_bytes(4, h, blk) > _UB_CAPACITY_BYTES:
+    while blk > 16 and _fwd_h_blk_ub_bytes(mhc, h, blk) > _UB_CAPACITY_BYTES:
         blk //= 2
     return blk
 
@@ -297,7 +297,7 @@ def _align_up_16(h: int) -> int:
 def _ub_bytes(mhc: int, h_pad: int, is_bwd: bool) -> int:
     """UB bytes the compiled kernel allocates for one (mhc, h_pad) pair."""
     if not is_bwd:
-        return _fwd_h_blk_ub_bytes(mhc, h_pad, _select_fwd_h_blk(h_pad))
+        return _fwd_h_blk_ub_bytes(mhc, h_pad, _select_fwd_h_blk(mhc, h_pad))
     h_blk = _select_h_blk(h_pad)
     tail = h_pad % h_blk
     tile = (10 * mhc + 6) * h_blk
@@ -370,13 +370,13 @@ def expand_to_mhc_fwd(x: torch.Tensor, o: torch.Tensor | None = None) -> torch.T
     x = x.contiguous()
     num_vec_cores = _num_vec_cores(x.device)
     if h_pad == h:
-        kernel = _get_fwd_kernel(mhc, h, _select_fwd_h_blk(h), num_vec_cores)
+        kernel = _get_fwd_kernel(mhc, h, _select_fwd_h_blk(mhc, h), num_vec_cores)
         kernel(x, o)
     else:
         x_pad = torch.zeros(n, h_pad, dtype=x.dtype, device=x.device)
         x_pad[:, :h] = x
         o_pad = torch.empty(n, mhc, h_pad, dtype=x.dtype, device=x.device)
-        kernel = _get_fwd_kernel(mhc, h_pad, _select_fwd_h_blk(h_pad), num_vec_cores)
+        kernel = _get_fwd_kernel(mhc, h_pad, _select_fwd_h_blk(mhc, h_pad), num_vec_cores)
         kernel(x_pad, o_pad)
         o.copy_(o_pad[:, :, :h])
     return o

@@ -71,3 +71,14 @@ def test_expand_bwd_rejects_shapes_exceeding_ub(mhc_mult: int, h: int, expand_ex
     o_grad = torch.randn(8, mhc_mult, h, dtype=torch.bfloat16, device="npu")
     with pytest.raises(AssertionError, match="UB"):
         expand_example.expand_to_mhc_bwd(o_grad)
+
+
+@pytest.mark.parametrize("h", [7168, 4096])
+def test_expand_fwd_mhc8(h: int, expand_example, isolated_kernel_cache) -> None:
+    import torch
+
+    n = 64
+    x = torch.randn(n, h, dtype=torch.bfloat16, device="npu")
+    o = torch.empty(n, 8, h, dtype=torch.bfloat16, device="npu")
+    expand_example.expand_to_mhc_fwd(x, o)
+    torch.testing.assert_close(o, expand_example.expand_to_mhc_fwd_ref(x, 8))
