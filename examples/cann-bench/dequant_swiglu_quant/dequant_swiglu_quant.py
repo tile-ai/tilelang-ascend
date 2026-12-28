@@ -45,6 +45,9 @@ DEFAULT_ROWS = 2
 # Every row of a multi-row UB tile must start on a 32-byte boundary, so a multi-row tile's
 # column width is a multiple of 32; the columns beyond H are padded inside the tile.
 MULTIROW_TILE_ALIGN = 32
+# A GM->UB copy whose region the compiler clips (a padded tail tile) synchronizes internally on
+# event 0 of MTE2_V / MTE3_V / V_MTE2. Manual MTE2->V READY flags therefore start at this id.
+READY_EVENT_BASE = 2
 PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: False,
     tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: True,
@@ -130,8 +133,8 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
                                 T.copy(weight_scale[0, H_orig : H_orig + block_H], wsb_ub[0, 0, :])
                             if has_qs:
                                 T.copy(quant_scale[0, 0:block_H], qs_ub[0, 0, :])
-                        T.set_flag("mte2", "v", 0)
-                        T.wait_flag("mte2", "v", 0)
+                        T.set_flag("mte2", "v", READY_EVENT_BASE)
+                        T.wait_flag("mte2", "v", READY_EVENT_BASE)
                         T.tile.cast(a_ub, a_raw[0, :, :], "CAST_NONE", tile_elems)
                         T.tile.cast(b_ub, b_raw[0, :, :], "CAST_NONE", tile_elems)
                         if has_ws:
@@ -180,7 +183,7 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
                             T.copy(weight_scale[0, H_orig : H_orig + block_H], wsb_ub[0, 0, :])
                         if has_qs:
                             T.copy(quant_scale[0, 0:block_H], qs_ub[0, 0, :])
-                        T.set_flag("mte2", "v", 0)
+                        T.set_flag("mte2", "v", READY_EVENT_BASE)
 
                         for j in T.serial(0, n_full - 1):
                             cur = j % 2
@@ -198,9 +201,9 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
                                 T.copy(weight_scale[0, cb_n : cb_n + block_H], wsb_ub[nxt, 0, :])
                             if has_qs:
                                 T.copy(quant_scale[0, ca_n : ca_n + block_H], qs_ub[nxt, 0, :])
-                            T.set_flag("mte2", "v", nxt)
+                            T.set_flag("mte2", "v", READY_EVENT_BASE + nxt)
 
-                            T.wait_flag("mte2", "v", cur)
+                            T.wait_flag("mte2", "v", READY_EVENT_BASE + cur)
                             T.tile.cast(a_ub, a_raw[cur, :, :], "CAST_NONE", tile_elems)
                             T.tile.cast(b_ub, b_raw[cur, :, :], "CAST_NONE", tile_elems)
                             if has_ws:
@@ -229,7 +232,7 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
                         last = (n_full - 1) % 2
                         ca_l = (n_full - 1) * block_H
                         cb_l = H_orig + (n_full - 1) * block_H  # noqa: F841
-                        T.wait_flag("mte2", "v", last)
+                        T.wait_flag("mte2", "v", READY_EVENT_BASE + last)
                         T.tile.cast(a_ub, a_raw[last, :, :], "CAST_NONE", tile_elems)
                         T.tile.cast(b_ub, b_raw[last, :, :], "CAST_NONE", tile_elems)
                         if has_ws:
@@ -270,8 +273,8 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
                                 T.copy(weight_scale[0, pb_off:TwoH_orig], wsb_ub[0, 0, :], pad_value=0)
                             if has_qs:
                                 T.copy(quant_scale[0, pa_off:H_orig], qs_ub[0, 0, :], pad_value=0)
-                            T.set_flag("mte2", "v", 0)
-                            T.wait_flag("mte2", "v", 0)
+                            T.set_flag("mte2", "v", READY_EVENT_BASE)
+                            T.wait_flag("mte2", "v", READY_EVENT_BASE)
                             T.tile.cast(a_ub, a_raw[0, :, :], "CAST_NONE", tile_elems)
                             T.tile.cast(b_ub, b_raw[0, :, :], "CAST_NONE", tile_elems)
                             if has_ws:
@@ -310,7 +313,7 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
 
                         T.wait_flag("mte3", "mte2", 0)
                         T.copy(swiglu_ws[row_start : row_start + ROWS, 0:block_H], swiglu_ub[0, :, :])
-                        T.set_flag("mte2", "v", 0)
+                        T.set_flag("mte2", "v", READY_EVENT_BASE)
 
                         for j in T.serial(0, n_total - 1):
                             cur = j % 2
@@ -323,9 +326,9 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
                                 T.copy(swiglu_ws[row_start : row_start + ROWS, ca_n : ca_n + block_H], swiglu_ub[nxt, :, :], pad_value=0)
                             else:
                                 T.copy(swiglu_ws[row_start : row_start + ROWS, ca_n : ca_n + block_H], swiglu_ub[nxt, :, :])
-                            T.set_flag("mte2", "v", nxt)
+                            T.set_flag("mte2", "v", READY_EVENT_BASE + nxt)
 
-                            T.wait_flag("mte2", "v", cur)
+                            T.wait_flag("mte2", "v", READY_EVENT_BASE + cur)
                             T.tile.div(q_ub, swiglu_ub[cur, :, :], scale_tile)
                             T.tile.clamp(q_ub, q_ub, -128.0, 127.0, tile_elems)
                             T.tile.cast(q_fp16_ub, q_ub, "CAST_NONE", tile_elems)
@@ -337,7 +340,7 @@ def _make_main(M, H_orig, block_M, block_H, in_dtype, has_ws, has_qs, activate_l
 
                         last = (n_total - 1) % 2
                         ca_l = (n_total - 1) * block_H
-                        T.wait_flag("mte2", "v", last)
+                        T.wait_flag("mte2", "v", READY_EVENT_BASE + last)
                         T.tile.div(q_ub, swiglu_ub[last, :, :], scale_tile)
                         T.tile.clamp(q_ub, q_ub, -128.0, 127.0, tile_elems)
                         T.tile.cast(q_fp16_ub, q_ub, "CAST_NONE", tile_elems)

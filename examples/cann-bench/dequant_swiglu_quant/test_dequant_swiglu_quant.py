@@ -238,21 +238,26 @@ L1_CASES = [
     # Smallest padded tiles (block_H = 32).
     ("min_padded_h_fp16", 512, 16, torch.float16, False, False, True),
     ("min_padded_h_int32", 512, 8, torch.int32, True, False, True),
+    # An even number of column blocks with a remainder: the tail is reloaded while the READY
+    # flag of block 0 is still pending (per review).
+    ("remainder_h_fp16", 512, 1025, torch.float16, False, False, True),  # x = [512, 2050]
+    ("remainder_h_aligned_fp16", 512, 1536, torch.float16, False, False, False),  # 1024 + 512
+    ("remainder_h_int32", 512, 1537, torch.int32, True, True, False),  # 3 full blocks + 1 column
 ]
 
 # Coverage manifest (dimension -> number of L1/L2/Boundary cases covering it).
 COVERAGE_CATEGORY = "Vector"
 COVERAGE_MANIFEST = {
-    "D-DTYPE-fp16": 7,
+    "D-DTYPE-fp16": 9,
     "D-DTYPE-bf16": 5,
-    "D-DTYPE-int32": 14,
-    "D-SHAPE-ALIGNED": 17,
-    "D-SHAPE-UNALIGNED": 9,
+    "D-DTYPE-int32": 15,
+    "D-SHAPE-ALIGNED": 18,
+    "D-SHAPE-UNALIGNED": 11,
     "D-SHAPE-PRIME": 5,
     "D-SHAPE-EDGE": 5,
-    "D-PARAM-activate_left": 22,
-    "D-PARAM-quant_scale": 11,
-    "D-PARAM-weight_scale": 14,
+    "D-PARAM-activate_left": 23,
+    "D-PARAM-quant_scale": 12,
+    "D-PARAM-weight_scale": 15,
     "D-SPECIAL-ZERO": 1,
     "D-SPECIAL-INF": 1,
     "D-SPECIAL-NAN": 1,
