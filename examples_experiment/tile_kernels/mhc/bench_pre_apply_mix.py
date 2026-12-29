@@ -11,15 +11,20 @@ BW_peak is the measured copy peak of this device, do_bench(lambda: y.copy_(x)) w
 
 bwd reads the old x_grad and writes it back, so both are counted.
 
-torch eager baselines:
+torch eager baselines (each one is checked against the references below before anything is
+timed, see check_torch_baselines):
     fwd: torch.einsum("nm,nmh->nh", mix, x.float()).to(torch.bfloat16)
-         (x.float() * mix.unsqueeze(-1)).sum(1).to(torch.bfloat16)
+          (x.float() * mix.unsqueeze(-1)).sum(1).to(torch.bfloat16)
     bwd: the torch reference of DESIGN.md section 9.1 (autograd of (x * mix).sum(-2).bfloat16(),
          which also runs the forward of the reference), and the same gradients written out as
          eager operations (the x_grad expression is the one of section 9.1 for a non-zero initial
          x_grad):
-         x_grad   = (x_grad0.float() + mix.unsqueeze(-1) * o_grad.float().unsqueeze(1)).bfloat16()
-         mix_grad = (o_grad.float().unsqueeze(1) * x.float()).sum(-2)
+          x_grad   = (x_grad0.float() + mix.unsqueeze(-1) * o_grad.float().unsqueeze(1)).bfloat16()
+          mix_grad = (o_grad.float().unsqueeze(1) * x.float()).sum(-1)    # [n, mhc, h] -> [n, mhc]
+
+The references the kernel outputs are compared with (and the baselines too): the forward
+(x * mix.view(n, mhc, 1)).sum(-2).bfloat16() and golden_bwd below (autograd for mix_grad, the
+accumulate expression for x_grad), all with atol=1e-2, rtol=1e-3.
 
 Stand-alone (the CI legacy runner starts it from this directory and looks for the last line):
     python bench_pre_apply_mix.py [--cases INDEX ...]
@@ -64,6 +69,80 @@ def golden_bwd(x: torch.Tensor, mix: torch.Tensor, o_grad: torch.Tensor, x_grad0
     return x_grad_ref, mix_ref.grad.view(n, mhc)
 
 
+# ========== torch eager baselines (the functions that are timed) ==========
+
+
+def torch_fwd_einsum(x: torch.Tensor, mix: torch.Tensor) -> torch.Tensor:
+    """o[n, h] = sum_m mix[n, m] * x[n, m, h]."""
+    return torch.einsum("nm,nmh->nh", mix, x.float()).to(torch.bfloat16)
+
+
+def torch_fwd_mul_sum(x: torch.Tensor, mix: torch.Tensor) -> torch.Tensor:
+    """o[n, h] = sum_m mix[n, m] * x[n, m, h], as broadcast multiply then sum over mhc."""
+    return (x.float() * mix.unsqueeze(-1)).sum(1).to(torch.bfloat16)
+
+
+def torch_bwd_eager(x: torch.Tensor, mix: torch.Tensor, o_grad: torch.Tensor, x_grad0: torch.Tensor):
+    """(x_grad bf16, mix_grad fp32 [n, mhc]) written out as eager operations.
+
+    mix_grad[n, m] = sum_h o_grad[n, h] * x[n, m, h]: the product is [n, mhc, h], so the sum
+    runs over the last axis (hidden). x_grad accumulates on top of x_grad0.
+    """
+    x_grad_out = (x_grad0.float() + mix.unsqueeze(-1) * o_grad.float().unsqueeze(1)).to(torch.bfloat16)
+    mix_grad_out = (o_grad.float().unsqueeze(1) * x.float()).sum(-1)
+    return x_grad_out, mix_grad_out
+
+
+def torch_bwd_autograd(x: torch.Tensor, mix: torch.Tensor, o_grad: torch.Tensor):
+    """(x_grad bf16, mix_grad fp32 [n, mhc, 1]) through autograd of the DESIGN.md section 9.1
+    reference; x_grad here is the gradient of a zero-initialised x_grad (no accumulation)."""
+    x_ref, mix_ref = x.clone().requires_grad_(), mix.unsqueeze(-1).clone().requires_grad_()
+    torch.autograd.backward([(x_ref * mix_ref).sum(-2).bfloat16()], [o_grad])
+    return x_ref.grad, mix_ref.grad
+
+
+def check_torch_baselines(n: int = 64, mhc: int = MHC, h: int = 4096) -> None:
+    """Every torch baseline must compute the operator the kernel is compared with.
+
+    Each baseline is evaluated once on a small case and compared with the reference the script
+    already uses for the kernel outputs (atol=1e-2, rtol=1e-3). A baseline that computes another
+    operator -- for example a mix_grad reduced over the wrong axis -- fails here, before any
+    number is timed, instead of producing a wrong speedup.
+    """
+    x, mix, o_grad, x_grad0 = make_inputs(n, mhc, h)
+    o_ref = (x * mix.view(n, mhc, 1)).sum(-2).bfloat16()
+    x_grad_ref, mix_grad_ref = golden_bwd(x, mix, o_grad, x_grad0)
+    kwargs = {"atol": 1e-2, "rtol": 1e-3}
+
+    checks = [
+        ("fwd einsum", torch_fwd_einsum(x, mix), o_ref),
+        ("fwd mul-sum", torch_fwd_mul_sum(x, mix), o_ref),
+        ("bwd eager x_grad", torch_bwd_eager(x, mix, o_grad, x_grad0)[0], x_grad_ref),
+        ("bwd eager mix_grad", torch_bwd_eager(x, mix, o_grad, x_grad0)[1], mix_grad_ref),
+        ("bwd autograd mix_grad", torch_bwd_autograd(x, mix, o_grad)[1], mix_grad_ref.view(n, mhc, 1)),
+        # The autograd reference has no x_grad0, so its x_grad is the gradient on its own.
+        (
+            "bwd autograd x_grad",
+            torch_bwd_autograd(x, mix, o_grad)[0],
+            (mix.view(n, mhc, 1) * o_grad.float().unsqueeze(1)).to(torch.bfloat16),
+        ),
+    ]
+    for name, actual, expected in checks:
+        if tuple(actual.shape) != tuple(expected.shape):
+            raise AssertionError(
+                f"torch baseline '{name}' returns shape {tuple(actual.shape)}, the reference has "
+                f"{tuple(expected.shape)} (n={n}, mhc={mhc}, h={h}): the baseline computes another operator"
+            )
+        try:
+            torch.testing.assert_close(actual, expected, **kwargs)
+        except AssertionError as error:
+            raise AssertionError(
+                f"torch baseline '{name}' does not match the reference (atol={kwargs['atol']}, "
+                f"rtol={kwargs['rtol']}); the baseline computes another operator: {error}"
+            ) from error
+    print(f"torch baselines checked against the references on n={n} mhc={mhc} h={h}: {len(checks)} outputs match")
+
+
 def correctness_spot_check() -> None:
     """One small end-to-end case (fwd and bwd) against the golden, with the tolerance of the
     TileKernels test."""
@@ -94,15 +173,8 @@ def bench_fwd(n: int, h: int, mhc: int = MHC) -> dict:
     x, mix, _, _ = make_inputs(n, mhc, h)
     o = torch.empty(n, h, dtype=torch.bfloat16, device=_DEVICE)
     t_tl = do_bench(lambda: mhc_pre_apply_mix_fwd(x, mix, o))
-
-    def einsum() -> torch.Tensor:
-        return torch.einsum("nm,nmh->nh", mix, x.float()).to(torch.bfloat16)
-
-    def mul_sum() -> torch.Tensor:
-        return (x.float() * mix.unsqueeze(-1)).sum(1).to(torch.bfloat16)
-
-    t_einsum = do_bench(einsum)
-    t_mul_sum = do_bench(mul_sum)
+    t_einsum = do_bench(lambda: torch_fwd_einsum(x, mix))
+    t_mul_sum = do_bench(lambda: torch_fwd_mul_sum(x, mix))
     bytes_fwd, _ = io_bytes(n, mhc, h)
     return {"t_tl": t_tl, "t_einsum": t_einsum, "t_mul_sum": t_mul_sum, "bytes": bytes_fwd}
 
@@ -113,19 +185,8 @@ def bench_bwd(n: int, h: int, mhc: int = MHC) -> dict:
     # fill into the measurement). The values grow by at most |o_grad| per call and stay finite.
     x_grad = x_grad0.clone()
     t_tl = do_bench(lambda: mhc_pre_apply_mix_bwd(o_grad, x, mix, x_grad))
-
-    def autograd_ref() -> tuple:
-        x_ref, mix_ref = x.clone().requires_grad_(), mix.unsqueeze(-1).clone().requires_grad_()
-        torch.autograd.backward([(x_ref * mix_ref).sum(-2).bfloat16()], [o_grad])
-        return x_ref.grad, mix_ref.grad
-
-    def eager() -> tuple:
-        x_grad_out = (x_grad0.float() + mix.unsqueeze(-1) * o_grad.float().unsqueeze(1)).to(torch.bfloat16)
-        mix_grad_out = (o_grad.float().unsqueeze(1) * x.float()).sum(-2)
-        return x_grad_out, mix_grad_out
-
-    t_autograd = do_bench(autograd_ref)
-    t_eager = do_bench(eager)
+    t_autograd = do_bench(lambda: torch_bwd_autograd(x, mix, o_grad))
+    t_eager = do_bench(lambda: torch_bwd_eager(x, mix, o_grad, x_grad0))
     _, bytes_bwd = io_bytes(n, mhc, h)
     return {"t_tl": t_tl, "t_autograd": t_autograd, "t_eager": t_eager, "bytes": bytes_bwd}
 
@@ -149,6 +210,7 @@ def main() -> None:
     cases = BENCH_CASES if args.cases is None else [BENCH_CASES[i] for i in args.cases]
 
     correctness_spot_check()
+    check_torch_baselines()  # the baselines must compute the operator before their time is used
 
     bw_peak = measure_bw_peak()
     print(f"BW_peak (128 MiB fp32 copy): {bw_peak:.1f} GB/s")
