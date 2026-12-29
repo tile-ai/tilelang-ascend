@@ -24,14 +24,19 @@ all levels also run under pytest where a failure raises AssertionError):
             pipeline kernels, fp32/bf16) plus a no-overflow control; guards
             the rsqrt Newton term against 0 * inf = NaN (not covered by
             any cann-bench case)
+  Two-tile  pipeline kernel with n_num=2 and an unaligned tail (x=[64,1201]
+            fp16, [64,1500] fp32): the compiler's tail-padding helper runs
+            between the manual READY set/wait, so the manual flags must not
+            use event id 0 (not covered by any cann-bench case)
 
-Judgement: L0/L1/finite-large use mixed tolerance (assert_close); Boundary uses the
+Judgement: L0/L1/finite-large/two-tile use mixed tolerance (assert_close); Boundary uses the
 online cann-bench matched-ratio metric (both-NaN / both-±inf / finite
 mixed tolerance, ratio >= 0.99) — MERE/MARE are printed as diagnostics
 only.
 """
 
 import argparse
+import math
 import os
 import sys
 import zlib
@@ -42,7 +47,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 
 import tilelang  # noqa: E402
-from rms_norm import rms_norm  # noqa: E402
+from rms_norm import _select_tiling, rms_norm  # noqa: E402
 
 _DTYPE_MAP = {
     "float16": torch.float16,
@@ -323,6 +328,29 @@ def test_rms_norm_finite_large():
     assert not failures, f"finite large-value tests failed for: {failures}"
 
 
+# ========== Pipeline kernel with two tiles and an unaligned tail ==========
+# Not covered by any cann-bench case. With n_num=2 and a last tile narrower than block_N
+# (e.g. D=1201, block_N=1024 -> tail width 177), the compiler's tail-padding helper inside
+# copy_gm_to_ub runs between the manual MTE2->V READY set of tile 0 and its wait. That
+# helper hardcodes SetFlag/WaitFlag<HardEvent::MTE2_V>(0), so the manual flags must not use
+# event id 0 (see rms_norm.py). A kernel blocked on a flag shows up here as a hung test.
+# (name, shape, dtype, value_range)
+TWO_TILE_UNALIGNED_CASES = [
+    ("fp16_d1201", [64, 1201], "float16", (-1, 1)),  # review #1558: tail width 177
+    ("fp32_d1500", [64, 1500], "float32", (-1, 1)),  # tail width 476
+]
+
+
+def test_rms_norm_two_tile_unaligned_tail():
+    """n_num=2 with an unaligned tail: the tail-padding helper must not share event id 0."""
+    for name, shape, dtype, _ in TWO_TILE_UNALIGNED_CASES:
+        d = shape[-1]
+        _, block_n = _select_tiling(math.prod(shape[:-1]), d, dtype)
+        assert -(-d // block_n) == 2 and d % block_n != 0, f"{name}: expected n_num=2, unaligned tail"
+    failures = [name for name, shape, dtype, vr in TWO_TILE_UNALIGNED_CASES if not _run_case(name, shape, dtype, 1e-6, vr, level="l1")]
+    assert not failures, f"two-tile unaligned-tail tests failed for: {failures}"
+
+
 def main():
     parser = argparse.ArgumentParser(description="RMSNorm layered test suite (cann-bench cases)")
     parser.add_argument(
@@ -346,6 +374,7 @@ def main():
         test_rms_norm_boundary()
     if args.level == "all":
         test_rms_norm_finite_large()
+        test_rms_norm_two_tile_unaligned_tail()
 
     print("Test Passed!")
 

@@ -214,7 +214,12 @@ def _rms_norm_pipeline(S, D, block_M, block_N, eps=1e-6, dtype="float16"):
 
                 T.barrier_all()
 
-                # Pass 2: double buffer pipeline (three-way flag)
+                # Pass 2: double buffer pipeline (three-way flag).
+                # The manual MTE2->V READY flags use event ids 2/3 on purpose: the compiler's
+                # copy_gm_to_ub tail-padding helper (taken when the last tile is unaligned)
+                # hardcodes SetFlag/WaitFlag<HardEvent::MTE2_V>(0). An event is a single-bit
+                # flag, so sharing id 0 with a pending manual flag can merge two Sets, leaving
+                # a later Wait blocked forever (review comment on #1558).
                 T.set_flag("mte3", "mte2", 0)
                 T.set_flag("mte3", "mte2", 1)
 
@@ -222,7 +227,7 @@ def _rms_norm_pipeline(S, D, block_M, block_N, eps=1e-6, dtype="float16"):
                 T.wait_flag("mte3", "mte2", 0)
                 T.copy(A[row_start : row_start + ROWS, 0:block_N], a_ub_db[0, :, :])
                 T.copy(G[0:block_N], gamma_ub_db[0, :])
-                T.set_flag("mte2", "v", 0)
+                T.set_flag("mte2", "v", 2)
 
                 # Main body
                 for tile in T.serial(0, n_num - 1):
@@ -237,9 +242,9 @@ def _rms_norm_pipeline(S, D, block_M, block_N, eps=1e-6, dtype="float16"):
                         a_ub_db[nxt, :, :],
                     )
                     T.copy(G[col_nxt : col_nxt + block_N], gamma_ub_db[nxt, :])
-                    T.set_flag("mte2", "v", nxt)
+                    T.set_flag("mte2", "v", nxt + 2)
 
-                    T.wait_flag("mte2", "v", cur)
+                    T.wait_flag("mte2", "v", cur + 2)
                     if need_cast:
                         T.tile.cast(a_cal, a_ub_db[cur, :, :], CAST_NONE, ROWS * block_N)
                         T.tile.mul(a_cal, a_cal, inv_rms_tile)
@@ -265,7 +270,7 @@ def _rms_norm_pipeline(S, D, block_M, block_N, eps=1e-6, dtype="float16"):
                 last_stage = last_tile % 2
                 col_last = last_tile * block_N
 
-                T.wait_flag("mte2", "v", last_stage)
+                T.wait_flag("mte2", "v", last_stage + 2)
                 if need_cast:
                     T.tile.cast(a_cal, a_ub_db[last_stage, :, :], CAST_NONE, ROWS * block_N)
                     T.tile.mul(a_cal, a_cal, inv_rms_tile)

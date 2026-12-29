@@ -44,6 +44,7 @@
 | UB 容量 | A2/A3 的 UB 预算为 192 KB，按预算公式反推 block_M / block_N（见优化 1） |
 | 对齐要求 | 所有 UB buffer 需 32B 对齐（fp32 为 8 元素，fp16/bf16 为 16 元素） |
 | AIV flag 通道 | `mte3→mte2` ✅、`mte2→v` ✅、`v→mte3` ✅、`v→mte2` ❌（不可用，死锁）——决定 Pass 1 不可双缓冲 |
+| 事件编号与编译器 helper | 关闭自动同步时，`copy_gm_to_ub` 的尾块补零 helper 会硬编码使用 `MTE2_V` / `MTE3_V` / `V_MTE2` 的**事件 0**；手动 `set_flag` / `wait_flag` 不要在这些事件对上使用编号 0（见优化 8） |
 | `T.copy(UB→UB)` | 走 MTE2 引擎（DMA），不能与 GM→UB 重叠（见优化 6） |
 
 ### 算法约束
@@ -123,6 +124,27 @@ T.tile.mul(newton_ub, newton_ub, sum_sq_row)  # y0² · min(x, FLT_MAX)，不再
 
 **实现**：参考 [reduction guide](guide.md) 的流水/同步章节与 [pipeline 与 CV overlap](../common/pipeline_and_cv_overlap.md)。Pass 1 不可双缓冲（见本文“Pass 2 Double Buffer”一节）。
 
+**事件编号约束（必须）**：手动 `T.set_flag` / `T.wait_flag` 的事件编号不能与编译器生成的事件重合。`T.copy`（GM→UB）遇到尾块（有效宽度小于整块宽度，如 D=1201、block_N=1024 时的 177）时，生成的 `copy_gm_to_ub` 会先执行补零 helper，其中硬编码了 `SetFlag/WaitFlag<HardEvent::MTE2_V>(0)`（以及 `MTE3_V`、`V_MTE2` 的事件 0）。这些指令不出现在 Python 源码里，只能从生成的代码中看到。
+
+事件是单比特标志而不是计数器：同一个编号上连续两次 `set_flag` 可能合并成一次，随后的第二次 `wait_flag` 就会永远等待。这类错误与时序相关，不一定能稳定复现。RMSNorm 的教训：手动 MTE2→V 事件用 0/1 时，`n_num=2` 且尾块不对齐的输入（`x=[64,1201]` fp16）会让尾块加载恰好插在手动事件 0 的 set 与 wait 之间：
+
+```python
+T.set_flag("mte2", "v", 0)  # 手动 READY（tile 0）
+T.copy(A[..., col_nxt : col_nxt + block_N], a_ub_db[nxt, :, :])  # 尾块：helper 内部 Set/Wait MTE2_V(0)
+T.wait_flag("mte2", "v", 0)  # 可能永远等不到
+```
+
+修法：事件 0 留给 helper，手动 MTE2→V 事件改用其它编号：
+
+```python
+T.set_flag("mte2", "v", 2)  # 预取 tile 0
+T.set_flag("mte2", "v", nxt + 2)  # 预取 tile nxt
+T.wait_flag("mte2", "v", cur + 2)  # 消费 tile cur
+T.wait_flag("mte2", "v", last_stage + 2)  # 消费尾块
+```
+
+排查方法：在 tilelang 缓存目录（环境变量 `TILELANG_CACHE_DIR`，默认 `~/.tilelang/cache`）下找到该 kernel 的 `kernel.cu`，检查 `SetFlag` / `WaitFlag` 使用的编号，以及它们与 `copy_gm_to_ub` 调用的先后顺序。
+
 **收益**：大 D case 耗时下降 10-17%
 
 ---
@@ -153,6 +175,7 @@ profiler 子进程清除 `linecache.cache`，导致 `OSError: could not get sour
 - [ ] UB buffer 无 `tmp_ub` 命名？
 - [ ] mul_add_dst 已实测验证？
 - [ ] Pass 2 Double Buffer 已实施（n_num>1）？
+- [ ] 手动 flag 的事件编号已避开编译器 helper 占用的事件 0（MTE2→V 用 2/3）？
 - [ ] Pass 1 保持串行（barrier_all）？
 
 ---
