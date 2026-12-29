@@ -31,10 +31,10 @@ Strategy:
     narrower than h_blk (hidden < 64), x_grad is written back one row per copy;
   - h_blk is derived on the host from the UB budget of one vector core; shapes whose kernel
     would need more UB than that are rejected before anything is compiled. The bwd budget
-    reserves a fixed upper bound of 20,480 bytes for the scratch the compiler allocates for the
-    reduce_sum (its real size varies with mhc and h_blk), so bwd accepts mhc up to 225 at any
-    hidden and rejects mhc >= 226 before anything is compiled; the tiles get narrower as mhc
-    grows.
+    reserves a fixed upper bound of 28,672 bytes for the scratch the compiler allocates for the
+    reduce_sum (its real size varies with mhc and h_blk and is at most 20,800 bytes over every
+    configuration the host can pick), so bwd accepts mhc up to 215 at any hidden and rejects
+    mhc >= 216 before anything is compiled; the tiles get narrower as mhc grows.
 
 The host entry points keep the TileKernels signatures. They only assert shape, dtype and
 contiguity, choose h_blk, check the UB budget, query the number of vector cores of the
@@ -66,11 +66,14 @@ _UB_CAPACITY_BYTES = 196352  # what the generated code hands to pipe.InitBuffer 
 _H_BLK_ALIGN = 64  # bf16 rows are 128 B and fp32 rows 256 B wide at this alignment
 _FWD_UB_MARGIN = 4096  # fwd has no scratch; keep a margin on top of the buffer total
 # bwd only: a safe upper bound on the scratch the compiler allocates for T.reduce_sum(prod, ...).
-# It is NOT the size the compiler allocates: that size depends on (mhc, h_blk) and was at most
-# 16,448 B over 129 compile-only measurements (mhc=241, h_blk=64). The compiled kernel requests
-# only the space it needs; this constant is used by the host-side UB check alone, so it only
-# decides which h_blk is picked and which shapes are rejected before anything is compiled.
-_BWD_REDUCE_SCRATCH = 20480
+# It is NOT the size the compiler allocates: that size depends on (mhc, h_blk). The bound comes
+# from a complete evaluation of the compiler's own planner (reduce_2d_v2::Reduce2DScratchElements
+# in src/tl_templates/ascend/reduce_2d_v2.h) over all 989 (mhc, h_blk) configurations the host
+# can pick with this bound; the largest real scratch among them is 20,800 B (mhc=71, h_blk=192)
+# and none exceeds the UB. The compiled kernel requests only the space it needs; this constant is
+# used by the host-side UB check alone, so it only decides which h_blk is picked and which shapes
+# are rejected before anything is compiled.
+_BWD_REDUCE_SCRATCH = 28672
 _FWD_H_BLK_LIMIT = 6144  # same upper bound as the TileKernels forward
 
 

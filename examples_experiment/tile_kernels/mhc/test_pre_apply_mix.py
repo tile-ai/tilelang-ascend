@@ -4,13 +4,17 @@ Layers (DESIGN.md section 9):
   L0        the TileKernels test grid (20 shapes; fwd then bwd on each), the x_grad accumulate
             semantics, the return-value contract and the performance sentinels
   L1        functional: hidden that is not a multiple of 64 (clipped tail tile), mhc != 4,
-            very small n / hidden; plus the bwd UB budget: the shapes that used to overrun the UB
-            (the host now tiles them smaller), the largest supported mhc, and a compile-only check
-            that the scratch bound of the host-side check is not smaller than the scratch the
-            compiler really allocates
+             very small n / hidden; plus the bwd UB budget: the shapes that used to overrun the UB
+             (the host now tiles them smaller), the reviewer's mhc=75 / hidden=384 shape (the
+             20,480 B scratch bound let it through and it overran the UB by 1,376 B), the largest
+             supported mhc, and two compile-only checks of the scratch bound of the host-side
+             check: the bound is not smaller than the scratch the compiler really allocates for
+             a list of (mhc, h_blk) pairs read out of the generated code, and a complete
+             enumeration of every (mhc, h_blk) the host can pick, evaluated with the compiler's
+             own planner
   L2        negative: wrong dtype, mismatched shapes and non-contiguous tensors must be rejected;
-            bwd shapes that do not fit into the UB of one vector core must be rejected on the host,
-            before anything is compiled or launched
+             bwd shapes that do not fit into the UB of one vector core must be rejected on the host,
+             before anything is compiled or launched
   Boundary  legal special values: all-zero o_grad, all-zero mix, NaN / Inf propagation
 
 The file is both a Pytest module and a stand-alone layered runner. CI runs it through
@@ -18,7 +22,8 @@ ci/operator_test_manifest.yaml; every test_* function raises AssertionError when
 is not met. Stand-alone:
     python examples_experiment/tile_kernels/mhc/test_pre_apply_mix.py --level l0|l1|l2|boundary|all
 L0 / L1 print [PRECISION_PASS] / [PRECISION_FAIL] and decide the exit code; L2 and Boundary print
-[BOUNDARY_PASS] / [BOUNDARY_WARN] and are only recorded.
+[BOUNDARY_PASS] / [BOUNDARY_WARN] and are only recorded. The scratch enumeration needs a C++
+compiler on the host; without one it is skipped by pytest and prints [SKIP] in --level mode.
 
 Accuracy (DESIGN.md section 9.3): every output has to pass
 torch.testing.assert_close(atol=1e-2, rtol=1e-3) -- the tolerance of the original TileKernels
@@ -36,7 +41,10 @@ import argparse
 import importlib.util
 import math
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import ModuleType
@@ -414,14 +422,18 @@ _L1_CASES = [
     # the host used to under-estimate (the kernel still fitted).
     ("ub_fit_mhc8_h1728", 64, 8, 1728, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
     ("ub_fit_mhc80_h192", 64, 80, 192, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
-    ("ub_boundary_mhc225_h128", 64, 225, 128, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
+    ("ub_boundary_mhc215_h128", 64, 215, 128, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
     ("ub_fits_mhc48_h256", 64, 48, 256, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
+    # With the previous 20,480 B scratch bound the host picked h_blk=192 for this shape, estimated
+    # 196,224 B and let it through; the compiled kernel needed 21,984 B of scratch and overran the
+    # UB by 1,376 B. With the 28,672 B bound it is tiled at h_blk=128 and has to run correctly.
+    ("ub_fit_mhc75_h384", 64, 75, 384, "std", ["D-PARAM-mhc", "D-SHAPE-ALIGNED", "D-PARAM-hidden"]),
     ("valrange_s", 1024, 4, 1024, "small", ["D-VALRANGE-S"]),
     ("valrange_m", 1024, 4, 1024, "medium", ["D-VALRANGE-M"]),
     ("valrange_l", 1024, 4, 64, "large", ["D-VALRANGE-L"]),
     ("valrange_asym", 1024, 4, 1024, "asym", ["D-VALRANGE-ASYM"]),
 ]
-_L1_SMOKE = frozenset({"tail_1_small", "edge_h1", "mhc2", "valrange_l", "ub_fit_mhc8_h1728", "ub_fit_mhc80_h192"})
+_L1_SMOKE = frozenset({"tail_1_small", "edge_h1", "mhc2", "valrange_l", "ub_fit_mhc8_h1728", "ub_fit_mhc80_h192", "ub_fit_mhc75_h384"})
 
 
 def _uniform(low: float, high: float, *shape: int) -> torch.Tensor:
@@ -573,18 +585,18 @@ def test_pre_apply_mix_l2(name: str, mix_kernel, isolated_kernel_cache) -> None:
 # ========== L2: bwd shapes that do not fit into the UB of one vector core ==========
 # The host derives h_blk from the UB budget and refuses a shape before anything is compiled when
 # even the smallest tile (h_blk = 64) does not fit. With the fixed scratch bound of the kernel
-# module that is mhc >= 226 for bwd, whatever hidden is.
+# module that is mhc >= 216 for bwd, whatever hidden is.
 
 
 def _ub_reject_cases() -> list:
     """[(name, mhc, hidden, tags)]: bwd shapes the host has to refuse before compiling."""
     return [
-        # The reviewer's crash shape: the host used to under-estimate the reduce scratch, let the
-        # call through with 195,200 B and the kernel then touched UB beyond the 196,352 B of one
-        # vector core.
+        # The reviewer's crash shape of the first review round: the host used to under-estimate the
+        # reduce scratch, let the call through with 195,200 B and the kernel then touched UB beyond
+        # the 196,352 B of one vector core.
         ("ub_reject_mhc240_h128", 240, 128, ["D-EXC-SHAPE"]),
-        # The first mhc past the limit; mhc=225 is still accepted (L1 ub_boundary_mhc225_h128).
-        ("ub_reject_mhc226_h128", 226, 128, ["D-EXC-SHAPE"]),
+        # The first mhc past the limit; mhc=215 is still accepted (L1 ub_boundary_mhc215_h128).
+        ("ub_reject_mhc216_h128", 216, 128, ["D-EXC-SHAPE"]),
     ]
 
 
@@ -627,21 +639,38 @@ def test_pre_apply_mix_l2_ub_reject(mhc: int, hidden: int, mix_kernel, isolated_
 
 # ========== bwd reduce scratch: the host-side bound against the compiler ==========
 # The host-side UB check of bwd reserves mix_kernel._BWD_REDUCE_SCRATCH bytes for the scratch the
-# compiler allocates for T.reduce_sum. The real size varies with (mhc, h_blk). This compile-only
-# check reads it out of the generated code for the pairs with the largest measured scratch and for
-# the ends of the supported range, so that the bound is known to cover what the compiler does.
+# compiler allocates for T.reduce_sum. The real size varies with (mhc, h_blk). Two compile-only
+# checks tie the bound to the compiler:
+#   test_pre_apply_mix_bwd_scratch_bound      the scratch read out of the generated code for a list
+#                                             of (mhc, h_blk) pairs must not exceed the bound, and
+#                                             must equal what the compiler's planner computes;
+#   test_pre_apply_mix_bwd_scratch_enumeration the planner is evaluated over every (mhc, h_blk)
+#                                             the host can pick with the bound (complete, not a
+#                                             sample): none may exceed the UB and the bound must
+#                                             cover the largest real scratch.
 
-# (mhc, h_blk). A pair wider than the bwd limit of its mhc is compiled at that limit instead.
+# (mhc, h_blk). A pair wider than the bwd limit of its mhc is compiled at that limit instead. The
+# mhc values have to be ones the host accepts (with the 28,672 B bound, mhc >= 216 is refused before
+# anything is compiled), so the former (225, 64) and (224, 64) became (215, 64) and (214, 64).
+# mhc values that are not multiples of 8 and the configurations with the largest real scratch are
+# in on purpose: the previous 20,480 B bound came from measurements at mhc divisible by 8 and
+# missed (mhc=75, h_blk=192), whose kernel overran the UB by 1,376 B.
 _SCRATCH_CHECK_PAIRS = (
-    (225, 64),
-    (224, 64),
+    (215, 64),
+    (214, 64),
     (192, 64),
     (160, 64),
     (128, 64),
     (112, 128),
     (96, 128),
     (80, 192),
+    (75, 128),
+    (74, 128),
+    (73, 192),
     (72, 192),
+    (71, 192),  # largest real scratch of all reachable configurations: 20,800 B
+    (70, 192),
+    (69, 192),
     (64, 192),
     (56, 256),
     (56, 192),
@@ -660,30 +689,127 @@ _SCRATCH_CHECK_PAIRS = (
 # end, SIZE is the scratch the compiler allocates after them.
 _TMP_UB = re.compile(r"tmp_ub = ascend_ub\.GetWithOffset<uint8_t>\((\d+), (\d+)\)")
 
+# Host program that evaluates the compiler's own Reduce2D v2 planner over the bwd configurations.
+# src/tl_templates/ascend/reduce_2d_v2.h is constexpr-only and does not need the Ascend libraries,
+# so any host C++ compiler can run it. argv: UB bytes, scratch bound of the host-side check, h_blk
+# alignment. One line "mhc h_blk declared_bytes scratch_bytes" per configuration the host can pick.
+_SCRATCH_ORACLE_CPP = r"""
+#include "reduce_2d_v2.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+int main(int argc, char **argv) {
+  if (argc != 4) {
+    return 2;
+  }
+  // Signed arithmetic throughout: for a large mhc the room left for the tile goes negative, and
+  // an unsigned evaluation would wrap around instead of rejecting the mhc.
+  const int64_t ub = strtoll(argv[1], nullptr, 10);
+  const int64_t bound = strtoll(argv[2], nullptr, 10);
+  const int64_t align = strtoll(argv[3], nullptr, 10);
+  for (int64_t mhc = 1;; ++mhc) {
+    const int64_t pad_mhc = (mhc + 7) / 8 * 8;
+    const int64_t room = ub - 8 * pad_mhc - bound;
+    const int64_t h_max = room <= 0 ? 0 : room / (12 * (mhc + 1)) / align * align;
+    if (h_max < align) {  // the host refuses this mhc, and every larger one, before compiling
+      break;
+    }
+    for (int64_t h = align; h <= h_max; h += align) {
+      const int64_t declared = 12 * (mhc + 1) * h + 8 * pad_mhc;
+      // T.reduce_sum(prod, mg_ub[0:mhc], dim=-1): mhc rows, h columns, physical row pitch h,
+      // clear = true.
+      const int64_t scratch = reduce2d_v2::Reduce2DScratchElements(
+                                  static_cast<uint32_t>(mhc), static_cast<uint32_t>(h),
+                                  static_cast<uint32_t>(h), true) * 4;
+      printf("%lld %lld %lld %lld\n", static_cast<long long>(mhc), static_cast<long long>(h),
+             static_cast<long long>(declared), static_cast<long long>(scratch));
+    }
+  }
+  return 0;
+}
+"""
+_scratch_oracle_cache: dict = {}
+
+
+class _ScratchOracleUnavailable(Exception):
+    """The planner cannot be evaluated on this host (no C++ compiler or no header)."""
+
+
+def _scratch_oracle() -> tuple:
+    """(binary, reason): the compiled planner program for this host, built once per process into
+    a temporary directory outside the repository. `binary` is None with the reason when no C++
+    compiler or no compiler header was found. Raises RuntimeError when the compiler is there but
+    cannot build the program."""
+    if "result" not in _scratch_oracle_cache:
+        _scratch_oracle_cache["result"] = _build_scratch_oracle()
+    return _scratch_oracle_cache["result"]
+
+
+def _build_scratch_oracle() -> tuple:
+    compiler = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        return None, "no C++ compiler (c++, g++ or clang++) found on the host"
+    header_dir = Path(__file__).resolve().parents[3] / "src" / "tl_templates" / "ascend"
+    if not (header_dir / "reduce_2d_v2.h").is_file():
+        return None, f"reduce_2d_v2.h not found under {header_dir}"
+    workdir = tempfile.TemporaryDirectory(prefix="pre_apply_mix_scratch_")  # TMPDIR or the system temp dir
+    _scratch_oracle_cache["workdir"] = workdir  # keeps the directory alive until the process ends
+    source, binary = Path(workdir.name) / "scratch_oracle.cpp", Path(workdir.name) / "scratch_oracle"
+    source.write_text(_SCRATCH_ORACLE_CPP)
+    command = [compiler, "-std=c++17", "-O2", "-I", str(header_dir), "-o", str(binary), str(source)]
+    try:
+        subprocess.run(command, check=True, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"building the reduce scratch planner timed out: {' '.join(command)}") from error
+    except (subprocess.CalledProcessError, OSError) as error:
+        output = getattr(error, "stderr", "") or str(error)
+        raise RuntimeError(f"building the reduce scratch planner failed: {' '.join(command)}\n{output}") from error
+    return binary, ""
+
+
+def _run_scratch_oracle(oracle, mix_kernel: ModuleType) -> list:
+    """[(mhc, h_blk, declared_bytes, scratch_bytes)] for every bwd (mhc, h_blk) the host can pick
+    with the current scratch bound of the kernel module."""
+    command = [str(oracle), str(mix_kernel._UB_CAPACITY_BYTES), str(mix_kernel._BWD_REDUCE_SCRATCH), str(mix_kernel._H_BLK_ALIGN)]
+    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=120)
+    return [tuple(int(value) for value in line.split()) for line in result.stdout.splitlines()]
+
 
 def measure_bwd_reduce_scratch(mix_kernel: ModuleType) -> list:
     """Compile bwd (no launch) for the pairs of _SCRATCH_CHECK_PAIRS; returns
-    [(mhc, h_blk, scratch, declared_end, host_estimate)]."""
+    [(mhc, h_blk, scratch, declared_end, planned_scratch, host_estimate)] with planned_scratch =
+    what the compiler's planner computes for the pair (None when it cannot run on this host)."""
     rows = []
     num_vec_cores = mix_kernel._num_vec_cores(torch.device(_DEVICE))
     for mhc, h_blk in _SCRATCH_CHECK_PAIRS:
-        h_blk = min(h_blk, mix_kernel._h_blk_limits(mhc)[1])
+        h_max = mix_kernel._h_blk_limits(mhc)[1]
+        assert h_max >= mix_kernel._H_BLK_ALIGN, (
+            f"mhc={mhc}: the host refuses this mhc for bwd under the current scratch bound (largest "
+            f"h_blk {h_max}), so there is no kernel to compile; keep _SCRATCH_CHECK_PAIRS to accepted mhc values"
+        )
+        h_blk = min(h_blk, h_max)
         if any(row[:2] == (mhc, h_blk) for row in rows):
             continue  # the pair was clamped onto one that is already compiled
         source = mix_kernel._pre_apply_mix_bwd_kernel(mhc, h_blk, h_blk, num_vec_cores).get_kernel_source()
         match = _TMP_UB.search(source)
         assert match is not None, f"the generated bwd kernel for mhc={mhc} h_blk={h_blk} has no tmp_ub"
         scratch, declared_end = int(match.group(1)), int(match.group(2))
-        rows.append((mhc, h_blk, scratch, declared_end, mix_kernel._ub_bytes(mhc, h_blk, True)))
+        rows.append((mhc, h_blk, scratch, declared_end, None, mix_kernel._ub_bytes(mhc, h_blk, True)))
+    oracle, _reason = _scratch_oracle()
+    if oracle is not None:
+        planned = {(mhc, h_blk): scratch for mhc, h_blk, _declared, scratch in _run_scratch_oracle(oracle, mix_kernel)}
+        rows = [(*row[:4], planned[row[:2]], row[5]) for row in rows]
     return rows
 
 
 def check_bwd_reduce_scratch(mix_kernel: ModuleType) -> list:
-    """The scratch the compiler allocates must not exceed the bound of the host-side check, and
-    the host estimate must be an upper bound of the UB the compiled kernel really needs."""
+    """The scratch the compiler allocates must not exceed the bound of the host-side check, the
+    host estimate must be an upper bound of the UB the compiled kernel really needs, and the
+    compiler's planner (when it can be run on this host) must give the same scratch."""
     rows = measure_bwd_reduce_scratch(mix_kernel)
     bound = mix_kernel._BWD_REDUCE_SCRATCH
-    for mhc, h_blk, scratch, declared_end, host_estimate in rows:
+    for mhc, h_blk, scratch, declared_end, planned, host_estimate in rows:
         assert declared_end + bound == host_estimate, (
             f"mhc={mhc} h_blk={h_blk}: the declared buffers end at {declared_end} B, the host formula says {host_estimate - bound} B"
         )
@@ -694,16 +820,132 @@ def check_bwd_reduce_scratch(mix_kernel: ModuleType) -> list:
         assert declared_end + scratch <= host_estimate, (
             f"mhc={mhc} h_blk={h_blk}: the kernel needs {declared_end + scratch} B, the host estimates {host_estimate} B"
         )
+        if planned is not None:
+            assert planned == scratch, (
+                f"mhc={mhc} h_blk={h_blk}: the generated code allocates {scratch} B of reduce scratch, the "
+                f"compiler's planner computes {planned} B"
+            )
     return rows
 
 
-# Compiling the pairs above takes minutes (the mhc=225 kernel alone 17 s), so this waits for the
-# scheduled full run like the other non-core cases.
+# Compiling the pairs above takes minutes (the mhc=215 kernel alone about 17 s), so this waits for
+# the scheduled full run like the other non-core cases.
 @pytest.mark.low_priority
 def test_pre_apply_mix_bwd_scratch_bound(mix_kernel, isolated_kernel_cache) -> None:
     rows = check_bwd_reduce_scratch(mix_kernel)
-    for mhc, h_blk, scratch, declared_end, host_estimate in rows:
-        print(f"  mhc={mhc} h_blk={h_blk}: reduce scratch {scratch} B, declared buffers {declared_end} B, host estimate {host_estimate} B")
+    for mhc, h_blk, scratch, declared_end, planned, host_estimate in rows:
+        planned_text = f", planner {planned} B" if planned is not None else " (planner not available on this host)"
+        print(
+            f"  mhc={mhc} h_blk={h_blk}: reduce scratch {scratch} B{planned_text}, declared buffers {declared_end} B, host estimate {host_estimate} B"
+        )
+
+
+_ORACLE_HIDDENS = (1, 63, 64, 65, 128, 384, 1000, 1728, 4097, 7168, 20000)
+
+
+def _largest_accepted_mhc(mix_kernel: ModuleType) -> int:
+    """Largest mhc for which the kernel module still allows a bwd h_blk (its limit shrinks with
+    mhc, so the first refusal ends the range)."""
+    mhc = 0
+    while mix_kernel._h_blk_limits(mhc + 1)[1] >= mix_kernel._H_BLK_ALIGN:
+        mhc += 1
+        assert mhc < 100000, "the bwd h_blk limit of the kernel module never drops below 64"
+    return mhc
+
+
+def check_bwd_scratch_enumeration(mix_kernel: ModuleType) -> dict:
+    """The compiler's planner over every bwd (mhc, h_blk) the host can pick with the kernel
+    module's scratch bound (no kernel is compiled or launched). Raises AssertionError when the
+    enumerated range is not what the kernel module allows, when any configuration needs more UB
+    than one vector core has, or when the bound does not cover the largest real scratch;
+    _ScratchOracleUnavailable when the planner cannot be run on this host."""
+    oracle, reason = _scratch_oracle()
+    if oracle is None:
+        raise _ScratchOracleUnavailable(reason)
+    bound, capacity, align = mix_kernel._BWD_REDUCE_SCRATCH, mix_kernel._UB_CAPACITY_BYTES, mix_kernel._H_BLK_ALIGN
+    rows = _run_scratch_oracle(oracle, mix_kernel)
+    assert rows, "the planner enumerated no (mhc, h_blk) configuration"
+
+    # 1. The enumerated range must be exactly the kernel module's rule: for every accepted mhc the
+    #    configurations are all 64-aligned h_blk from 64 to _h_blk_limits(mhc)[1], the mhc after
+    #    the last one is refused by the module, and whatever hidden is asked for, the h_blk the
+    #    host selects is one of the enumerated ones.
+    mhcs = sorted({row[0] for row in rows})
+    blocks_by_mhc = {}
+    for mhc, h_blk, _declared, _scratch in rows:
+        blocks_by_mhc.setdefault(mhc, []).append(h_blk)
+    for mhc in mhcs:
+        h_max = mix_kernel._h_blk_limits(mhc)[1]
+        assert h_max >= align, f"mhc={mhc} is enumerated, but the kernel module allows no bwd h_blk for it"
+        assert blocks_by_mhc[mhc] == list(range(align, h_max + 1, align)), (
+            f"mhc={mhc}: the enumeration lists h_blk {blocks_by_mhc[mhc]}, the kernel module allows {list(range(align, h_max + 1, align))}"
+        )
+        for hidden in _ORACLE_HIDDENS:
+            selected = mix_kernel._select_h_blk(hidden, h_max)
+            assert selected in blocks_by_mhc[mhc], (
+                f"mhc={mhc} hidden={hidden}: the host selects h_blk={selected}, which the enumeration does not cover"
+            )
+    max_mhc = _largest_accepted_mhc(mix_kernel)
+    assert max_mhc == mhcs[-1], f"the largest mhc the kernel module accepts for bwd is {max_mhc}, the enumeration stopped at mhc={mhcs[-1]}"
+    mix_kernel._check_ub_fits(max_mhc, align, is_bwd=True)
+    try:
+        mix_kernel._check_ub_fits(max_mhc + 1, align, is_bwd=True)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(f"mhc={max_mhc + 1} passes the host-side UB check of the kernel module at h_blk={align}")
+
+    # 2. The declared bytes of the program are the kernel module's formula, and the host estimate
+    #    (declared + bound) fits the UB for every enumerated configuration.
+    for mhc, h_blk, declared, _scratch in rows:
+        assert declared + bound == mix_kernel._ub_bytes(mhc, h_blk, True), (
+            f"mhc={mhc} h_blk={h_blk}: the program counts {declared} B of declared buffers, the kernel "
+            f"module {mix_kernel._ub_bytes(mhc, h_blk, True) - bound} B"
+        )
+        assert declared + bound <= capacity, f"mhc={mhc} h_blk={h_blk}: the host estimate {declared + bound} B exceeds the UB"
+
+    # 3. What the compiled kernel really needs: no configuration may exceed the UB, and the bound
+    #    must cover the largest scratch.
+    over = [row for row in rows if row[2] + row[3] > capacity]
+    assert not over, (
+        f"{len(over)} of {len(rows)} bwd configurations need more UB than one vector core has, for example "
+        + "; ".join(f"mhc={m} h_blk={h}: {d} B + {s} B = {d + s} B" for m, h, d, s in over[:5])
+        + f" > {capacity} B"
+    )
+    largest = max(rows, key=lambda row: row[3])
+    assert largest[3] <= bound, (
+        f"the compiler's planner needs {largest[3]} B of reduce scratch at mhc={largest[0]} h_blk={largest[1]}, "
+        f"more than the {bound} B the host-side check reserves"
+    )
+    return {
+        "configurations": len(rows),
+        "max_mhc": mhcs[-1],
+        "overflow": len(over),
+        "largest_scratch": largest,
+        "worst_total": max(rows, key=lambda row: row[2] + row[3]),
+        "capacity": capacity,
+        "bound": bound,
+    }
+
+
+def _format_enumeration(stats: dict) -> str:
+    mhc, h_blk, _declared, scratch = stats["largest_scratch"]
+    wm, wh, wd, ws = stats["worst_total"]
+    return (
+        f"{stats['configurations']} (mhc, h_blk) configurations for mhc 1..{stats['max_mhc']}, "
+        f"{stats['overflow']} exceed the {stats['capacity']} B of one vector core; largest reduce "
+        f"scratch {scratch} B at mhc={mhc} h_blk={h_blk} (bound {stats['bound']} B); largest total "
+        f"{wd + ws} B at mhc={wm} h_blk={wh}"
+    )
+
+
+@pytest.mark.low_priority
+def test_pre_apply_mix_bwd_scratch_enumeration(mix_kernel) -> None:
+    try:
+        stats = check_bwd_scratch_enumeration(mix_kernel)
+    except _ScratchOracleUnavailable as error:
+        pytest.skip(f"the compiler's reduce planner cannot be evaluated on this host: {error}")
+    print(f"  {_format_enumeration(stats)}")
 
 
 # ========== Boundary: legal special values (NaN / Inf positions, then tolerance) ==========
@@ -793,12 +1035,12 @@ def test_pre_apply_mix_boundary(name: str, mix_kernel, isolated_kernel_cache) ->
 # Coverage summary of the cases above (the checker takes the larger of this and the tag counts).
 # No dimension is exempt: the operator is a floating-point Reduction with tiling.
 COVERAGE_MANIFEST = {
-    "D-DTYPE-bf16": 41,
-    "D-DTYPE-fp32": 41,
-    "D-PARAM-direction": 41,
-    "D-PARAM-mhc": 8,
-    "D-PARAM-hidden": 15,
-    "D-SHAPE-ALIGNED": 6,
+    "D-DTYPE-bf16": 42,
+    "D-DTYPE-fp32": 42,
+    "D-PARAM-direction": 42,
+    "D-PARAM-mhc": 9,
+    "D-PARAM-hidden": 16,
+    "D-SHAPE-ALIGNED": 7,
     "D-SHAPE-TAIL-1": 3,
     "D-SHAPE-TAIL-MID": 1,
     "D-SHAPE-PRIME": 2,
@@ -858,6 +1100,7 @@ def run_l1(mix_kernel: ModuleType) -> bool:
         name, n, mhc, h = case[:4]
         ok &= _report("l1", f"{name} n={n} mhc={mhc} h={h}", run_l1_case, mix_kernel, case)
     ok &= _report_scratch_bound(mix_kernel)
+    ok &= _report_scratch_enumeration(mix_kernel)
     return ok
 
 
@@ -873,6 +1116,21 @@ def _report_scratch_bound(mix_kernel: ModuleType) -> bool:
         f"[PRECISION_PASS] l1 bwd_scratch_bound: {len(rows)} (mhc, h_blk) pairs compiled, largest reduce "
         f"scratch {scratch} B at mhc={mhc} h_blk={h_blk} (bound {mix_kernel._BWD_REDUCE_SCRATCH} B)"
     )
+    return True
+
+
+def _report_scratch_enumeration(mix_kernel: ModuleType) -> bool:
+    """The complete planner evaluation of the bwd UB budget; blocking like the other L1 cases.
+    Without a C++ compiler on the host it is skipped ([SKIP], not part of the exit code)."""
+    try:
+        stats = check_bwd_scratch_enumeration(mix_kernel)
+    except _ScratchOracleUnavailable as error:
+        print(f"[SKIP] l1 bwd_scratch_enumeration: {error}")
+        return True
+    except Exception as error:  # noqa: BLE001 - report the case and continue
+        print(f"[PRECISION_FAIL] l1 bwd_scratch_enumeration: {error}")
+        return False
+    print(f"[PRECISION_PASS] l1 bwd_scratch_enumeration: {_format_enumeration(stats)}")
     return True
 
 
