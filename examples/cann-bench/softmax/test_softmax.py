@@ -17,11 +17,12 @@ levels also run under pytest where a failure raises AssertionError):
   L0        gate: dtype baselines + one case per kernel dispatch path
             (2D last-dim / 2D dim-0 / interior-dim 3D)
   L1        functional: remaining regular cases (dim sweeps, unaligned /
-            prime shapes, 3D/4D/5D, value-range sweeps)
+            prime shapes, 3D/4D/5D, value-range sweeps), plus review
+            regressions for column-block alignment and padded tail blocks
   L2        negative: invalid inputs must be rejected by the wrapper
   Boundary  special values: inf / NaN / all-zero inputs and the fp16
             dynamic-range bound (±65504) from cann-bench, plus small-shape
-            edges (1x1 / 1xN / Mx1 / 2x3)
+            edges (1x1 / 1xN / Mx1 / 2x3) and leading all -inf blocks
 
 Judgement: the cann-bench relative_error checker (two-stage MERE/MARE with
 small-value / cancellation domain classification and the ErrorCount
@@ -286,6 +287,21 @@ def _gen_with_nan(shape, dtype_torch):
     return x
 
 
+def _gen_lead_inf(shape, dtype_torch, dim):
+    """Leading half of the softmax axis is entirely -inf, the rest is finite.
+
+    The reference treats an all -inf block as an empty contribution, e.g. a row of 512 x
+    -inf followed by 512 finite values gives 0 on the first half and a normal softmax on
+    the second half. The online update used to compute exp(-inf - (-inf)) = NaN for such a
+    block and poison the whole row.
+    """
+    x = (torch.rand(shape, dtype=torch.float32) - 0.5).to(dtype_torch)
+    index = [slice(None)] * x.dim()
+    index[dim] = slice(0, shape[dim] // 2)
+    x[tuple(index)] = float("-inf")
+    return x
+
+
 # ========== Test Runner ==========
 def _run_case(name, shape, dtype_torch, dim, value_range, level):
     """Run a single test case.
@@ -295,7 +311,7 @@ def _run_case(name, shape, dtype_torch, dim, value_range, level):
         shape: input shape
         dtype_torch: torch dtype
         dim: softmax dimension
-        value_range: (lo, hi) tuple or "zero"/"inf"/"nan"
+        value_range: (lo, hi) tuple or "zero"/"inf"/"nan"/"lead_inf"
         level: "L0"/"L1"/"L2"/"Boundary"
 
     Returns:
@@ -313,6 +329,8 @@ def _run_case(name, shape, dtype_torch, dim, value_range, level):
             x_cpu = _gen_with_inf(shape, dtype_torch)
         elif value_range == "nan":
             x_cpu = _gen_with_nan(shape, dtype_torch)
+        elif value_range == "lead_inf":
+            x_cpu = _gen_lead_inf(shape, dtype_torch, dim)
         else:
             lo, hi = value_range
             x_cpu = _gen_normal(shape, dtype_torch, lo, hi)
@@ -367,6 +385,11 @@ L1_CASES = [
     (17, [255, 8193], torch.float32, 1, (-1000, 1000)),  # wide value range
     (18, [2, 511, 2049], torch.bfloat16, -1, (-0.2, 0.2)),  # 3D unaligned
     (20, [2, 3, 17, 1024, 101], torch.float32, 3, (-20, 40)),  # 5D interior dim
+    # review regressions: column blocks that are not a multiple of 32 after the VEC_NUM split
+    # used to produce a row pitch the copy helpers reject
+    ("dim0_col_align", [128, 1025], torch.float16, 0, (-1, 1)),  # block_N was 48 -> 24 fp16 columns per AIV
+    ("interior_col_align", [8, 1025, 125], torch.float16, 1, (-1, 1)),  # same for the 3D kernel (block_C 48)
+    ("tail_2blk", [64, 513], torch.float16, -1, (-1, 1)),  # padded tail block prefetched while READY is pending
 ]
 
 BOUNDARY_CB_CASES = [
@@ -382,6 +405,12 @@ BOUNDARY_SMALL_CASES = [
     ("small_1xN", [1, 1024], torch.float32, -1, (-1, 1)),
     ("small_Mx1", [1024, 1], torch.float16, -1, (-1, 1)),
     ("small_2x3", [2, 3], torch.bfloat16, -1, (-1, 1)),
+    # review regressions: a leading block that is entirely -inf must not turn the row into NaN
+    ("lead_inf_fp32", [2, 1024], torch.float32, -1, "lead_inf"),  # two-block online path, fp32
+    ("lead_inf_fp16", [64, 1024], torch.float16, -1, "lead_inf"),  # two-block online path, double-buffer kernel
+    ("lead_inf_bf16_3blk", [64, 1300], torch.bfloat16, -1, "lead_inf"),  # three blocks, first one empty
+    ("lead_inf_dim0", [1024, 64], torch.float16, 0, "lead_inf"),  # dim=0 online path
+    ("lead_inf_interior", [8, 1024, 16], torch.float16, 1, "lead_inf"),  # 3D interior-dim online path
 ]
 
 # Coverage manifest (dimension -> number of L1/L2/Boundary cases covering it).
@@ -403,7 +432,7 @@ COVERAGE_MANIFEST = {
     "D-VALRANGE-M": 5,
     "D-VALRANGE-L": 4,
     "D-VALRANGE-ASYM": 4,
-    "D-SPECIAL-INF": 1,
+    "D-SPECIAL-INF": 6,
     "D-SPECIAL-NAN": 1,
     "D-SPECIAL-ZERO": 1,
     "D-SPECIAL-DBOUND": 1,

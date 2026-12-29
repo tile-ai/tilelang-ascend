@@ -50,6 +50,17 @@ CAST_MODE_LOW2HIGH = "CAST_NONE"
 CAST_MODE_HIGH2LOW = "CAST_RINT"
 VEC_NUM = 2
 
+# Initial running maximum of the online softmax. It must be finite: with -inf, a block that
+# is entirely -inf computes exp(-inf - (-inf)) = NaN and poisons the whole row, whereas the
+# reference treats such a block as an empty contribution. Every finite fp32 value is >= this,
+# so an all -inf block leaves max and sum unchanged and later blocks recover.
+_EMPTY_MAX = -3.4028234663852886e38  # most negative finite fp32 value
+
+# Manual set_flag / wait_flag tokens below never use event id 0 on mte2->v, v->mte2 or
+# mte3->v: the compiler's padded-copy helper (taken for tail blocks) uses id 0 of these
+# events internally, and a hardware event is a single bit, not a counter.
+_READY_ID = 1  # first manual event id; the two buffer slots use _READY_ID and _READY_ID + 1
+
 _DTYPE_MAP = {
     torch.float16: "float16",
     torch.float32: "float",
@@ -96,7 +107,7 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
             prev_sum = T.alloc_ub([sub_block_M, 1], cal_dtype)
             tmp_exp = T.alloc_ub([sub_block_M, 1], cal_dtype)
 
-            T.tile.fill(prev_max, -T.infinity(cal_dtype))
+            T.tile.fill(prev_max, _EMPTY_MAX)
             T.tile.fill(prev_sum, 0.0)
 
             # Pass 1: online update running max + running sum.
@@ -104,9 +115,10 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
             # tokens, so the copy of block by+1 overlaps the vector work on block by and
             # the loop carries no barrier_all (group_norm precedent). a_cal stays single:
             # it is written and read by the vector pipe only.
-            T.set_flag("v", "mte2", 0)
-            T.set_flag("v", "mte2", 1)
-            T.wait_flag("v", "mte2", 0)
+            # Event ids are _READY_ID + slot index (see the note at the top of the file).
+            T.set_flag("v", "mte2", _READY_ID)
+            T.set_flag("v", "mte2", _READY_ID + 1)
+            T.wait_flag("v", "mte2", _READY_ID)
             T.copy(
                 A[
                     bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
@@ -115,14 +127,14 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
                 a_db[0, :, :],
                 pad_value=-T.infinity(cal_dtype),
             )
-            T.set_flag("mte2", "v", 0)
+            T.set_flag("mte2", "v", _READY_ID)
 
             for by in T.serial(n_num):
                 cur = by % 2
                 nxt = (by + 1) % 2
                 # Prefetch the next block into the other slot
                 if by < n_num - 1:
-                    T.wait_flag("v", "mte2", nxt)
+                    T.wait_flag("v", "mte2", nxt + _READY_ID)
                     T.copy(
                         A[
                             bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
@@ -131,8 +143,8 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
                         a_db[nxt, :, :],
                         pad_value=-T.infinity(cal_dtype),
                     )
-                    T.set_flag("mte2", "v", nxt)
-                T.wait_flag("mte2", "v", cur)
+                    T.set_flag("mte2", "v", nxt + _READY_ID)
+                T.wait_flag("mte2", "v", cur + _READY_ID)
                 T.tile.cast(a_cal, a_db[cur, :, :], CAST_MODE_LOW2HIGH, sub_block_M * block_N)
                 T.reduce_max(a_cal, tile_max, dim=-1)
                 T.tile.max(tile_max, prev_max, tile_max)
@@ -146,11 +158,11 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
                 T.tile.mul_add_dst(tile_sum, tmp_exp, prev_sum)
                 T.copy(tile_sum, prev_sum)
                 T.copy(tile_max, prev_max)
-                T.set_flag("v", "mte2", cur)
+                T.set_flag("v", "mte2", cur + _READY_ID)
 
             # Drain: both slots returned to mte2
-            T.wait_flag("v", "mte2", 0)
-            T.wait_flag("v", "mte2", 1)
+            T.wait_flag("v", "mte2", _READY_ID)
+            T.wait_flag("v", "mte2", _READY_ID + 1)
 
             # Pass 2: normalize output. The Pass 1 buffers are reused explicitly rather than
             # left to the memory planner, so the UB footprint does not depend on planning:
@@ -168,6 +180,8 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
             # a_p2 (= a_db) / out_p2 = [2, ...] double buffer (MTE2 write / MTE3 read).
             # a_cal_p2 = [1, ...] single buffer (V pipe intermediate, in-place safe).
             # Flag chain: mte3->mte2 (buffer released), mte2->v (input ready), v->mte3 (output ready).
+            # The mte2->v tokens use event ids _READY_ID + slot (never 0, see the top of the file);
+            # the other two events are not used by the padded-copy helper and keep the slot index.
             # fp16/bf16 input with fp32 compute, so the cast is always needed.
             a_cal_p2 = T.alloc_ub([sub_block_M, block_N], cal_dtype)
             out_p2 = T.alloc_ub([2, sub_block_M, block_N], dtype)
@@ -186,7 +200,7 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
                 a_p2[0, :, :],
                 pad_value=-T.infinity(cal_dtype),
             )
-            T.set_flag("mte2", "v", 0)
+            T.set_flag("mte2", "v", _READY_ID)
 
             # Main loop: prefetch next while consuming current
             for by in T.serial(n_num):
@@ -203,9 +217,9 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
                         a_p2[nxt, :, :],
                         pad_value=-T.infinity(cal_dtype),
                     )
-                    T.set_flag("mte2", "v", nxt)
+                    T.set_flag("mte2", "v", nxt + _READY_ID)
                 # Consume cur: V compute (cast -> sub -> exp -> div -> cast)
-                T.wait_flag("mte2", "v", cur)
+                T.wait_flag("mte2", "v", cur + _READY_ID)
                 T.tile.cast(
                     a_cal_p2,
                     a_p2[cur, :, :],
@@ -272,7 +286,7 @@ def online_softmax_autosync(M, N, block_M, block_N, dtype="float"):
             prev_sum_2d = T.alloc_ub([sub_block_M, block_N], cal_dtype)
             tmp_exp = T.alloc_ub([sub_block_M, 1], cal_dtype)
 
-            T.tile.fill(prev_max, -T.infinity(cal_dtype))
+            T.tile.fill(prev_max, _EMPTY_MAX)
             T.tile.fill(prev_sum, 0.0)
 
             # Pass 1: online update running max + running sum
@@ -394,7 +408,7 @@ def online_softmax_dim0(M, N, block_M, block_N, dtype="float"):
             prev_sum_2d = T.alloc_ub([block_M, sub_block_N], cal_dtype)
             tmp_exp = T.alloc_ub([1, sub_block_N], cal_dtype)
 
-            T.tile.fill(prev_max, -T.infinity(cal_dtype))
+            T.tile.fill(prev_max, _EMPTY_MAX)
             T.tile.fill(prev_sum, 0.0)
 
             # Pass 1: online update running max + running sum (along M)
@@ -494,7 +508,7 @@ def online_softmax_3d(A_dim, B_dim, C_dim, block_B, block_C, dtype="float"):
             prev_sum_2d = T.alloc_ub([block_B, sub_block_C], cal_dtype)
             tmp_exp = T.alloc_ub([1, sub_block_C], cal_dtype)
 
-            T.tile.fill(prev_max, -T.infinity(cal_dtype))
+            T.tile.fill(prev_max, _EMPTY_MAX)
             T.tile.fill(prev_sum, 0.0)
 
             # Pass 1: online max+sum along B
@@ -735,7 +749,10 @@ def _select_block_dim0(M, N, dtype_str):
     n_num = (N + block_N - 1) // block_N
     if n_num < core_num and block_N > 32:
         block_N = max(32, (N + core_num - 1) // core_num)
-        block_N = ((block_N + 15) // 16) * 16
+        # Each AIV owns block_N // VEC_NUM columns and copies them row by row, so the row
+        # width has to stay a multiple of 32 B for 16-bit dtypes (the copy helpers trap
+        # otherwise): round up to a multiple of 32 columns, not 16.
+        block_N = ((block_N + 31) // 32) * 32
 
     sub_bn = block_N // VEC_NUM
     cal_bytes = 4 if dtype_str in ("float16", "bfloat16") else 4
@@ -772,9 +789,9 @@ def _select_block_3d(A_dim, B_dim, C_dim, dtype_str):
 
     if m_num < core_num and block_C > 32:
         block_C = max(32, (C_dim * A_dim + core_num - 1) // core_num)
-        block_C = ((block_C + 15) // 16) * 16
-        if block_C < 16:
-            block_C = 16
+        # Same 32 B row-width constraint as _select_block_dim0 (block_C // VEC_NUM columns
+        # per AIV).
+        block_C = ((block_C + 31) // 32) * 32
 
     sub_bc = block_C // VEC_NUM
     cal_bytes = 4
