@@ -54,6 +54,11 @@ S_next = S ⊙ exp(g_total) + ΔS
 
 Shape：D=128、BT=16、bf16；10 次同步重复的 wall clock 算术平均值（kernel warmup 3、golden warmup 1、golden 重复 3 次）。
 
+下表在 fp32 `ws_delta`、`Div`/`Sqrt` 和同步事件改动之前测得。用相同条件（`fp32_path/perf_regression.py`：
+bench.py 默认配置，以及仅计 kernel、预热 10 次 / 重复 50 次）重测 review 时的版本与当前版本，
+两者在噪声范围内：仅计 kernel 的中位数 900 对 899 us（T=128）、4820 对 4792 us（T=1024）、
+32165 对 32153 us（T=8192，H=96）。
+
 | T | H | PyTorch 参考 | FlashKDA kernel | 加速比 |
 |---|---|------------------|-----------------|---------|
 | 128 | 2 | 41.84 ms | 0.40 ms | 约 105× |
@@ -99,25 +104,55 @@ golden 的逐 (序列, 头) Python 循环与 T×H 线性增长，kernel 优势�
 ## 6. 复现
 
 ```bash
-# 正确性（L0 六用例，随 PR 提交）
-pytest test_flash_kda.py
+# 正确性：L0 六用例 + fp32 状态增量套件（12 个官方风格用例、变长/长序列、
+# fp64 顺序 golden、状态抵消）
+pytest test_flash_kda.py test_fp32_state.py
 
 # 性能（全部 shape）
 python bench.py
 # 性能 + PyTorch 参考基线
 python bench.py --golden
-```
 
-官方 12 用例（g/bias 极端扫描）与 fp64 golden 交叉验证不在此 PR 范围内
-（依赖本地 NPU 环境及额外脚本）；结果见 §7。
+# 证据：向量指令精度、逐阶段误差归因、FP32 路径分层实验、WAR 冒险 A/B、稳定性、bf16-vs-fp32 计时
+python fp32_path/intrinsic_precision.py
+python fp32_path/stage_attrib.py -8 zero
+python fp32_path/exp_layers.py
+python fp32_path/diag_war_hazard.py
+python fp32_path/stress_nan.py 50
+python fp32_path/perf_regression.py
+```
 
 ## 7. 精度
 
-`test_flash_kda.py`：6/6 用例通过（单 chunk、典型、arange h0、尾 chunk
-T=50、变长 seqlens=[37,63]、零 h0），对 NPU 验证 golden 的 err_ratio
-≤ 4.81e-03（out）与 ≤ 3.36e-03（final_state），阈值 5e-3。官方
-MoonshotAI/FlashKDA `test_fwd` 套件（g 扫描 {-8,-4,0,+8,±randn} × bias
-扫描，12 用例，B=1 T=8192 H=4 D=128，另含 varlen）对 fp64 顺序 golden
-12/12 通过。bf16 GEMM 输入是精度下限；分块分解数学精确（状态跨 chunk 在
-V 侧 UB 保持 fp32，仅 GEMM 操作数舍入到 bf16，与参考的逐 matmul 舍入
-一致）。
+以下数字均在单颗 Ascend 910 上实测，阈值 5e-3 未改。
+
+`test_flash_kda.py` 6 个 L0 用例（对分块 golden）：review 时的版本 out err 最高 4.8e-3，
+现在依次为 0 / 3.6e-5 / 1.2e-6 / 0 / 2.5e-5 / 4.7e-5（单 chunk / 典型 / arange h0 / 尾 chunk /
+变长 / 零 h0），final_state 除尾 chunk 为 2.2e-4 外均为 0。
+
+`test_fp32_state.py`：
+
+| 用例 | 结果 |
+|---|---|
+| 12 个官方风格用例（g ∈ {-8,-4,0,+8,±randn} × bias ∈ {zero,rand}，B=1 T=8192 H=4 D=128，随机 h0） | 12/12 通过：out err 1.7e-4–3.2e-3，final_state 0–3.6e-3（review 时的版本为 6.6e-3 / 1.96 / NaN 等）。对 FP64 顺序 golden，kernel 与分块参考算法同等精确（g=-8：out 4.45e-3 对 4.46e-3；g=0：3.93e-3 对 3.93e-3）。 |
+| 变长 [1024, 2047, 4096]，H=3，随机 h0 | 通过（out 3.0e-4，final_state 2.2e-5） |
+| T=4096，H=1（256 chunk），随机 h0 与 h0×4 | 通过（out 3.7e-4，final_state 0） |
+| FP64 顺序 golden（逐 token 门控 delta rule），T=1024 H=2 | 通过（out 3.98e-3，final_state 2.83e-3） |
+| 状态抵消（gate = 0，h0 + ΔS ≈ 0，\|h0\| = \|ΔS\| = 22.5，\|S_final\| = 6.7e-2） | G7 FP32 增量对相同操作数的 FP64 GEMM：最大绝对误差 6.0e-8（相对 1.9e-8）；FP32 搬运与累加：与 bf16(h0 + GM 增量) 逐位一致；BF16 输出舍入：相对 1.7e-3；kernel 对分块 golden 的 final_state：最大绝对误差 2.4e-7（相对 5.2e-6）。review 时的版本在同一输入上 final_state err 为 1.41。 |
+| 稳定性：H=8/H=16、T=8192（g = 0、+8、-8）及变长，各 30–50 次 | 0 次 NaN、0 次 Inf、结果逐位一致；review 时的版本在两个 shape 上 5/5 次 NaN，且所有 shape 都出现运行间结果不一致 |
+
+改动及依据（证据脚本在 `fp32_path/`）：
+
+- 状态增量全程 FP32（L0C fp32 → FIXPIPE → GM fp32 `ws_delta` → MTE2 → UB fp32 →
+  `S_ub += delta`）；仅 ΔS 的 BF16 往返一项就带来 1.66e-3 的相对误差。
+- `T.tile.rsqrt`（L2 归一化）和 `T.tile.reciprocal`（k_inv）在该平台上只是约 1e-3 精度的近似
+  （`fp32_path/intrinsic_precision.py`：最大相对误差 3.1e-3 / 2.8e-3，而 `Div`、`Sqrt`、
+  `Exp`、`Sigmoid` 为 7e-8 量级），已改用 `Div`/`Sqrt`。此前 bf16 GEMM 操作数约有一半元素与
+  参考相差 1 个 ulp（`fp32_path/stage_attrib.py`）；现在所有 bf16 操作数与参考逐位一致，
+  FP32 GEMM 阶段的差异仅为 FP32 累加精度量级。
+- 核内事件：全部 ID 在 0–5 且 set/wait 配对；补上了此前缺失的 `V→MTE2`（FP32 quarter
+  buffer 复用）、`MTE3→V`（`buf16`/`mqk16`/`h0A`/`h0B` 复用）、`V→MTE2`（`pf16`、
+  `Lm`/`Mqk`/`Xinv` 重填）、`FIX→M`（L0C 复用）和 `FIX→MTE2`（`ws_u` 读回、L1 重填）事件。
+  review 时的版本在长序列多 head 上会出 NaN（H=8 时 5/5 次）。
+
+BF16 GEMM 输入是精度下限；分块分解数学精确。
