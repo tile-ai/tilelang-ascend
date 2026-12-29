@@ -37,19 +37,29 @@ D, BT = 128, 16
 SEM_DS = 7
 
 
-def report(name, got, ref, tol):
+def report(name, got, ref, tol, expect_fail=False):
     """anomaly = NaN/Inf or |got-ref| > tol (absolute; fp32 paths differ from torch only by
-    accumulation order ~1e-6, bf16 paths use a bf16-scale absolute tolerance on O(1) data)."""
+    accumulation order ~1e-6, bf16 paths use a bf16-scale absolute tolerance on O(1) data).
+    expect_fail=True marks a deliberately broken variant whose failure is deterministic (the WAR
+    hazard): the experiment only passes if it does fail. expect_fail=None marks a timing-dependent
+    race (old flag ordering): its outcome is reported but does not decide the experiment."""
     got = got.float().cpu()
     ref = ref.float().cpu()
     diff = (got - ref).abs()
     bad = torch.isnan(got) | torch.isinf(got) | (diff > tol)
     maxabs = diff.max().item() if diff.numel() else 0.0
     rel = (diff.norm() / ref.norm()).item()
-    ok = bad.sum().item() == 0
-    print(
-        f"  {name:44s} max_abs_err={maxabs:.3e}  rel_err={rel:.3e}  anomalies={bad.sum().item()}/{bad.numel()}  [{'OK' if ok else 'FAIL'}]"
-    )
+    clean = bad.sum().item() == 0
+    if expect_fail is None:
+        status = "race observed this run" if not clean else "no race this run (timing-dependent)"
+        ok = True
+    elif expect_fail:
+        status = "expected FAIL (hazard reproduced)" if not clean else "UNEXPECTED PASS"
+        ok = not clean
+    else:
+        status = "OK" if clean else "FAIL"
+        ok = clean
+    print(f"  {name:44s} max_abs_err={maxabs:.3e}  rel_err={rel:.3e}  anomalies={bad.sum().item()}/{bad.numel()}  [{status}]")
     return ok
 
 
@@ -361,8 +371,11 @@ def e6(dev):
                         ref = src_f32.clone()  # acc[0:16] = chunk0, acc[16:32] = chunk1 (identity)
                     else:
                         ref = torch.full_like(src_f32, 1.5)
-                    tag = f"{mode} off={off:5d} bf16_pre={'Y' if pre else 'N'} sync={'ok' if sync_ok else 'bad'}"
-                    ok = report(tag, dst, ref, 1e-5)
+                    tag = f"{mode} off={off:5d} bf16_pre={'Y' if pre else 'N'} sync={'ok' if sync_ok else 'bad (old repro)'}"
+                    # the WAR pattern without the V->MTE2 event must fail (deterministic); the old
+                    # flag ordering is a timing-dependent race and is only reported
+                    expect_fail = (not sync_ok) if mode == "war" else (None if not sync_ok else False)
+                    ok = report(tag, dst, ref, 1e-5, expect_fail=expect_fail)
                     if pre:
                         ok &= report(tag + " (bf16 pre-copy result)", dst_pre, src_bf16, 1e-6)
                     all_ok &= ok

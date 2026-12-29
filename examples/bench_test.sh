@@ -222,12 +222,14 @@ collect_test_scripts() {
     esac
     
     # 搜索 maxdepth 2 的 py 文件（排除特殊文件和 bench_sfa 子目录）
+    # fp32_path 是诊断/证据脚本（打印实验数据，无 TEST PASSED 判定），不作为测试收集
     local py_files=$(find "$dir" -maxdepth 2 -name "*.py" \
         -not -name "__init__.py" \
         -not -name "*_golden.py" \
         -not -name "sfa_golden.py" \
         -not -name "utils.py" \
         -not -path "*/bench_sfa/*" \
+        -not -path "*/fp32_path/*" \
         -not -path "*/generative_recommendation/golden.py" \
         -not -path "*/generative_recommendation/testcase.py" \
         | sort)
