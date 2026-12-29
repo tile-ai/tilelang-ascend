@@ -120,3 +120,26 @@ def test_expand_tail_tile(mhc_mult: int, h: int, expand_example, isolated_kernel
     torch.autograd.backward([expand_example.expand_to_mhc_fwd_ref(x_ref, mhc_mult)], [o_grad])
     assert x_ref.grad is not None
     torch.testing.assert_close(x_grad_tl, x_ref.grad)
+
+
+@pytest.mark.parametrize(("mhc_mult", "h"), [(128, 496)])
+def test_expand_shrunk_h_blk_aligned(mhc_mult: int, h: int, expand_example, isolated_kernel_cache) -> None:
+    import torch
+
+    # Both kernels must shrink h_blk to a multiple of 16 (32-byte rows for bf16).
+    for select_h_blk in (expand_example._select_fwd_h_blk, expand_example._select_bwd_h_blk):
+        h_blk = select_h_blk(mhc_mult, h)
+        assert 0 < h_blk <= h and h_blk % 16 == 0, f"h_blk={h_blk} is not a positive multiple of 16"
+
+    n = 16
+    x = torch.randn(n, h, dtype=torch.bfloat16, device="npu")
+    o = torch.empty(n, mhc_mult, h, dtype=torch.bfloat16, device="npu")
+    expand_example.expand_to_mhc_fwd(x, o)
+    torch.testing.assert_close(o, expand_example.expand_to_mhc_fwd_ref(x, mhc_mult))
+
+    o_grad = torch.randn(n, mhc_mult, h, dtype=torch.bfloat16, device="npu")
+    x_grad_tl = expand_example.expand_to_mhc_bwd(o_grad)
+    x_ref = x.clone().requires_grad_()
+    torch.autograd.backward([expand_example.expand_to_mhc_fwd_ref(x_ref, mhc_mult)], [o_grad])
+    assert x_ref.grad is not None
+    torch.testing.assert_close(x_grad_tl, x_ref.grad)

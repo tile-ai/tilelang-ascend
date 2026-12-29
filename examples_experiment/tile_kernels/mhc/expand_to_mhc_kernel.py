@@ -265,7 +265,7 @@ def _select_fwd_h_blk(mhc: int, h: int) -> int:
         return h
     blk = _select_h_blk(h)
     while blk > 16 and _fwd_h_blk_ub_bytes(mhc, h, blk) > _UB_CAPACITY_BYTES:
-        blk //= 2
+        blk = max(16, blk // 2 // 16 * 16)
     return blk
 
 
@@ -285,7 +285,7 @@ def _select_bwd_h_blk(mhc: int, h: int) -> int:
         return h
     blk = _select_h_blk(h)
     while blk > 16 and _bwd_h_blk_ub_bytes(mhc, h, blk) > _UB_CAPACITY_BYTES:
-        blk //= 2
+        blk = max(16, blk // 2 // 16 * 16)
     return blk
 
 
