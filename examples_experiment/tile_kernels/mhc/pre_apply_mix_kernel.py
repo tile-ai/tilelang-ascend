@@ -24,6 +24,11 @@ Strategy:
     T.set_flag / T.wait_flag. The grid is num_vec_cores // 2 resident blocks; the core with
     bid0 = cid * 2 + vid handles the tokens bid0, bid0 + num_vec_cores, ... so that the
     mix_grad reduction over hidden never has to be merged across cores;
+  - every hand-written flag of the two kernels uses event ids 2..7 on its (src, dst) pair. Ids
+    0 and 1 are left to the compiler's padding helper copy_gm_to_ub, which signals on event 0
+    of MTE2_V, MTE3_V and V_MTE2 whenever a T.copy(..., pad_value=...) loads a tail tile
+    narrower than h_blk: a hand-written flag on the same (direction, id) could be taken by the
+    helper's wait, and the hand-written wait that expected it would hang;
   - mix_grad is accumulated in a per-token fp32 buffer across the h blocks and written once
     per token; the mix_grad tensor is allocated by the framework (out_idx=[4]);
   - a tail tile narrower than h_blk is clipped inside the kernel (pad_value on load, explicit
@@ -106,21 +111,26 @@ def _pre_apply_mix_fwd_kernel(mhc: int, hidden: int, h_blk: int, num_vec_cores: 
                 acc = T.alloc_ub((h_blk,), "float32")
 
                 # Initial ownership tokens; each one has exactly one wait_flag below.
-                T.set_flag("v", "mte2", 0)  # x_ub[0] is free for MTE2
-                T.set_flag("v", "mte2", 1)  # x_ub[1] is free for MTE2
-                T.set_flag("mte3", "v", 0)  # o_ub[0] is free for V
-                T.set_flag("mte3", "v", 1)  # o_ub[1] is free for V
-                T.set_flag("v", "mte2", 2)  # mix_ub[0] is free for MTE2
-                T.set_flag("v", "mte2", 3)  # mix_ub[1] is free for MTE2
+                # Event ids 0 and 1 are never used by the hand-written flags: the compiler's
+                # padding helper copy_gm_to_ub signals on event 0 of MTE2_V, MTE3_V and V_MTE2
+                # whenever a T.copy(..., pad_value=...) loads a tail tile narrower than h_blk, and
+                # a hand-written flag on the same (direction, id) could be taken by its wait.
+                # x_ub and o_ub slots use 2 + slot, mix_ub slots 4 + slot.
+                T.set_flag("v", "mte2", 2)  # x_ub[0] is free for MTE2
+                T.set_flag("v", "mte2", 3)  # x_ub[1] is free for MTE2
+                T.set_flag("mte3", "v", 2)  # o_ub[0] is free for V
+                T.set_flag("mte3", "v", 3)  # o_ub[1] is free for V
+                T.set_flag("v", "mte2", 4)  # mix_ub[0] is free for MTE2
+                T.set_flag("v", "mte2", 5)  # mix_ub[1] is free for MTE2
 
                 if tokens > 0:
                     # Prologue: the first tile and the mix of token 0.
-                    T.wait_flag("v", "mte2", 0)
-                    T.copy(x[bid0, 0:mhc, 0 : T.min(h_blk, hidden)], x_ub[0, :, :], pad_value=0.0)
-                    T.set_flag("mte2", "v", 0)
                     T.wait_flag("v", "mte2", 2)
-                    T.copy(mix[bid0, 0:mhc], mix_ub[0, 0:mhc])
+                    T.copy(x[bid0, 0:mhc, 0 : T.min(h_blk, hidden)], x_ub[0, :, :], pad_value=0.0)
                     T.set_flag("mte2", "v", 2)
+                    T.wait_flag("v", "mte2", 4)
+                    T.copy(mix[bid0, 0:mhc], mix_ub[0, 0:mhc])
+                    T.set_flag("mte2", "v", 4)
 
                 for k in T.serial(units):
                     t = k // num_tiles
@@ -135,9 +145,9 @@ def _pre_apply_mix_fwd_kernel(mhc: int, hidden: int, h_blk: int, num_vec_cores: 
                     if i_h == 0 and t < tokens - 1:
                         # Prefetch the mix of the next token into the other mix slot
                         # (V released it at the end of token t - 1).
-                        T.wait_flag("v", "mte2", 2 + ((t + 1) % 2))
+                        T.wait_flag("v", "mte2", 4 + ((t + 1) % 2))
                         T.copy(mix[bid + num_vec_cores, 0:mhc], mix_ub[(t + 1) % 2, 0:mhc])
-                        T.set_flag("mte2", "v", 2 + ((t + 1) % 2))
+                        T.set_flag("mte2", "v", 4 + ((t + 1) % 2))
 
                     if k < units - 1:
                         # Prefetch the next unit into the other slot while V works on this one
@@ -146,14 +156,14 @@ def _pre_apply_mix_fwd_kernel(mhc: int, hidden: int, h_blk: int, num_vec_cores: 
                         ni = (k + 1) % num_tiles
                         nhs = ni * h_blk
                         nvalid = T.min(h_blk, hidden - nhs)
-                        T.wait_flag("v", "mte2", nxt)
+                        T.wait_flag("v", "mte2", 2 + nxt)
                         T.copy(x[bid0 + nt * num_vec_cores, 0:mhc, nhs : nhs + nvalid], x_ub[nxt, :, :], pad_value=0.0)
-                        T.set_flag("mte2", "v", nxt)
+                        T.set_flag("mte2", "v", 2 + nxt)
 
                     if i_h == 0:
-                        T.wait_flag("mte2", "v", 2 + mcur)  # the mix of token t has arrived
-                    T.wait_flag("mte2", "v", cur)  # x of this unit has arrived
-                    T.wait_flag("mte3", "v", cur)  # o_ub[cur] has been stored (unit k - 2)
+                        T.wait_flag("mte2", "v", 4 + mcur)  # the mix of token t has arrived
+                    T.wait_flag("mte2", "v", 2 + cur)  # x of this unit has arrived
+                    T.wait_flag("mte3", "v", 2 + cur)  # o_ub[cur] has been stored (unit k - 2)
 
                     # acc = sum_m fp32(x[m]) * mix[m]. The first product is written as
                     # 0 + x[0] * mix[0] (fill + axpy): it is the same fp32 value as x[0] * mix[0],
@@ -163,25 +173,25 @@ def _pre_apply_mix_fwd_kernel(mhc: int, hidden: int, h_blk: int, num_vec_cores: 
                     for m in T.unroll(mhc):
                         T.tile.cast(row_f32, x_ub[cur, m, :], "CAST_NONE", h_blk)
                         T.tile.axpy(acc, row_f32, mix_ub[mcur, m])
-                    T.set_flag("v", "mte2", cur)  # V no longer reads x_ub[cur]
+                    T.set_flag("v", "mte2", 2 + cur)  # V no longer reads x_ub[cur]
 
                     T.tile.cast(o_ub[cur, :], acc, "CAST_RINT", h_blk)
-                    T.set_flag("v", "mte3", cur)
-                    T.wait_flag("v", "mte3", cur)
+                    T.set_flag("v", "mte3", 2 + cur)
+                    T.wait_flag("v", "mte3", 2 + cur)
                     # The last tile may be narrower than h_blk: store only the valid columns.
                     T.copy(o_ub[cur, 0:valid], o[bid, hs : hs + valid])
-                    T.set_flag("mte3", "v", cur)
+                    T.set_flag("mte3", "v", 2 + cur)
 
                     if i_h == num_tiles - 1:
-                        T.set_flag("v", "mte2", 2 + mcur)  # end of token t: V no longer reads its mix
+                        T.set_flag("v", "mte2", 4 + mcur)  # end of token t: V no longer reads its mix
 
                 # Drain the six initial ownership tokens.
-                T.wait_flag("mte3", "v", 0)
-                T.wait_flag("mte3", "v", 1)
-                T.wait_flag("v", "mte2", 0)
-                T.wait_flag("v", "mte2", 1)
+                T.wait_flag("mte3", "v", 2)
+                T.wait_flag("mte3", "v", 3)
                 T.wait_flag("v", "mte2", 2)
                 T.wait_flag("v", "mte2", 3)
+                T.wait_flag("v", "mte2", 4)
+                T.wait_flag("v", "mte2", 5)
 
     return pre_apply_mix_fwd_kernel
 
@@ -219,28 +229,33 @@ def _pre_apply_mix_bwd_kernel(mhc: int, hidden: int, h_blk: int, num_vec_cores: 
 
                 # Initial tokens: both input slots are free for MTE2, mix_ub is free for
                 # MTE2 and mg_ub is free for V. Each set_flag below has exactly one wait_flag.
-                T.set_flag("mte3", "mte2", 0)
-                T.set_flag("mte3", "mte2", 1)
-                T.set_flag("v", "mte2", 2)
-                T.set_flag("mte3", "v", 3)
+                # Event ids 0 and 1 are never used by the hand-written flags: the compiler's
+                # padding helper copy_gm_to_ub signals on event 0 of MTE2_V, MTE3_V and V_MTE2
+                # whenever a T.copy(..., pad_value=...) loads a tail tile narrower than h_blk, and
+                # a hand-written flag on the same (direction, id) could be taken by its wait.
+                # The input slots (og_ub, x_ub, xg_ub) use 2 + slot, mix_ub 4 and mg_ub 5.
+                T.set_flag("mte3", "mte2", 2)
+                T.set_flag("mte3", "mte2", 3)
+                T.set_flag("v", "mte2", 4)
+                T.set_flag("mte3", "v", 5)
 
                 for t in T.serial(tokens):
                     bid = bid0 + t * num_vec_cores
 
                     # mix of this token (the previous token's V is done reading mix_ub).
-                    T.wait_flag("v", "mte2", 2)
+                    T.wait_flag("v", "mte2", 4)
                     T.copy(mix[bid, 0:mhc], mix_ub[0:mhc])
-                    T.set_flag("mte2", "v", 2)
+                    T.set_flag("mte2", "v", 4)
 
                     T.tile.fill(prod, 0.0)
 
                     # First tile of the token goes to slot 0.
                     valid0 = T.min(h_blk, hidden)
-                    T.wait_flag("mte3", "mte2", 0)
+                    T.wait_flag("mte3", "mte2", 2)
                     T.copy(o_grad[bid, 0:valid0], og_ub[0, :], pad_value=0.0)
                     T.copy(x[bid, 0:mhc, 0:valid0], x_ub[0, :, :], pad_value=0.0)
                     T.copy(x_grad[bid, 0:mhc, 0:valid0], xg_ub[0, :, :], pad_value=0.0)
-                    T.set_flag("mte2", "v", 0)
+                    T.set_flag("mte2", "v", 2)
 
                     for i_h in T.serial(num_tiles):
                         cur = i_h % 2
@@ -252,7 +267,7 @@ def _pre_apply_mix_bwd_kernel(mhc: int, hidden: int, h_blk: int, num_vec_cores: 
                             # Prefetch the next tile into the other slot while V works on this one.
                             nhs = hs + h_blk
                             nvalid = T.min(h_blk, hidden - nhs)
-                            T.wait_flag("mte3", "mte2", nxt)
+                            T.wait_flag("mte3", "mte2", 2 + nxt)
                             T.copy(o_grad[bid, nhs : nhs + nvalid], og_ub[nxt, :], pad_value=0.0)
                             T.copy(x[bid, 0:mhc, nhs : nhs + nvalid], x_ub[nxt, :, :], pad_value=0.0)
                             T.copy(
@@ -260,11 +275,11 @@ def _pre_apply_mix_bwd_kernel(mhc: int, hidden: int, h_blk: int, num_vec_cores: 
                                 xg_ub[nxt, :, :],
                                 pad_value=0.0,
                             )
-                            T.set_flag("mte2", "v", nxt)
+                            T.set_flag("mte2", "v", 2 + nxt)
 
                         if i_h == 0:
-                            T.wait_flag("mte2", "v", 2)  # mix has arrived (once per token)
-                        T.wait_flag("mte2", "v", cur)
+                            T.wait_flag("mte2", "v", 4)  # mix has arrived (once per token)
+                        T.wait_flag("mte2", "v", 2 + cur)
 
                         T.tile.cast(og_f32, og_ub[cur, :], "CAST_NONE", h_blk)
                         for m in T.unroll(mhc):
@@ -277,8 +292,8 @@ def _pre_apply_mix_bwd_kernel(mhc: int, hidden: int, h_blk: int, num_vec_cores: 
                             T.tile.cast(xg_ub[cur, m, :], row_f32, "CAST_RINT", h_blk)
 
                         # Write the tile back to GM; only then may MTE2 overwrite the slot.
-                        T.set_flag("v", "mte3", cur)
-                        T.wait_flag("v", "mte3", cur)
+                        T.set_flag("v", "mte3", 2 + cur)
+                        T.wait_flag("v", "mte3", 2 + cur)
                         if hidden < h_blk:
                             # Single tile narrower than the UB row pitch. Lowered as one 2D
                             # copy, the (mhc, hidden) region with its compile-time extent is
@@ -289,22 +304,22 @@ def _pre_apply_mix_bwd_kernel(mhc: int, hidden: int, h_blk: int, num_vec_cores: 
                                 T.copy(xg_ub[cur, m, 0:hidden], x_grad[bid, m, 0:hidden])
                         else:
                             T.copy(xg_ub[cur, :, 0:valid], x_grad[bid, 0:mhc, hs : hs + valid])
-                        T.set_flag("mte3", "mte2", cur)
+                        T.set_flag("mte3", "mte2", 2 + cur)
 
                     # End of the token: V no longer reads mix_ub; reduce prod once mg_ub is free.
-                    T.set_flag("v", "mte2", 2)
-                    T.wait_flag("mte3", "v", 3)
+                    T.set_flag("v", "mte2", 4)
+                    T.wait_flag("mte3", "v", 5)
                     T.reduce_sum(prod, mg_ub[0:mhc], dim=-1)
-                    T.set_flag("v", "mte3", 3)
-                    T.wait_flag("v", "mte3", 3)
+                    T.set_flag("v", "mte3", 5)
+                    T.wait_flag("v", "mte3", 5)
                     T.copy(mg_ub[0:mhc], mix_grad[bid, 0:mhc])
-                    T.set_flag("mte3", "v", 3)
+                    T.set_flag("mte3", "v", 5)
 
                 # Drain the four initial tokens.
-                T.wait_flag("mte3", "mte2", 0)
-                T.wait_flag("mte3", "mte2", 1)
-                T.wait_flag("v", "mte2", 2)
-                T.wait_flag("mte3", "v", 3)
+                T.wait_flag("mte3", "mte2", 2)
+                T.wait_flag("mte3", "mte2", 3)
+                T.wait_flag("v", "mte2", 4)
+                T.wait_flag("mte3", "v", 5)
 
     return pre_apply_mix_bwd_kernel
 
