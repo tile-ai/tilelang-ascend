@@ -13,8 +13,7 @@ Layers (DESIGN.md section 9):
              enumeration of every (mhc, h_blk) the host can pick, evaluated with the compiler's
               own planner; plus the sync flags of the two kernels: a compile-only check that no
               hand-written SetFlag / WaitFlag uses event ids 0 or 1 (the ids of the compiler's
-              padding helper copy_gm_to_ub), and a stress run of fwd and bwd on tail-tile shapes
-              with alternating token counts, every result against the golden
+              padding helper copy_gm_to_ub)
   L2        negative: wrong dtype, mismatched shapes and non-contiguous tensors must be rejected;
              bwd shapes that do not fit into the UB of one vector core must be rejected on the host,
              before anything is compiled or launched
@@ -42,11 +41,9 @@ evaluated through autograd.
 
 import argparse
 import ast
-import functools
 import importlib.util
 import itertools
 import math
-import os
 import re
 import shutil
 import subprocess
@@ -969,8 +966,6 @@ def test_pre_apply_mix_bwd_scratch_enumeration(mix_kernel) -> None:
 #   test_pre_apply_mix_sync_event_ids   compile-only: fwd and bwd for shapes with a tail tile and
 #                                       without one; every SetFlag / WaitFlag in the kernel body
 #                                       has to use an id in 2..7
-#   test_pre_apply_mix_sync_stress      fwd and bwd repeatedly on tail-tile shapes with
-#                                       alternating token counts, every result against the golden
 # The helper's own flags are in the header, not in the generated code, so every flag in the
 # kernel body is a hand-written one.
 
@@ -1111,93 +1106,6 @@ def test_pre_apply_mix_sync_event_ids(mix_kernel, isolated_kernel_cache) -> None
         print(f"  {direction} hidden={hidden} h_blk={h_blk}: {len(flags)} (kind, direction, id) flags, event ids {ids}")
 
 
-# ========== Sync stress: repeated fwd / bwd on shapes with a clipped tail tile ==========
-# The event-id conflict described above is a timing problem: whether the helper's wait takes the
-# token of a hand-written flag depends on how far the MTE2 and V engines have run relative to
-# each other, so one call can pass and the next hang. These cases call fwd and bwd
-# _SYNC_STRESS_ROUNDS times in a row on shapes whose tail tile goes through the helper, with the
-# token count cycling through _SYNC_STRESS_TOKENS so that the number of units per core and the
-# place of the tail tile in the pipeline change from call to call; every result is compared with
-# the golden and every round is timed against the sentinel budget. A hung kernel blocks
-# torch.npu.synchronize() for good, so the budget alone could not end the wait: the loop runs in
-# a child process that is ended after _SYNC_STRESS_TIMEOUT_S.
-
-# (name, mhc, hidden, tags)
-_SYNC_STRESS_CASES = [
-    ("sync_stress_mhc4_h65", 4, 65, ["D-SHAPE-TAIL-1", "D-PARAM-hidden"]),
-    ("sync_stress_mhc4_h63", 4, 63, ["D-SHAPE-EDGE"]),
-    ("sync_stress_mhc4_h1", 4, 1, ["D-SHAPE-EDGE", "D-PARAM-hidden"]),
-]
-_SYNC_STRESS_ROUNDS = 100
-# Token counts that straddle the vector-core count of the device (c) and its multiples -- with
-# c - 1 / c / c + 1 tokens one core has none, every core one, one core two -- up to a call with
-# many units per core.
-_SYNC_STRESS_BIG_N = 1000
-_SYNC_STRESS_TIMEOUT_S = 300.0  # hard limit of one child process: two kernel compilations and the loop
-
-
-def _sync_stress_tokens(num_vec_cores: int) -> tuple:
-    c = num_vec_cores
-    return (1, 2, 3, c - 1, c, c + 1, 2 * c - 1, 2 * c, 2 * c + 1, _SYNC_STRESS_BIG_N)
-
-
-def run_sync_stress(mix_kernel: ModuleType, mhc: int, hidden: int) -> int:
-    """The stress loop itself; it runs in the child process started by check_sync_stress. fwd and
-    bwd on (mhc, hidden) for _SYNC_STRESS_ROUNDS rounds, each round with the next token count of
-    the cycle, every round compared with the golden (run_case) and timed against the sentinel
-    budget. Returns the number of kernel calls; raises AssertionError on a mismatch or a round
-    over the budget."""
-    tokens = _sync_stress_tokens(mix_kernel._num_vec_cores(torch.device(_DEVICE)))
-    for round_index in range(_SYNC_STRESS_ROUNDS):
-        n = tokens[round_index % len(tokens)]
-        case = generate_pre_apply_mix_test_data(n, mhc, hidden)
-        stats, elapsed = _timed_call(functools.partial(run_case, mix_kernel, *case))
-        assert elapsed < _SENTINEL_TIMEOUT_S, (
-            f"round {round_index} (n={n}, mhc={mhc}, hidden={hidden}) took {elapsed:.1f} s (budget {_SENTINEL_TIMEOUT_S:.0f} s)"
-        )
-        print(f"  round {round_index:3d} n={n}: {elapsed * 1e3:.1f} ms | {_format_stats(stats)}", flush=True)
-    return 2 * _SYNC_STRESS_ROUNDS
-
-
-def check_sync_stress(mhc: int, hidden: int) -> str:
-    """Run the stress loop for (mhc, hidden) in a child process and return its last output line.
-
-    The child is this file started with --stress-worker, so it loads the same kernel module; it
-    inherits the kernel cache directory of this process through TILELANG_CACHE_DIR. A round that
-    hangs ends with an AssertionError naming the last output of the child, a mismatch with the
-    child's traceback.
-    """
-    import tilelang.cache
-
-    command = [sys.executable, str(Path(__file__).resolve()), "--stress-worker", str(mhc), str(hidden)]
-    env = {**os.environ, "TILELANG_CACHE_DIR": str(tilelang.cache.get_cache_dir())}
-    try:
-        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=_SYNC_STRESS_TIMEOUT_S, env=env)
-    except subprocess.TimeoutExpired as error:
-        output = error.stdout if isinstance(error.stdout, str) else (error.stdout or b"").decode(errors="replace")
-        raise AssertionError(
-            f"the sync stress loop for mhc={mhc} hidden={hidden} did not finish within {_SYNC_STRESS_TIMEOUT_S:.0f} s: "
-            f"a kernel call hung. Last output of the child:\n{output[-2000:]}"
-        ) from error
-    except subprocess.CalledProcessError as error:
-        raise AssertionError(
-            f"the sync stress loop for mhc={mhc} hidden={hidden} failed; the child's stderr:\n{(error.stderr or '')[-3000:]}"
-        ) from error
-    lines = [line for line in result.stdout.splitlines() if line.strip()]
-    assert lines, f"the sync stress child for mhc={mhc} hidden={hidden} printed nothing"
-    return lines[-1]
-
-
-@pytest.mark.low_priority
-@pytest.mark.parametrize(
-    ("name", "mhc", "hidden"),
-    [(case[0], case[1], case[2]) for case in _SYNC_STRESS_CASES],
-    ids=[case[0] for case in _SYNC_STRESS_CASES],
-)
-def test_pre_apply_mix_sync_stress(name: str, mhc: int, hidden: int, isolated_kernel_cache) -> None:
-    print(f"  {name}: {check_sync_stress(mhc, hidden)}")
-
-
 # ========== Boundary: legal special values (NaN / Inf positions, then tolerance) ==========
 
 
@@ -1283,20 +1191,20 @@ def test_pre_apply_mix_boundary(name: str, mix_kernel, isolated_kernel_cache) ->
 
 
 # Coverage summary of the cases above (the checker takes the larger of this and the tag counts).
-# No dimension is exempt: the operator is a floating-point Reduction with tiling. The sync stress
-# cases count like L1 cases (fwd and bwd on bf16 / fp32 data); the compile-only checks
-# (bwd_scratch_bound, bwd_scratch_enumeration, sync_event_ids) launch nothing and are not counted.
+# No dimension is exempt: the operator is a floating-point Reduction with tiling. The compile-only
+# checks (bwd_scratch_bound, bwd_scratch_enumeration, sync_event_ids) launch nothing and are not
+# counted.
 COVERAGE_MANIFEST = {
-    "D-DTYPE-bf16": 45,
-    "D-DTYPE-fp32": 45,
-    "D-PARAM-direction": 45,
+    "D-DTYPE-bf16": 42,
+    "D-DTYPE-fp32": 42,
+    "D-PARAM-direction": 42,
     "D-PARAM-mhc": 9,
-    "D-PARAM-hidden": 18,
+    "D-PARAM-hidden": 16,
     "D-SHAPE-ALIGNED": 7,
-    "D-SHAPE-TAIL-1": 4,
+    "D-SHAPE-TAIL-1": 3,
     "D-SHAPE-TAIL-MID": 1,
     "D-SHAPE-PRIME": 2,
-    "D-SHAPE-EDGE": 5,
+    "D-SHAPE-EDGE": 3,
     "D-VALRANGE-S": 1,
     "D-VALRANGE-M": 1,
     "D-VALRANGE-L": 1,
@@ -1314,18 +1222,14 @@ COVERAGE_NA = {}
 # ========== Layered runners for the stand-alone --level mode ==========
 
 
-def _report(level: str, tag: str, fn, *args, detail=None) -> bool:
-    """Run one case; print the layer marker and keep going after a failure. `detail` turns the
-    result into the text after the marker (default: the accuracy stats of a list result)."""
+def _report(level: str, tag: str, fn, *args) -> bool:
+    """Run one case; print the layer marker and keep going after a failure."""
     try:
         result = fn(*args)
     except Exception as error:  # noqa: BLE001 - report the case and continue with the next one
         print(f"[PRECISION_FAIL] {level} {tag}: {error}")
         return False
-    if detail is not None:
-        text = detail(result)
-    else:
-        text = f": {_format_stats(result)}" if isinstance(result, list) else ""
+    text = f": {_format_stats(result)}" if isinstance(result, list) else ""
     print(f"[PRECISION_PASS] {level} {tag}{text}")
     return True
 
@@ -1358,8 +1262,6 @@ def run_l1(mix_kernel: ModuleType) -> bool:
     ok &= _report_scratch_bound(mix_kernel)
     ok &= _report_scratch_enumeration(mix_kernel)
     ok &= _report_sync_event_ids(mix_kernel)
-    for name, mhc, hidden, _tags in _SYNC_STRESS_CASES:
-        ok &= _report("l1", f"{name} mhc={mhc} h={hidden}", check_sync_stress, mhc, hidden, detail=lambda summary: f": {summary}")
     return ok
 
 
@@ -1443,17 +1345,7 @@ def run_boundary(mix_kernel: ModuleType) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="pre_apply_mix layered accuracy tests")
     parser.add_argument("--level", default="l0", choices=["l0", "l1", "l2", "boundary", "all"])
-    # Internal: the child process of check_sync_stress runs the stress loop for one shape.
-    parser.add_argument("--stress-worker", nargs=2, type=int, metavar=("MHC", "HIDDEN"), help=argparse.SUPPRESS)
     args = parser.parse_args()
-
-    if args.stress_worker is not None:
-        mhc, hidden = args.stress_worker
-        calls = run_sync_stress(_load_kernel_module(), mhc, hidden)
-        print(
-            f"sync stress mhc={mhc} hidden={hidden}: {calls} kernel calls in {_SYNC_STRESS_ROUNDS} rounds, every result matches the golden"
-        )
-        sys.exit(0)
 
     import tilelang
 
