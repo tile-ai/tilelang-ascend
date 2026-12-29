@@ -65,20 +65,17 @@ _kernel_cache = {}
 def online_softmax(M, N, block_M, block_N, dtype="float"):
     """Safe softmax with online normalizer (2D, dim=last).
 
-    Supports float, float16, and bfloat16.
-    fp16/bf16 use float32 compute internally.
+    fp16/bf16 input with float32 compute; Pass 2 always uses the double buffer.
+    _get_kernel selects this kernel only for block_M <= 32 and n_num >= 2 (UB
+    budget; n_num == 1 has no pipeline to build); other configs use
+    online_softmax_autosync / online_softmax_single.
     Non-aligned N uses pad_value=-inf for tail blocks.
     """
-    use_float32_compute = dtype in ["bfloat16", "float16"]
-    cal_dtype = "float32" if use_float32_compute else dtype
+    cal_dtype = "float32"
 
     m_num = T.ceildiv(M, block_M)
     n_num = T.ceildiv(N, block_N)
     sub_block_M = block_M // VEC_NUM
-
-    # Double Buffer for Pass 2: only fp16/bf16 (UB budget) + block_M<=32 + n_num>=2.
-    # fp32 + block_M=128 excluded (UB overflow risk); n_num=1 excluded (no pipeline).
-    use_db = use_float32_compute and (block_M <= 32) and (n_num >= 2)
 
     @T.prim_func
     def main(
@@ -87,45 +84,56 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
     ):
         with T.Kernel(m_num, is_npu=True) as (cid, vid):
             bx = cid
-            a = T.alloc_ub([sub_block_M, block_N], dtype)
+            # a_db is the [2, ...] input double buffer: Pass 1 streams into its two slots
+            # so the copy of block by+1 overlaps the vector work on block by, and Pass 2
+            # refills it (see below). a_cal is the vector compute buffer of Pass 1.
+            a_db = T.alloc_ub([2, sub_block_M, block_N], dtype)
             a_cal = T.alloc_ub([sub_block_M, block_N], cal_dtype)
             tile_max = T.alloc_ub([sub_block_M, 1], cal_dtype)
             tile_max_2d = T.alloc_ub([sub_block_M, block_N], cal_dtype)
             prev_max = T.alloc_ub([sub_block_M, 1], cal_dtype)
-            prev_max_2d = T.alloc_ub([sub_block_M, block_N], cal_dtype)
             tile_sum = T.alloc_ub([sub_block_M, 1], cal_dtype)
             prev_sum = T.alloc_ub([sub_block_M, 1], cal_dtype)
-            prev_sum_2d = T.alloc_ub([sub_block_M, block_N], cal_dtype)
             tmp_exp = T.alloc_ub([sub_block_M, 1], cal_dtype)
 
             T.tile.fill(prev_max, -T.infinity(cal_dtype))
             T.tile.fill(prev_sum, 0.0)
 
-            # Pass 1: online update running max + running sum
-            # AUTO_SYNC=False: manual barrier at MTE2->V and V->MTE2(next) transitions.
-            # V pipe in-place chain is safe (group_norm precedent).
+            # Pass 1: online update running max + running sum.
+            # Two-slot pipeline on a_db with mte2->v (input ready) and v->mte2 (slot free)
+            # tokens, so the copy of block by+1 overlaps the vector work on block by and
+            # the loop carries no barrier_all (group_norm precedent). a_cal stays single:
+            # it is written and read by the vector pipe only.
+            T.set_flag("v", "mte2", 0)
+            T.set_flag("v", "mte2", 1)
+            T.wait_flag("v", "mte2", 0)
+            T.copy(
+                A[
+                    bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
+                    0:block_N,
+                ],
+                a_db[0, :, :],
+                pad_value=-T.infinity(cal_dtype),
+            )
+            T.set_flag("mte2", "v", 0)
+
             for by in T.serial(n_num):
-                if use_float32_compute:
+                cur = by % 2
+                nxt = (by + 1) % 2
+                # Prefetch the next block into the other slot
+                if by < n_num - 1:
+                    T.wait_flag("v", "mte2", nxt)
                     T.copy(
                         A[
                             bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
-                            by * block_N : (by + 1) * block_N,
+                            (by + 1) * block_N : (by + 2) * block_N,
                         ],
-                        a,
+                        a_db[nxt, :, :],
                         pad_value=-T.infinity(cal_dtype),
                     )
-                    T.barrier_all()
-                    T.tile.cast(a_cal, a, CAST_MODE_LOW2HIGH, sub_block_M * block_N)
-                else:
-                    T.copy(
-                        A[
-                            bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
-                            by * block_N : (by + 1) * block_N,
-                        ],
-                        a_cal,
-                        pad_value=-T.infinity(cal_dtype),
-                    )
-                    T.barrier_all()
+                    T.set_flag("mte2", "v", nxt)
+                T.wait_flag("mte2", "v", cur)
+                T.tile.cast(a_cal, a_db[cur, :, :], CAST_MODE_LOW2HIGH, sub_block_M * block_N)
                 T.reduce_max(a_cal, tile_max, dim=-1)
                 T.tile.max(tile_max, prev_max, tile_max)
                 T.tile.sub(tmp_exp, prev_max, tile_max)
@@ -138,137 +146,96 @@ def online_softmax(M, N, block_M, block_N, dtype="float"):
                 T.tile.mul_add_dst(tile_sum, tmp_exp, prev_sum)
                 T.copy(tile_sum, prev_sum)
                 T.copy(tile_max, prev_max)
-                T.barrier_all()
+                T.set_flag("v", "mte2", cur)
 
-            # Pass 2: normalize output
-            # AUTO_SYNC=False: double-buffer uses flag sync; single-buffer uses barrier_all.
+            # Drain: both slots returned to mte2
+            T.wait_flag("v", "mte2", 0)
+            T.wait_flag("v", "mte2", 1)
+
+            # Pass 2: normalize output. The Pass 1 buffers are reused explicitly rather than
+            # left to the memory planner, so the UB footprint does not depend on planning:
+            # a_cal becomes prev_sum_2d and tile_max_2d becomes prev_max_2d (from here on the
+            # vector pipe is their only user, in program order), and a_db is refilled as the
+            # Pass 2 input double buffer (the drain above already ordered every vector read
+            # of Pass 1 before the Pass 2 copies of mte2). No barrier is needed here.
+            prev_max_2d = tile_max_2d
+            prev_sum_2d = a_cal
+            a_p2 = a_db
             T.tile.broadcast(prev_max_2d, prev_max)
             T.tile.broadcast(prev_sum_2d, prev_sum)
-            T.barrier_all()
-            if use_db:
-                # ===== Pass 2 Double Buffer: three-stage pipeline (prefetch/main/epilogue) =====
-                # Ref: optimization-guide §2.2 + vector_add_pipeline + group_norm Pass 2.
-                # a_p2/out_p2 = [2, ...] double buffer (MTE2 write / MTE3 read).
-                # a_cal_p2 = [1, ...] single buffer (V pipe intermediate, in-place safe).
-                # Flag chain: mte3->mte2 (buffer released), mte2->v (input ready), v->mte3 (output ready).
-                # use_db=True implies use_float32_compute=True (fp16/bf16), so cast is always needed.
+            # ===== Pass 2 Double Buffer: three-stage pipeline (prefetch/main/epilogue) =====
+            # Ref: optimization-guide §2.2 + vector_add_pipeline + group_norm Pass 2.
+            # a_p2 (= a_db) / out_p2 = [2, ...] double buffer (MTE2 write / MTE3 read).
+            # a_cal_p2 = [1, ...] single buffer (V pipe intermediate, in-place safe).
+            # Flag chain: mte3->mte2 (buffer released), mte2->v (input ready), v->mte3 (output ready).
+            # fp16/bf16 input with fp32 compute, so the cast is always needed.
+            a_cal_p2 = T.alloc_ub([sub_block_M, block_N], cal_dtype)
+            out_p2 = T.alloc_ub([2, sub_block_M, block_N], dtype)
 
-                # Double buffer allocation (declared inside use_db scope to satisfy TIR)
-                a_p2 = T.alloc_ub([2, sub_block_M, block_N], dtype)
-                a_cal_p2 = T.alloc_ub([sub_block_M, block_N], cal_dtype)
-                out_p2 = T.alloc_ub([2, sub_block_M, block_N], dtype)
+            # Init: both stages available for MTE2
+            T.set_flag("mte3", "mte2", 0)
+            T.set_flag("mte3", "mte2", 1)
 
-                # Init: both stages available for MTE2
-                T.set_flag("mte3", "mte2", 0)
-                T.set_flag("mte3", "mte2", 1)
+            # Prefetch tile 0
+            T.wait_flag("mte3", "mte2", 0)
+            T.copy(
+                A[
+                    bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
+                    0:block_N,
+                ],
+                a_p2[0, :, :],
+                pad_value=-T.infinity(cal_dtype),
+            )
+            T.set_flag("mte2", "v", 0)
 
-                # Prefetch tile 0
-                T.wait_flag("mte3", "mte2", 0)
-                T.copy(
-                    A[
-                        bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
-                        0:block_N,
-                    ],
-                    a_p2[0, :, :],
-                    pad_value=-T.infinity(cal_dtype),
-                )
-                T.set_flag("mte2", "v", 0)
-
-                # Main loop: prefetch next while consuming current
-                for by in T.serial(n_num):
-                    cur = by % 2
-                    nxt = (by + 1) % 2
-                    # Prefetch next tile (if not last)
-                    if by < n_num - 1:
-                        T.wait_flag("mte3", "mte2", nxt)
-                        T.copy(
-                            A[
-                                bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
-                                (by + 1) * block_N : (by + 2) * block_N,
-                            ],
-                            a_p2[nxt, :, :],
-                            pad_value=-T.infinity(cal_dtype),
-                        )
-                        T.set_flag("mte2", "v", nxt)
-                    # Consume cur: V compute (cast -> sub -> exp -> div -> cast)
-                    T.wait_flag("mte2", "v", cur)
-                    T.tile.cast(
-                        a_cal_p2,
-                        a_p2[cur, :, :],
-                        CAST_MODE_LOW2HIGH,
-                        sub_block_M * block_N,
-                    )
-                    T.tile.sub(a_cal_p2, a_cal_p2, prev_max_2d)
-                    T.tile.exp(a_cal_p2, a_cal_p2)
-                    T.tile.div(a_cal_p2, a_cal_p2, prev_sum_2d)
-                    T.tile.cast(
-                        out_p2[cur, :, :],
-                        a_cal_p2,
-                        CAST_MODE_HIGH2LOW,
-                        sub_block_M * block_N,
-                    )
-                    # Store cur: MTE3 write back
-                    T.set_flag("v", "mte3", cur)
-                    T.wait_flag("v", "mte3", cur)
+            # Main loop: prefetch next while consuming current
+            for by in T.serial(n_num):
+                cur = by % 2
+                nxt = (by + 1) % 2
+                # Prefetch next tile (if not last)
+                if by < n_num - 1:
+                    T.wait_flag("mte3", "mte2", nxt)
                     T.copy(
-                        out_p2[cur, :, :],
-                        B[
+                        A[
                             bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
-                            by * block_N : (by + 1) * block_N,
+                            (by + 1) * block_N : (by + 2) * block_N,
                         ],
+                        a_p2[nxt, :, :],
+                        pad_value=-T.infinity(cal_dtype),
                     )
-                    T.set_flag("mte3", "mte2", cur)
+                    T.set_flag("mte2", "v", nxt)
+                # Consume cur: V compute (cast -> sub -> exp -> div -> cast)
+                T.wait_flag("mte2", "v", cur)
+                T.tile.cast(
+                    a_cal_p2,
+                    a_p2[cur, :, :],
+                    CAST_MODE_LOW2HIGH,
+                    sub_block_M * block_N,
+                )
+                T.tile.sub(a_cal_p2, a_cal_p2, prev_max_2d)
+                T.tile.exp(a_cal_p2, a_cal_p2)
+                T.tile.div(a_cal_p2, a_cal_p2, prev_sum_2d)
+                T.tile.cast(
+                    out_p2[cur, :, :],
+                    a_cal_p2,
+                    CAST_MODE_HIGH2LOW,
+                    sub_block_M * block_N,
+                )
+                # Store cur: MTE3 write back
+                T.set_flag("v", "mte3", cur)
+                T.wait_flag("v", "mte3", cur)
+                T.copy(
+                    out_p2[cur, :, :],
+                    B[
+                        bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
+                        by * block_N : (by + 1) * block_N,
+                    ],
+                )
+                T.set_flag("mte3", "mte2", cur)
 
-                # Drain flags
-                T.wait_flag("mte3", "mte2", 0)
-                T.wait_flag("mte3", "mte2", 1)
-            else:
-                # ===== Pass 2 Single Buffer + Barrier (use_db=False) =====
-                for by in T.serial(n_num):
-                    if use_float32_compute:
-                        T.copy(
-                            A[
-                                bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
-                                by * block_N : (by + 1) * block_N,
-                            ],
-                            a,
-                            pad_value=-T.infinity(cal_dtype),
-                        )
-                        T.barrier_all()
-                        T.tile.cast(a_cal, a, CAST_MODE_LOW2HIGH, sub_block_M * block_N)
-                    else:
-                        T.copy(
-                            A[
-                                bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
-                                by * block_N : (by + 1) * block_N,
-                            ],
-                            a_cal,
-                            pad_value=-T.infinity(cal_dtype),
-                        )
-                        T.barrier_all()
-                    T.tile.sub(a_cal, a_cal, prev_max_2d)
-                    T.tile.exp(a_cal, a_cal)
-                    T.tile.div(a_cal, a_cal, prev_sum_2d)
-                    if use_float32_compute:
-                        T.tile.cast(a, a_cal, CAST_MODE_HIGH2LOW, sub_block_M * block_N)
-                        T.barrier_all()
-                        T.copy(
-                            a,
-                            B[
-                                bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
-                                by * block_N : (by + 1) * block_N,
-                            ],
-                        )
-                    else:
-                        T.barrier_all()
-                        T.copy(
-                            a_cal,
-                            B[
-                                bx * block_M + vid * sub_block_M : bx * block_M + (vid + 1) * sub_block_M,
-                                by * block_N : (by + 1) * block_N,
-                            ],
-                        )
-                    T.barrier_all()
+            # Drain flags
+            T.wait_flag("mte3", "mte2", 0)
+            T.wait_flag("mte3", "mte2", 1)
 
     return main
 
