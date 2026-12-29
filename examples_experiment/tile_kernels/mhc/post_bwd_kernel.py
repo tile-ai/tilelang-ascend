@@ -56,6 +56,12 @@ from tilelang import language as T
 
 VEC_NUM = 2  # vector cores per block; the core index is vidx = cid * VEC_NUM + vid
 
+# Event id of the first input slot's flags (V -> MTE2 "free" and MTE2 -> V "ready"; slot s uses
+# _SLOT_EVT_BASE + s). Event 0 is left to the compiler: the padding branch of copy_gm_to_ub, taken
+# for every tail tile narrower than h_blk, synchronizes MTE2_V / MTE3_V / V_MTE2 on event 0, and a
+# flag of this kernel on the same (direction, id) pair could be merged with the helper's flag.
+_SLOT_EVT_BASE = 6
+
 _EXPERT_PASS_CONFIGS = {
     # Expert mode: flags and the UB layout are written explicitly (no auto sync, no planner).
     tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: False,
@@ -500,11 +506,12 @@ def _post_bwd_kernel(mhc: int, hidden: int, h_blk: int, nvc: int) -> tilelang.JI
                     }
                 )
 
-                # Flags. 0/1: input slots (V -> MTE2 free, MTE2 -> V ready); 2/3: weight slots
-                # (V -> MTE2 free, MTE2 -> S ready); 4: d_x / d_residual buffers (MTE3 -> V free,
-                # V -> MTE3 ready); 5: d_post / d_comb buffers (MTE3 -> V free, V -> MTE3 ready).
-                T.set_flag("V", "MTE2", 0)
-                T.set_flag("V", "MTE2", 1)
+                # Flags. 6/7 (_SLOT_EVT_BASE + slot): input slots (V -> MTE2 free, MTE2 -> V ready);
+                # 2/3: weight slots (V -> MTE2 free, MTE2 -> S ready); 4: d_x / d_residual buffers
+                # (MTE3 -> V free, V -> MTE3 ready); 5: d_post / d_comb buffers (MTE3 -> V free,
+                # V -> MTE3 ready). Event 0 is reserved for the compiler (see _SLOT_EVT_BASE).
+                T.set_flag("V", "MTE2", _SLOT_EVT_BASE + 0)
+                T.set_flag("V", "MTE2", _SLOT_EVT_BASE + 1)
                 T.set_flag("V", "MTE2", 2)
                 T.set_flag("V", "MTE2", 3)
                 T.set_flag("MTE3", "V", 4)
@@ -519,11 +526,11 @@ def _post_bwd_kernel(mhc: int, hidden: int, h_blk: int, nvc: int) -> tilelang.JI
                     T.copy(post[vidx, 0:mhc], post_ub[0, 0:mhc])
                     T.copy(comb[vidx, 0:mhc, 0:mhc], comb_ub[0, 0:mhc, 0:mhc])
                     T.set_flag("MTE2", "S", 2)
-                    T.wait_flag("V", "MTE2", 0)
+                    T.wait_flag("V", "MTE2", _SLOT_EVT_BASE + 0)
                     T.copy(d_o[vidx, 0:mhc, 0 : T.min(h_blk, hidden)], d_o_ub[0, :, :], pad_value=0.0)
                     T.copy(residual[vidx, 0:mhc, 0 : T.min(h_blk, hidden)], res_ub[0, :, :], pad_value=0.0)
                     T.copy(x[vidx, 0 : T.min(h_blk, hidden)], x_ub[0, :], pad_value=0.0)
-                    T.set_flag("MTE2", "V", 0)
+                    T.set_flag("MTE2", "V", _SLOT_EVT_BASE + 0)
 
                 for k in T.serial(steps):
                     t = k // num_tiles
@@ -547,13 +554,13 @@ def _post_bwd_kernel(mhc: int, hidden: int, h_blk: int, nvc: int) -> tilelang.JI
                             T.copy(post[bid2, 0:mhc], post_ub[t2 % 2, 0:mhc])
                             T.copy(comb[bid2, 0:mhc, 0:mhc], comb_ub[t2 % 2, 0:mhc, 0:mhc])
                             T.set_flag("MTE2", "S", 2 + t2 % 2)
-                        T.wait_flag("V", "MTE2", nxt)
+                        T.wait_flag("V", "MTE2", _SLOT_EVT_BASE + nxt)
                         T.copy(d_o[bid2, 0:mhc, hs2 : hs2 + valid2], d_o_ub[nxt, :, :], pad_value=0.0)
                         T.copy(residual[bid2, 0:mhc, hs2 : hs2 + valid2], res_ub[nxt, :, :], pad_value=0.0)
                         T.copy(x[bid2, hs2 : hs2 + valid2], x_ub[nxt, :], pad_value=0.0)
-                        T.set_flag("MTE2", "V", nxt)
+                        T.set_flag("MTE2", "V", _SLOT_EVT_BASE + nxt)
 
-                    T.wait_flag("MTE2", "V", cur)
+                    T.wait_flag("MTE2", "V", _SLOT_EVT_BASE + cur)
                     if i_h == 0:
                         T.wait_flag("MTE2", "S", 2 + ws)  # the weights are read by the scalar (GetValue)
                         T.pipe_barrier("V")  # the previous token's reduction is complete
@@ -563,7 +570,7 @@ def _post_bwd_kernel(mhc: int, hidden: int, h_blk: int, nvc: int) -> tilelang.JI
                     T.tile.cast(d_o_f32, d_o_ub[cur, :, :], "CAST_NONE", mhc * h_blk)
                     T.tile.cast(x_f32, x_ub[cur, :], "CAST_NONE", h_blk)
                     T.tile.cast(res_f32, res_ub[cur, :, :], "CAST_NONE", mhc * h_blk)
-                    T.set_flag("V", "MTE2", cur)
+                    T.set_flag("V", "MTE2", _SLOT_EVT_BASE + cur)
                     T.pipe_barrier("V")
                     # Rounds 2..mhc+1. The weight loads of a scope are issued at its top, before the
                     # accumulator updates that do not depend on them, so the loads are in flight while the
@@ -650,8 +657,8 @@ def _post_bwd_kernel(mhc: int, hidden: int, h_blk: int, nvc: int) -> tilelang.JI
                         T.set_flag("MTE3", "V", 5)
 
                 # Drain: consume the flags that were set for slots nobody refilled.
-                T.wait_flag("V", "MTE2", 0)
-                T.wait_flag("V", "MTE2", 1)
+                T.wait_flag("V", "MTE2", _SLOT_EVT_BASE + 0)
+                T.wait_flag("V", "MTE2", _SLOT_EVT_BASE + 1)
                 T.wait_flag("V", "MTE2", 2)
                 T.wait_flag("V", "MTE2", 3)
                 T.wait_flag("MTE3", "V", 4)
