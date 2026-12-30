@@ -405,10 +405,18 @@ ShapeInfo CodeGenTileLangAscendPto::GetSliceInfo(const CallNode *op) {
   // right physical row.
   PrimExpr offset_expr = op->args[2];
   if (shape.size() == 4 && col != valid_col) {
+    // The offset coordinates use the buffer's row pitch: an explicit-stride
+    // buffer already carries the physical pitch (its offsets must not be
+    // re-translated), while a compact buffer uses the logical inner extent.
+    PrimExpr pitch = Integer(valid_col);
+    auto stride_it = buffer_row_strides_.find(buffer_var);
+    if (stride_it != buffer_row_strides_.end()) {
+      pitch = (*stride_it).second;
+    }
     arith::Analyzer analyzer;
-    offset_expr = analyzer.Simplify(floordiv(offset_expr, Integer(valid_col)) *
-                                        Integer(col) +
-                                    floormod(offset_expr, Integer(valid_col)));
+    offset_expr =
+        analyzer.Simplify(floordiv(offset_expr, pitch) * Integer(col) +
+                          floormod(offset_expr, pitch));
   }
   auto offset = PrintExpr(offset_expr);
 
@@ -4680,6 +4688,9 @@ void CodeGenTileLangAscendPto::AddFunction(const GlobalVar &gvar,
   buffer_shapess_ =
       f->GetAttr<Map<Var, Array<PrimExpr>>>(tvm::tl::kLogicBufferShapes)
           .value_or(Map<Var, Array<PrimExpr>>());
+  buffer_row_strides_ =
+      f->GetAttr<Map<Var, PrimExpr>>(tvm::tl::kLogicRowStrides)
+          .value_or(Map<Var, PrimExpr>());
   buffer_versions_ = f->GetAttr<Map<Var, PrimExpr>>("buffer_versions")
                          .value_or(Map<Var, PrimExpr>());
   var_sequence_ = f->GetAttr<Array<Var>>("var_sequence").value_or(Array<Var>());

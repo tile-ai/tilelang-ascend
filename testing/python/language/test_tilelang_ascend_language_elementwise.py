@@ -8980,6 +8980,127 @@ def test_tile_round_pto_ub_to_ub_strided_multirow_reverse():
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
+def _explicit_stride_rows(rows, cols, pitch):
+    base = torch.full((rows, cols), -19.0)
+    for r in range(rows):
+        row = torch.tensor(
+            [(-1) ** (c % 3) * (0.5 * (c % 5) + 0.25) for c in range(cols)],
+            dtype=torch.float32,
+        )
+        base[r, :] = row * (r + 1) + r
+    return base
+
+
+def test_tile_round_pto_explicit_stride_slice_runtime():
+    # An explicit-stride buffer carries the physical pitch in its offsets;
+    # the slice offset must not be re-translated through the logical width.
+    @T.prim_func
+    def main(
+        A: T.Tensor((2, 5), "float32"),  # type: ignore
+        B: T.Tensor((2, 5), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src = T.alloc_buffer((2, 5), dtype="float32", strides=(8, 1), scope="shared.ub")
+            dst = T.alloc_buffer((2, 5), dtype="float32", strides=(8, 1), scope="shared.ub")
+            if vid == 0:
+                T.copy(A, src)
+                T.copy(A, dst)
+                T.tile.round(dst[1:2, :], src[1:2, :], 5)
+                T.copy(dst, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    a = _explicit_stride_rows(2, 5, 8)
+    out = torch.full((2, 5), -99.0).npu()
+    kernel(a.npu(), out)
+    torch.npu.synchronize()
+    expected = a.clone()
+    expected[1, :] = torch.round(a[1, :])
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("src_stride", [False, True])
+@pytest.mark.parametrize("dst_stride", [False, True])
+def test_tile_round_pto_explicit_stride_mixed_layouts(src_stride, dst_stride):
+    # Each operand independently uses its own pitch: the explicit-stride
+    # offset stays physical while the compact offset is translated.
+    @T.prim_func
+    def main(
+        A: T.Tensor((2, 5), "float32"),  # type: ignore
+        B: T.Tensor((2, 5), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src = T.alloc_buffer(
+                (2, 5),
+                dtype="float32",
+                strides=(8, 1) if src_stride else None,
+                scope="shared.ub",
+            )
+            dst = T.alloc_buffer(
+                (2, 5),
+                dtype="float32",
+                strides=(8, 1) if dst_stride else None,
+                scope="shared.ub",
+            )
+            if vid == 0:
+                T.copy(A, src)
+                T.copy(A, dst)
+                T.tile.round(dst[1:2, :], src[1:2, :], 5)
+                T.copy(dst, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    a = _explicit_stride_rows(2, 5, 8)
+    out = torch.full((2, 5), -99.0).npu()
+    kernel(a.npu(), out)
+    torch.npu.synchronize()
+    expected = a.clone()
+    expected[1, :] = torch.round(a[1, :])
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_tile_round_pto_same_offset_different_pitch(explicit):
+    # Offset 40 means row 5 of a (9, 5) explicit-stride buffer (physical
+    # pitch 8, stays 40) or row 8 of a compact buffer (logical pitch 5,
+    # translated to 64); the two must not be conflated.
+    row = 5 if explicit else 8
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((9, 5), "float32"),  # type: ignore
+        B: T.Tensor((9, 5), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src = T.alloc_buffer(
+                (9, 5),
+                dtype="float32",
+                strides=(8, 1) if explicit else None,
+                scope="shared.ub",
+            )
+            dst = T.alloc_buffer(
+                (9, 5),
+                dtype="float32",
+                strides=(8, 1) if explicit else None,
+                scope="shared.ub",
+            )
+            if vid == 0:
+                T.copy(A, src)
+                T.copy(A, dst)
+                T.tile.round(dst[row : row + 1, :], src[row : row + 1, :], 5)
+                T.copy(dst, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    a = _explicit_stride_rows(9, 5, 8)
+    out = torch.full((9, 5), -99.0).npu()
+    kernel(a.npu(), out)
+    torch.npu.synchronize()
+    expected = a.clone()
+    expected[row, :] = torch.round(a[row, :])
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
 def test_tile_round_pto_threads2_let_partial_count_is_rejected():
     # A LetStmt-bound count (n: int32 = 32) must not dodge the pre-vid check
     # by staying a Var and folding only after the vid split.
