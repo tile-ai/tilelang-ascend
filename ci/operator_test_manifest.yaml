@@ -306,3 +306,6 @@ mappings:
 
   # examples_experiment/tile_kernels
   examples_experiment/tile_kernels/mhc/pre_apply_mix_kernel.py: examples_experiment/tile_kernels/mhc/test_pre_apply_mix.py
+
+  # examples/flash_kda
+  examples/flash_kda/flash_kda.py: examples/flash_kda/test_flash_kda.py
