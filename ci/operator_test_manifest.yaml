@@ -153,6 +153,9 @@ mappings:
   # examples/linear_attention_and_rnn
   examples/linear_attention_and_rnn/opt_gdn_full.py: examples/linear_attention_and_rnn/test_opt_gdn_full.py
 
+  # examples/mhc_bwd
+  examples/mhc_bwd/example_mhc_bwd.py: examples/mhc_bwd/test_example_mhc_bwd.py
+
   # examples/mhc_post
   examples/mhc_post/example_mhc_post.py: examples/mhc_post/test_example_mhc_post.py
 
