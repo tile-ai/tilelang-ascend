@@ -106,6 +106,8 @@ fi
 
 # ================= 配置区 =================
 MAX_JOBS=8  # 同时并行执行的任务数，建议根据 NPU 负载调整
+# 普通脚本持共享锁并行执行；显存峰值接近整卡容量的脚本持排他锁独占运行，不与任何其他脚本并发
+EXCLUSIVE_PATTERN='^(\./(sparse_flash_attention/example_sparse_flash_attn_(mask|mask_pa|dynamic_shape)\.py|mha_sink_fwd_bhsd/test_mha_sink_fwd_bhsd\.py|pipeline/sparse_flash_attn_gqa_pipeline(_pto)?\.py|torch_tl_ascend/test_example\.sh)|\.\./examples_experiment/(deepseek_v32/sparse_mla_fwd_pipelined/test_sparse_mla_fwd_pipelined\.py|mha_sink_bwd_bhsd/test_mha_sink_bwd_bhsd\.py))$'
 export TILELANG_AUTO_TUNING_CPU_COUNTS=4 # for autotuner
 export TILELANG_AUTO_TUNING_MAX_CPU_COUNT=4 # for autotuner
 
@@ -447,6 +449,11 @@ for script in "${all_scripts[@]}"; do
 
     # 启动后台子进程
     {
+        # 普通任务持共享锁并行执行；匹配 EXCLUSIVE_PATTERN 的显存峰值任务持排他锁，
+        # 独占运行，不与任何普通任务或其他排他任务并发
+        run_lock=(flock -s "$temp_dir/schedule.lock")
+        [[ "$script" =~ $EXCLUSIVE_PATTERN ]] && run_lock=(flock -x "$temp_dir/schedule.lock")
+
         # 判断是否为自定义任务
         if [[ "$script" == CUSTOM_TASK::* ]]; then
             # 提取任务信息（去掉前缀后按 | 分割: 目录|命令|显示名称）
@@ -456,7 +463,7 @@ for script in "${all_scripts[@]}"; do
             display_name=$(echo "$task_info" | cut -d'|' -f3)
 
             # 在指定目录下执行指定命令
-            output=$(cd "$task_dir" && eval "$task_cmd" 2>&1)
+            output=$(cd "$task_dir" && "${run_lock[@]}" bash -c "$task_cmd" 2>&1)
             exit_code=$?
             current_script_ref="$display_name"
         else
@@ -471,14 +478,14 @@ for script in "${all_scripts[@]}"; do
                     # 使用 coverage run 统计 examples 执行的 Python 代码覆盖率
                     # 每个脚本使用独立的 coverage 文件名，避免并行冲突
                     safe_name=$(echo "$script" | sed 's/[\/\.]/_/g')
-                    output=$(cd "$script_dir" && COVERAGE_FILE="${PROJECT_ROOT}/coverage_data/.coverage_${safe_name}" coverage run --rcfile="${PROJECT_ROOT}/.coveragerc" "$script_name" 2>&1)
+                    output=$(cd "$script_dir" && COVERAGE_FILE="${PROJECT_ROOT}/coverage_data/.coverage_${safe_name}" "${run_lock[@]}" coverage run --rcfile="${PROJECT_ROOT}/.coveragerc" "$script_name" 2>&1)
                     exit_code=$?
                 else
-                    output=$(cd "$script_dir" && python "$script_name" 2>&1)
+                    output=$(cd "$script_dir" && "${run_lock[@]}" python "$script_name" 2>&1)
                     exit_code=$?
                 fi
             else
-                output=$(cd "$script_dir" && bash "$script_name" 2>&1)
+                output=$(cd "$script_dir" && "${run_lock[@]}" bash "$script_name" 2>&1)
                 exit_code=$?
             fi
         fi
@@ -502,9 +509,9 @@ for script in "${all_scripts[@]}"; do
     } &
 
     # 并发控制
-    if [[ $(jobs -r -p | wc -l) -ge $MAX_JOBS ]]; then
+    while [[ $(jobs -r -p | wc -l) -ge $MAX_JOBS ]]; do
         wait -n
-    fi
+    done
 done
 
 wait # 等待所有任务完成

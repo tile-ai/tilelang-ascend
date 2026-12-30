@@ -67,6 +67,7 @@ public:
 
     bool ascend_auto_sync =
         ctx->GetConfig<Bool>(kAscendAutoSync, Bool(false)).value();
+    syncInserter.LowerChannelFixpipe(fptr, ascend_auto_sync);
     if (!ascend_auto_sync) {
       return f;
     }
@@ -124,6 +125,59 @@ private:
   void LoadDefaultConfig() {
     event_mapping_ = GetEventMapping();
     operation_config_ = GetOperationConfig();
+  }
+
+  // The channel epilogue spans two pipes. Expose the GM load and the FIX
+  // consumer separately so the normal hazard analysis also sees staging reuse.
+  void LowerChannelFixpipe(PrimFuncNode *func, bool auto_sync) {
+    static constexpr char prefix[] =
+        "tl::ascend::copy_l0c_to_gm_per_channel_fp16<";
+    bool has_channel_copy = false;
+    PostOrderVisit(func->body, [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (!call)
+        return;
+      if (call->op.same_as(ascend_set_flag()) ||
+          call->op.same_as(ascend_wait_flag())) {
+        const std::string src = Downcast<StringImm>(call->args[0])->value;
+        const std::string dst = Downcast<StringImm>(call->args[1])->value;
+        const auto *id = call->args[2].as<IntImmNode>();
+        reserved_event_ids_[src + "_" + dst] |=
+            id && id->value >= 0 && id->value < 8 ? 1U << id->value : 0xffU;
+      } else if (call->op.same_as(builtin::call_extern())) {
+        const std::string name = Downcast<StringImm>(call->args[0])->value;
+        has_channel_copy |= name.rfind(prefix, 0) == 0;
+      }
+    });
+    if (!has_channel_copy)
+      return;
+
+    runtime::TypedPackedFunc<Stmt(Stmt)> split = [&](Stmt stmt) -> Stmt {
+      const auto *call = stmt.as<EvaluateNode>()->value.as<CallNode>();
+      if (!call || !call->op.same_as(builtin::call_extern()))
+        return stmt;
+      const std::string name = Downcast<StringImm>(call->args[0])->value;
+      if (name.rfind(prefix, 0) != 0)
+        return stmt;
+      const auto &args = call->args;
+      ICHECK_EQ(args.size(), 6)
+          << "Channel Fixpipe expects GM scales and L1 staging";
+      auto load = StringImm("tl::ascend::copy_fixpipe_scale_to_l1" +
+                            name.substr(name.find('<')));
+      std::vector<Stmt> stages;
+      if (!auto_sync)
+        InsertSynchronization("EventPair_FIX_MTE2", stages);
+      stages.push_back(
+          Evaluate(Call(call->dtype, call->op, {load, args[4], args[5]})));
+      if (!auto_sync)
+        InsertSynchronization("EventPair_MTE2_FIX", stages);
+      stages.push_back(
+          Evaluate(Call(call->dtype, call->op,
+                        {args[0], args[1], args[2], args[3], args[5]})));
+      return SeqStmt(stages);
+    };
+    func->body =
+        IRTransform(func->body, nullptr, split, Array<String>{"tir.Evaluate"});
   }
 
   std::pair<Stmt, std::vector<LoopInfo>>
@@ -1766,15 +1820,19 @@ private:
       stmts.push_back(CreatePipeBarrier(pipeline));
     } else if (sync_type.find("EventPair_") == 0) {
       std::string event_type = sync_type.substr(10);
-      int event_id = AllocateEventId();
+      const unsigned reserved = reserved_event_ids_[event_type];
+      if (reserved == 0xffU) {
+        // A dynamic explicit ID can occupy any slot of this event type.
+        stmts.push_back(CreatePipeBarrier("PIPE_ALL"));
+        return;
+      }
+      do {
+        event_id_counter_ = (event_id_counter_ + 1) % 8;
+      } while (reserved & (1U << event_id_counter_));
+      const int event_id = event_id_counter_;
       stmts.push_back(CreateSetFlag(event_type, event_id));
       stmts.push_back(CreateWaitFlag(event_type, event_id));
     }
-  }
-
-  int AllocateEventId() {
-    event_id_counter_ = (event_id_counter_ + 1) % 8;
-    return event_id_counter_;
   }
 
   Stmt CreatePipeBarrier(const std::string &pipeline) {
@@ -1799,6 +1857,7 @@ private:
 
 private:
   int event_id_counter_ = 0;
+  std::unordered_map<std::string, unsigned> reserved_event_ids_;
   int current_resource_scope_ = -1;
   std::unordered_map<std::string, std::string> event_mapping_;
   std::unordered_map<std::string, OperationConfig> operation_config_;
