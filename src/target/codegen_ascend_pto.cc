@@ -51,6 +51,11 @@ public:
 constexpr int kUbAlignmentBytes = 32;
 constexpr int kAlignment16Bytes = 16;
 constexpr int kUbAlignmentMask = kUbAlignmentBytes - 1;
+// UB capacity ceiling for codegen-internal scratch. The memory planner caps
+// user buffers at 196352 B (ASCEND_SHARED_MEM_SIZE); internal scratch is
+// layered on top of the planned buffers and must not push the total end
+// address past the hardware-verified 192 KiB envelope.
+constexpr int64_t kUbCapacityBytes = 196608;
 constexpr int kVectorRepeatBytes = 256;
 constexpr int kEleNumPerC0 = 16;
 constexpr int kDefaultL0SliceSize = 128;
@@ -1146,6 +1151,47 @@ std::string CodeGenTileLangAscendPto::PrintBufferOffset(const CallNode *op) {
   return _var_name;
 }
 
+std::string
+CodeGenTileLangAscendPto::PrintScalarBufferRead(const CallNode *access_ptr,
+                                                const PrimExpr &dense_offset) {
+  // A scalar operand resolved from a buffer arrives as (access_ptr, dense
+  // logical offset). The physical element position depends on the FINAL
+  // storage scope, which is only known here, after AscendInferBufferScope and
+  // Flatten2DBuffer: global memory keeps the dense layout, while shared.ub
+  // rows are padded to a 32-byte boundary (kLogicBufferShapes records
+  // {M, N_aligned, valid_M, valid_N}). Upgrade the dense offset against that
+  // layout so the scalar read addresses the same element the DMA copy wrote,
+  // and emit a domain-appropriate read expression.
+  Var buffer_var = Downcast<Var>(access_ptr->args[1]);
+  std::string var_name = var_idmap_[buffer_var.get()];
+  std::string scope = GetPtrStorageScope(buffer_var);
+  if (scope == "global") {
+    // GM tensors are declared as "<name>_handle" (see AddFunction); global
+    // memory is dense, so index the raw pointer directly.
+    return "*(" + var_name + "_handle + " + PrintExpr(dense_offset) + ")";
+  }
+  PrimExpr physical = dense_offset;
+  if (scope == "shared.ub" && buffer_shapess_.count(buffer_var)) {
+    Array<PrimExpr> shape = buffer_shapess_.at(buffer_var);
+    if (shape.size() == 4) {
+      const auto *valid_n = shape[3].as<IntImmNode>();
+      const auto *aligned_n = shape[1].as<IntImmNode>();
+      if (valid_n != nullptr && aligned_n != nullptr &&
+          aligned_n->value != valid_n->value) {
+        if (const auto *dense = dense_offset.as<IntImmNode>()) {
+          int64_t row = dense->value / valid_n->value;
+          physical = Integer(static_cast<int64_t>(
+              dense->value + row * (aligned_n->value - valid_n->value)));
+        } else {
+          physical = dense_offset +
+                     truncdiv(dense_offset, shape[3]) * (shape[1] - shape[3]);
+        }
+      }
+    }
+  }
+  return var_name + ".GetValue(" + PrintExpr(physical) + ")";
+}
+
 // merge shape's lower dimensions based on srcN
 Array<PrimExpr> MergeShapeBySrcN(const Array<PrimExpr> &shape,
                                  const PrimExpr &srcN,
@@ -1834,8 +1880,21 @@ void CodeGenTileLangAscendPto::CallExternCodegen(const CallNode *op) {
     GMCopyCall(op, "copy_gm_to_ub");
   } else if (op_name.find("tl::ascend::copy_ub_to_gm") != std::string::npos) {
     GMCopyCall(op, "copy_ub_to_gm");
+  } else if (op_name.rfind("tl::ascend::copy_gm_to_l1_faq<", 0) == 0 ||
+             op_name.rfind("tl::ascend::copy_fixpipe_scale_to_l1<", 0) == 0 ||
+             op_name.rfind("tl::ascend::copy_l0c_to_gm_per_tensor_fp16<", 0) ==
+                 0 ||
+             op_name.rfind("tl::ascend::copy_l0c_to_gm_per_channel_fp16<", 0) ==
+                 0) {
+    LOG(FATAL) << op_name << " requires the AscendC backend";
   } else if (op_name.find("tl::ascend::copy_gm_to_l1") != std::string::npos) {
     GMCopyCall(op, "copy_gm_to_l1");
+  } else if (op_name.find("tl::ascend::copy_l0c_to_gm_quant") !=
+             std::string::npos) {
+    // The quantized epilogue has no pto implementation; the prefix match
+    // below would silently drop the scale and emit a plain store.
+    LOG(FATAL) << "copy_l0c_to_gm_quant (T.copy scale=) is not supported by "
+                  "the pto target; use the ascendc target";
   } else if (op_name.find("tl::ascend::copy_l0c_to_gm") != std::string::npos) {
     GMCopyCall(op, "copy_l0c_to_gm");
   } else if (op_name.find("tl::ascend::copy_ub_to_ub_Nz") !=
@@ -2627,11 +2686,39 @@ void CodeGenTileLangAscendPto::CompareScalarCodegen(
   ShapeInfo src0_shape_info = GetSliceInfo(op->args[1].as<CallNode>());
   ShapeInfo dst_shape_info =
       GetCompareMaskInfo(op->args[0].as<CallNode>(), src0_shape_info);
-  auto src1_name = PrintExpr(op->args[2]);
-  auto mode = Downcast<StringImm>(op->args[3])->value;
+  // The scalar operand comes either as an immediate expression (args[2],
+  // mode at args[3]) or as a buffer pointer plus element index (args[2] is a
+  // tvm_access_ptr, index at args[3], mode at args[4]).
+  const auto *scalar_buf = op->args[2].as<CallNode>();
+  const bool is_buffer_scalar =
+      scalar_buf != nullptr &&
+      scalar_buf->op.same_as(builtin::tvm_access_ptr());
+  std::string src1_name;
+  int mode_idx = 3;
+  if (is_buffer_scalar) {
+    std::string temp_name =
+        GetTempVarName(PrintBufferOffset(scalar_buf) + "_scalar");
+    // GetValue is a scalar-pipe read of memory written by the vector/MTE
+    // pipes, so a cross-pipe sync is required. Use pipe_barrier instead of an
+    // event flag pair: a hardcoded EVENT_ID on the V->S channel could collide
+    // with user-level T.set_flag/T.wait_flag in the kernel (event IDs are
+    // documented as free to use within a pipe pair). Mirrors the AscendC
+    // backend's CompareScalarCodegen (codegen_ascend.cc).
+    this->PrintIndent();
+    this->stream << "pipe_barrier(PIPE_ALL);\n";
+    this->PrintIndent();
+    this->stream << "auto " << temp_name << " = "
+                 << PrintScalarBufferRead(scalar_buf, op->args[3]) << ";\n";
+    src1_name = temp_name;
+    mode_idx = 4;
+  } else {
+    src1_name = PrintExpr(op->args[2]);
+  }
+  auto mode = Downcast<StringImm>(op->args[mode_idx])->value;
 
   DataType src_dtype = GetAccessPtrDtypePto(op->args[1].as<CallNode>());
-  DataType scalar_dtype = op->args[2].dtype();
+  DataType scalar_dtype =
+      is_buffer_scalar ? GetAccessPtrDtypePto(scalar_buf) : op->args[2].dtype();
   if (scalar_dtype != src_dtype) {
     src1_name = getType(src_dtype) + "(" + src1_name + ")";
   }
@@ -3072,13 +3159,15 @@ void CodeGenTileLangAscendPto::BinaryVecOpsCodegen(const CallNode *op,
   std::string buf_offset = PrintBufferOffset(buffer);
   std::string temp_name = GetTempVarName(buf_offset + "_scalar");
 
+  // Same cross-pipe sync rationale as CompareScalarCodegen: pipe_barrier
+  // instead of a hardcoded event flag pair, which could collide with
+  // user-level set_flag/wait_flag on the same (V, S) channel.
   this->PrintIndent();
-  this->stream << "set_flag(PIPE_V, PIPE_S, EVENT_ID0);\n";
+  this->stream << "pipe_barrier(PIPE_ALL);\n";
   this->PrintIndent();
-  this->stream << "wait_flag(PIPE_V, PIPE_S, EVENT_ID0);\n";
-  this->PrintIndent();
-  this->stream << "auto " << temp_name << " = " << buf_offset << ".GetValue("
-               << index << ");\n";
+  this->stream << "auto " << temp_name << " = "
+               << PrintScalarBufferRead(buffer, op->args[op->args.size() - 2])
+               << ";\n";
 
   std::string applied_scalar = apply_scalar_for_half(temp_name);
 
@@ -3495,6 +3584,29 @@ void CodeGenTileLangAscendPto::BinaryVecClampOpsCodegen(
                  << scalar_max << ");\n";
   }
 }
+int64_t
+CodeGenTileLangAscendPto::AllocActivationScratch(int64_t size_bytes,
+                                                 const std::string &op_name) {
+  // Reuse the shared slot when the request fits; activation scratch is only
+  // live within a single op call, so successive calls never overlap.
+  if (activation_scratch_size_ >= size_bytes) {
+    return activation_scratch_addr_;
+  }
+  int64_t addr = max_ub_addr_;
+  int64_t end = ((addr + size_bytes + kUbAlignmentMask) / kUbAlignmentBytes) *
+                kUbAlignmentBytes;
+  ICHECK(end <= kUbCapacityBytes)
+      << "CodeGenTileLangAscendPto: " << op_name << " needs a " << size_bytes
+      << "B internal scratch at UB offset " << addr
+      << ", which exceeds the UB capacity " << kUbCapacityBytes
+      << "B (planned buffers end at " << addr
+      << "B). Reduce the tile size or the number of activation ops in this "
+         "kernel.";
+  activation_scratch_addr_ = addr;
+  activation_scratch_size_ = size_bytes;
+  max_ub_addr_ = end;
+  return addr;
+}
 
 void CodeGenTileLangAscendPto::SigmoidCodegen(const CallNode *op,
                                               const std::string &op_name) {
@@ -3507,11 +3619,23 @@ void CodeGenTileLangAscendPto::SigmoidCodegen(const CallNode *op,
 
   std::string src_name = ResolveUbSliceName(src_shape_info);
   std::string dst_name = ResolveUbSliceName(dst_shape_info);
+  std::string tmp_name =
+      GetTempVarName(dst_shape_info.ub_name) + "_sigmoid_tmp";
 
+  int32_t elem_bytes = GetTypeLen(dst_shape_info.type);
+  int64_t tmp_buffer_size = tpl_row * tpl_col * elem_bytes;
+  // Shared, reusable scratch slot (see AllocActivationScratch).
+  int64_t tmp_addr = AllocActivationScratch(tmp_buffer_size, op_name);
+
+  this->PrintIndent();
+  this->stream << "tl::ascend_pto::TileUbDataND<" << dst_shape_info.type << ", "
+               << tpl_row << ", " << tpl_col << "> " << tmp_name << ";\n";
+  this->PrintIndent();
+  this->stream << "TASSIGN(" << tmp_name << ", " << tmp_addr << ");\n";
   this->PrintIndent();
   this->stream << kAscendPtoScope << op_name << "<" << dst_shape_info.type
                << ", " << tpl_row << ", " << tpl_col << ">(" << dst_name << ", "
-               << src_name << ");\n";
+               << src_name << ", " << tmp_name << ");\n";
 }
 
 void CodeGenTileLangAscendPto::SiluCodegen(const CallNode *op) {
@@ -3524,26 +3648,40 @@ void CodeGenTileLangAscendPto::SiluCodegen(const CallNode *op) {
 
   std::string dst_name = ResolveUbSliceName(dst_shape_info);
   std::string src_name = ResolveUbSliceName(src_shape_info);
-  std::string tmp_name = GetTempVarName(dst_shape_info.ub_name) + "_silu_tmp";
 
-  // Update max_ub_addr_ after allocating temporary buffer
-  int32_t elem_bytes = GetTypeLen(dst_shape_info.type);
-  int64_t tmp_buffer_size = row * col * elem_bytes;
-  int64_t tmp_addr = max_ub_addr_; // Save original address before alignment
-  max_ub_addr_ += tmp_buffer_size;
-  // Align to 32-byte boundary
-  max_ub_addr_ = ((max_ub_addr_ + kUbAlignmentBytes - 1) / kUbAlignmentBytes) *
-                 kUbAlignmentBytes;
+  // Storage overlap decides the path, not buffer names: T.reinterpretcast
+  // gives two differently-named buffers the same address. Only take the
+  // tmp-free fast path when the two accesses are provably disjoint: distinct
+  // integer-constant addresses (the planner never overlaps simultaneously
+  // live buffers). Equal, symbolic, or non-provably-disjoint addresses keep
+  // the source-preserving scratch sequence.
+  bool provably_disjoint = false;
+  const auto *dst_addr = dst_shape_info.first_addr.as<IntImmNode>();
+  const auto *src_addr = src_shape_info.first_addr.as<IntImmNode>();
+  if (dst_addr != nullptr && src_addr != nullptr) {
+    provably_disjoint = dst_addr->value != src_addr->value;
+  }
+  if (!provably_disjoint) {
+    std::string tmp_name = GetTempVarName(dst_shape_info.ub_name) + "_silu_tmp";
+    int32_t elem_bytes = GetTypeLen(dst_shape_info.type);
+    int64_t tmp_buffer_size = row * col * elem_bytes;
+    int64_t tmp_addr = AllocActivationScratch(tmp_buffer_size, "silu");
 
-  this->PrintIndent();
-  this->stream << "tl::ascend_pto::TileUbDataND<" << dst_shape_info.type << ", "
-               << row << ", " << col << "> " << tmp_name << ";\n";
-  this->PrintIndent();
-  this->stream << "TASSIGN(" << tmp_name << ", " << tmp_addr << ");\n";
-  this->PrintIndent();
-  this->stream << kAscendPtoScope << "TSILU<" << dst_shape_info.type << ", "
-               << row << ", " << col << ">(" << dst_name << ", " << src_name
-               << ", " << tmp_name << ");\n";
+    this->PrintIndent();
+    this->stream << "tl::ascend_pto::TileUbDataND<" << dst_shape_info.type
+                 << ", " << row << ", " << col << "> " << tmp_name << ";\n";
+    this->PrintIndent();
+    this->stream << "TASSIGN(" << tmp_name << ", " << tmp_addr << ");\n";
+    this->PrintIndent();
+    this->stream << kAscendPtoScope << "TSILU<" << dst_shape_info.type << ", "
+                 << row << ", " << col << ">(" << dst_name << ", " << src_name
+                 << ", " << tmp_name << ");\n";
+  } else {
+    this->PrintIndent();
+    this->stream << kAscendPtoScope << "TSiluNoAlias<" << dst_shape_info.type
+                 << ", " << row << ", " << col << ">(" << dst_name << ", "
+                 << src_name << ");\n";
+  }
 }
 
 void CodeGenTileLangAscendPto::MulAddDstCodegen(const CallNode *op) {
