@@ -29,7 +29,11 @@ on:
         type: boolean
 
   schedule:
-    - cron: '0 18 * * *' # 每天 UTC 18:00 运行 (北京时间凌晨 2:00)
+    # 每天北京时间凌晨 2:00 运行：奇数日匹配第 1 条规则（Runner1），偶数日匹配第 2 条规则（Runner2）
+    - cron: '0 2 1-31/2 * *'
+      timezone: Asia/Shanghai
+    - cron: '0 2 2-30/2 * *'
+      timezone: Asia/Shanghai
 
   issue_comment:
     types: [created]
@@ -480,7 +484,12 @@ jobs:
 
   test:
     name: Benchmark Tests (Ascend NPU)
-    runs-on: [self-hosted, Linux, tilelang-ascend-ci]
+    runs-on:
+      - self-hosted
+      - Linux
+      - ${{ github.event.schedule == '0 2 1-31/2 * *' && 'ci-a3-1' ||
+            github.event.schedule == '0 2 2-30/2 * *' && 'ci-a3-2' ||
+            'tilelang-ascend-ci' }}
     needs: check_changes
     outputs:
       pass_rate: ${{ steps.check_results.outputs.pass_rate }}

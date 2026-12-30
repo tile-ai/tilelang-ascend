@@ -295,6 +295,9 @@ mappings:
   # examples_experiment/hadamard_transform
   examples_experiment/hadamard_transform/example_hadamard_transform.py: examples_experiment/hadamard_transform/test_example_hadamard_transform.py
 
+  # examples_experiment/kda
+  examples_experiment/kda/wy_fast.py: examples_experiment/kda/test_wy_fast.py
+
   # examples_experiment/random_1d
   examples_experiment/random_1d/random_1d.py: examples_experiment/random_1d/test_random_1d.py
 
@@ -303,3 +306,5 @@ mappings:
 
   # examples_experiment/tile_kernels/mhc
   examples_experiment/tile_kernels/mhc/expand_to_mhc_kernel.py: examples_experiment/tile_kernels/mhc/test_expand_to_mhc.py
+  # examples_experiment/tile_kernels
+  examples_experiment/tile_kernels/mhc/pre_apply_mix_kernel.py: examples_experiment/tile_kernels/mhc/test_pre_apply_mix.py
