@@ -16,14 +16,14 @@ import tempfile
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))  # examples/flash_kda
 from torch_ref_npu import torch_ref  # noqa: E402
 import flash_kda as fixed  # noqa: E402
 
 WAR_SYNC = """                        T.set_flag("v", "mte2", 1)
                         T.wait_flag("v", "mte2", 1)
 """
-src = open(os.path.join(os.path.dirname(HERE), "flash_kda.py")).read()
+src = open(os.path.join(os.path.dirname(os.path.dirname(HERE)), "flash_kda.py")).read()
 assert WAR_SYNC in src, "V->MTE2 event not found in flash_kda.py"
 tmp = tempfile.mkdtemp()
 open(os.path.join(tmp, "flash_kda_war.py"), "w").write(src.replace(WAR_SYNC, ""))

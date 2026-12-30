@@ -54,7 +54,7 @@ S_next = S ⊙ exp(g_total) + ΔS
 
 Shape：D=128、BT=16、bf16；10 次同步重复的 wall clock 算术平均值（kernel warmup 3、golden warmup 1、golden 重复 3 次）。
 
-下表在 fp32 `ws_delta`、`Div`/`Sqrt` 和同步事件改动之前测得。用相同条件（`fp32_path/perf_regression.py`：
+下表在 fp32 `ws_delta`、`Div`/`Sqrt` 和同步事件改动之前测得。用相同条件（`fp32_path/tools/perf_regression.py.py`：
 bench.py 默认配置，以及仅计 kernel、预热 10 次 / 重复 50 次）重测 review 时的版本与当前版本，
 两者在噪声范围内：仅计 kernel 的中位数 900 对 899 us（T=128）、4820 对 4792 us（T=1024）、
 32165 对 32153 us（T=8192，H=96）。
@@ -114,12 +114,12 @@ python bench.py
 python bench.py --golden
 
 # 证据：向量指令精度、逐阶段误差归因、FP32 路径分层实验、WAR 冒险 A/B、稳定性、bf16-vs-fp32 计时
-python fp32_path/intrinsic_precision.py
-python fp32_path/stage_attrib.py -8 zero
-python fp32_path/exp_layers.py
-python fp32_path/diag_war_hazard.py
-python fp32_path/stress_nan.py 50
-python fp32_path/perf_regression.py
+python fp32_path/tools/intrinsic_precision.py.py
+python fp32_path/tools/stage_attrib.py.py -8 zero
+python fp32_path/tools/exp_layers.py.py
+python fp32_path/tools/diag_war_hazard.py.py
+python fp32_path/tools/stress_nan.py.py 50
+python fp32_path/tools/perf_regression.py.py
 ```
 
 ## 7. 精度
@@ -141,14 +141,14 @@ python fp32_path/perf_regression.py
 | 状态抵消（gate = 0，h0 + ΔS ≈ 0，\|h0\| = \|ΔS\| = 22.5，\|S_final\| = 6.7e-2） | G7 FP32 增量对相同操作数的 FP64 GEMM：最大绝对误差 6.0e-8（相对 1.9e-8）；FP32 搬运与累加：与 bf16(h0 + GM 增量) 逐位一致；BF16 输出舍入：相对 1.7e-3；kernel 对分块 golden 的 final_state：最大绝对误差 2.4e-7（相对 5.2e-6）。review 时的版本在同一输入上 final_state err 为 1.41。 |
 | 稳定性：H=8/H=16、T=8192（g = 0、+8、-8）及变长，各 30–50 次 | 0 次 NaN、0 次 Inf、结果逐位一致；review 时的版本在两个 shape 上 5/5 次 NaN，且所有 shape 都出现运行间结果不一致 |
 
-改动及依据（证据脚本在 `fp32_path/`）：
+改动及依据（证据脚本在 `fp32_path/tools/`）：
 
 - 状态增量全程 FP32（L0C fp32 → FIXPIPE → GM fp32 `ws_delta` → MTE2 → UB fp32 →
   `S_ub += delta`）；仅 ΔS 的 BF16 往返一项就带来 1.66e-3 的相对误差。
 - `T.tile.rsqrt`（L2 归一化）和 `T.tile.reciprocal`（k_inv）在该平台上只是约 1e-3 精度的近似
-  （`fp32_path/intrinsic_precision.py`：最大相对误差 3.1e-3 / 2.8e-3，而 `Div`、`Sqrt`、
+  （`fp32_path/tools/intrinsic_precision.py.py`：最大相对误差 3.1e-3 / 2.8e-3，而 `Div`、`Sqrt`、
   `Exp`、`Sigmoid` 为 7e-8 量级），已改用 `Div`/`Sqrt`。此前 bf16 GEMM 操作数约有一半元素与
-  参考相差 1 个 ulp（`fp32_path/stage_attrib.py`）；现在所有 bf16 操作数与参考逐位一致，
+  参考相差 1 个 ulp（`fp32_path/tools/stage_attrib.py.py`）；现在所有 bf16 操作数与参考逐位一致，
   FP32 GEMM 阶段的差异仅为 FP32 累加精度量级。
 - 核内事件：全部 ID 在 0–5 且 set/wait 配对；补上了此前缺失的 `V→MTE2`（FP32 quarter
   buffer 复用）、`MTE3→V`（`buf16`/`mqk16`/`h0A`/`h0B` 复用）、`V→MTE2`（`pf16`、

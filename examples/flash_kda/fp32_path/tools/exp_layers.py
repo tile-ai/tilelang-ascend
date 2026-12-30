@@ -2,7 +2,7 @@
 
 Every copy here is TileLang's copy_gm_to_ub / copy_ub_to_gm / copy_l0c_to_gm, i.e. native Ascend C
 DataCopyPad / Fixpipe under the hood. Each experiment dumps its generated Ascend C source to
-fp32_path/codegen/<name>.cu so the sync instructions can be inspected.
+fp32_path/tools/codegen/<name>.cu so the sync instructions can be inspected.
 
   E1  cube-only   : bf16 GEMM (transpose_A) -> L0C fp32 [128,128] -> FIXPIPE -> GM fp32 (and bf16)
   E2  vector-only : GM fp32 [128,128] -> UB fp32 (4 x [32,128]) -> GM fp32, correct sync

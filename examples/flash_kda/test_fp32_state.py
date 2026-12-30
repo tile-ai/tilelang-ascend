@@ -356,11 +356,11 @@ def test_cancellation_bf16_contrast():
     """Informational (no assertion): the reviewed-commit kernel (bf16 ws_delta, approximate
     rsqrt/reciprocal, no mte3->v / fix->mte2 events) on the same cancellation inputs."""
     device = torch.device("npu" if torch.npu.is_available() else "cpu")
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fp32_path"))
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fp32_path", "tools"))
     try:
         import flash_kda_bf16_head as bf16mod
     except ImportError:
-        pytest.skip("flash_kda_bf16_head.py (HEAD copy) not available")
+        pytest.skip("fp32_path/tools/flash_kda_bf16_head.py (reviewed-commit copy) not available")
     case = cancellation_case()
     out_g, fs_g = run_golden(case, device)
     globals()["fk"], saved = bf16mod, fk

@@ -59,7 +59,7 @@ Shapes: D=128, BT=16, bf16; arithmetic mean of 10 synchronized repeats (kernel w
 
 The table below was measured before the fp32 `ws_delta` / `Div`/`Sqrt` / sync changes. Re-measured
 with the reviewed commit and the current kernel under identical conditions
-(`fp32_path/perf_regression.py`: bench.py defaults, and kernel-only warmup 10 / 50 repeats),
+(`fp32_path/tools/perf_regression.py.py`: bench.py defaults, and kernel-only warmup 10 / 50 repeats),
 the two are within noise: median kernel-only time 900 vs 899 us (T=128), 4820 vs 4792 us
 (T=1024), 32165 vs 32153 us (T=8192, H=96).
 
@@ -125,12 +125,12 @@ python bench.py --golden
 
 # evidence: intrinsic precision, per-stage attribution, layered fp32-path experiments,
 # WAR-hazard A/B, stability, bf16-vs-fp32 timing
-python fp32_path/intrinsic_precision.py
-python fp32_path/stage_attrib.py -8 zero
-python fp32_path/exp_layers.py
-python fp32_path/diag_war_hazard.py
-python fp32_path/stress_nan.py 50
-python fp32_path/perf_regression.py
+python fp32_path/tools/intrinsic_precision.py.py
+python fp32_path/tools/stage_attrib.py.py -8 zero
+python fp32_path/tools/exp_layers.py.py
+python fp32_path/tools/diag_war_hazard.py.py
+python fp32_path/tools/stress_nan.py.py 50
+python fp32_path/tools/perf_regression.py.py
 ```
 
 ## 7. Accuracy
@@ -152,15 +152,15 @@ tail / varlen / zero h0), final_state 0 except tail 2.2e-4.
 | state cancellation (gate = 0, h0 + ΔS ≈ 0, \|h0\| = \|ΔS\| = 22.5, \|S_final\| = 6.7e-2) | G7 fp32 increment vs fp64 GEMM of the same operands: max abs 6.0e-8 (rel 1.9e-8); fp32 transfer + add: bit-identical to bf16(h0 + GM increment); bf16 output cast: rel 1.7e-3; kernel vs chunked golden final_state: max abs 2.4e-7 (rel 5.2e-6). Reviewed commit on the same input: final_state err 1.41. |
 | stability: H=8/H=16, T=8192 (g = 0, +8, -8) and varlen, 30–50 runs each | 0 NaN, 0 Inf, bit-identical across runs; reviewed commit: NaN in 5/5 runs on two shapes and run-to-run bit mismatches on all |
 
-What changed and why (`fp32_path/` holds the evidence):
+What changed and why (`fp32_path/tools/` holds the evidence scripts):
 
 - The state increment is fp32 end to end (L0C fp32 → FIXPIPE → GM fp32 `ws_delta` → MTE2 →
   UB fp32 → `S_ub += delta`); the bf16 round-trip of ΔS alone cost 1.66e-3 relative.
 - `T.tile.rsqrt` (L2 normalization) and `T.tile.reciprocal` (k_inv) are ~1e-3 approximations on
-  this target (`fp32_path/intrinsic_precision.py`: max rel err 3.1e-3 / 2.8e-3, vs 7e-8 for
+  this target (`fp32_path/tools/intrinsic_precision.py.py`: max rel err 3.1e-3 / 2.8e-3, vs 7e-8 for
   `Div`, `Sqrt`, `Exp`, `Sigmoid`). They are replaced by `Div`/`Sqrt`. Before, the bf16 GEMM
   operands differed from the reference on ~half of their elements by one ulp
-  (`fp32_path/stage_attrib.py`); after, every bf16 operand is bit-identical to the reference
+  (`fp32_path/tools/stage_attrib.py.py`); after, every bf16 operand is bit-identical to the reference
   and fp32 GEMM stages agree to fp32 accumulation precision.
 - Intra-core events: all IDs are 0–5 with matched set/wait; added the missing `V→MTE2` (fp32
   quarter buffer reuse), `MTE3→V` (`buf16`/`mqk16`/`h0A`/`h0B` reuse), `V→MTE2` (`pf16`,
