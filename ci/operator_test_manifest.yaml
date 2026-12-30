@@ -303,3 +303,4 @@ mappings:
 
   # examples_experiment/tile_kernels
   examples_experiment/tile_kernels/mhc/post_bwd_kernel.py: examples_experiment/tile_kernels/mhc/test_post_bwd.py
+  examples_experiment/tile_kernels/mhc/pre_apply_mix_kernel.py: examples_experiment/tile_kernels/mhc/test_pre_apply_mix.py
