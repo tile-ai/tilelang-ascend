@@ -202,6 +202,11 @@ def group_norm_kernel_expert(
                 eps_v = T.cast(eps, cal_dtype)
                 T.tile.add(var_val, var_val, eps_v)
                 T.tile.sqrt(std_val, var_val)
+                T.tile.fill(one_val, 1.0)
+                T.tile.div(inv_val, one_val, std_val)
+                # mean and 1 / std are read back from UB as scalars below: wait for the
+                # vector ops that produced them (and let MTE2's next writes wait too).
+                T.barrier_all()
 
                 T.copy(gamma[g, 0:cpg], gamma_raw, pad_value=0.0)
                 T.copy(beta[g, 0:cpg], beta_raw, pad_value=0.0)
@@ -225,10 +230,8 @@ def group_norm_kernel_expert(
                 #   is small, so the division and the gamma scale are applied separately.
                 # mean and 1 / std are kept in UB as [cpg_padded, 1] columns: reading them into
                 # scalars would force a UB->scalar pipe barrier per use.
-                # 1 / std by division: AscendC::Reciprocal is a low-precision approximation
-                # (about 1e-4 relative error), which shows up directly in y.
-                T.tile.fill(one_val, 1.0)
-                T.tile.div(inv_val, one_val, std_val)
+                # 1 / std was computed by division right after the statistics: T.tile.reciprocal
+                # is a low-precision approximation (about 1e-4 relative error).
                 # mean and 1 / std are the same value across the tile: fill the operand
                 # tiles directly (gamma and beta vary per channel and still go through
                 # the padded broadcast staging).
@@ -365,16 +368,19 @@ def group_norm_kernel_expert(
                         T.wait_flag("mte3", "mte2", 0)
                         T.wait_flag("mte3", "mte2", 1)
                 else:
+                    # Pass 2 reads from data_buf_db[0]: with the two-slot Pass 1, a Pass-2-only
+                    # data_buf can be placed inside out_buf_db's storage, and the next
+                    # copy-in then races with the previous write-back.
                     for si in T.serial(s_num_v0):
                         actual_si = half * s_num_v0 + si
                         if actual_si < s_num:
                             s_off = actual_si * block_S
-                            T.copy(x[n, g, 0:cpg, s_off : s_off + block_S], data_buf, pad_value=0.0)
+                            T.copy(x[n, g, 0:cpg, s_off : s_off + block_S], data_buf_db[0, :, :], pad_value=0.0)
                             T.barrier_all()
                             if use_fp32:
-                                T.tile.cast(data_cal, data_buf, CAST_LOW2HIGH, tile_elem)
+                                T.tile.cast(data_cal, data_buf_db[0, :, :], CAST_LOW2HIGH, tile_elem)
                             else:
-                                T.copy(data_buf, data_cal)
+                                T.copy(data_buf_db[0, :, :], data_cal)
                             T.tile.sub(data_cal, data_cal, mean_bc)
                             T.tile.mul(data_cal, data_cal, inv_bc)
                             T.tile.mul(data_cal, data_cal, gamma_bc)
@@ -478,22 +484,24 @@ def _find_block_S(S, cpg, dtype_str, split3=False):
     # battle-tested on the whole cann-bench case set — the planner does NOT
     # reliably free Pass-1's accumulators on this path (cb14 crash):
     #   per = cpg * (6*cal + 6*dtype)
-    # split>2 (serial path): data_buf_db is dead-code-eliminated AND the
-    # planner reliably frees Pass-1's data_buf/sums before the serial loop
-    # (verified empirically: cb15@224, cb20@32 both run) — Pass-2 live set
-    # is data_buf + data_cal + gamma_bc/beta_bc/mean_bc/inv_bc + out_buf_db + staging (the
-    # per-tile operands reuse storage the planner frees after Pass 1):
-    #   per = cpg * (3*dtype + 3*cal) + 2*cpg_padded*cal
+    # split>2 (serial path): data_buf_db is dead-code-eliminated and the
+    # planner frees Pass-1's data_buf/sums before the serial loop. Pass 2 holds
+    # data_buf, out_buf_db (two slots are allocated), data_cal and the four
+    # per-tile operands gamma_bc/beta_bc/mean_bc/inv_bc at the same time, i.e.
+    # three dtype tiles and five float32 tiles, plus the two padded broadcast
+    # staging tiles:
+    #   per = cpg * (3*dtype + 5*cal) + 2*cpg_padded*cal
     UB_BUDGET = 192 * 1024
+    UB_SERIAL = 196352  # ASCEND_A2A3_UB_SIZE: the serial-branch bound is tight
     UB_STAGING = 160 * 1024  # the two [cpg_padded, block_S] staging buffers
     cal_bytes = 4
     dtype_bytes = 2 if dtype_str in ("float16", "bfloat16") else 4
     cpg_padded = max(((cpg + 15) // 16) * 16, 16)
     c = max(cpg, 1)
     if split3:
-        per_unit = c * (3 * dtype_bytes + 3 * cal_bytes) + 2 * cpg_padded * cal_bytes
+        per_unit = c * (3 * dtype_bytes + 5 * cal_bytes) + 2 * cpg_padded * cal_bytes
         staging_unit = 2 * cpg_padded * cal_bytes
-        max_block_S = min(UB_BUDGET // per_unit, UB_STAGING // staging_unit)
+        max_block_S = min(UB_SERIAL // per_unit, UB_STAGING // staging_unit)
         max_block_S = (max_block_S // 16) * 16
     else:
         per_unit = c * (6 * cal_bytes + 6 * dtype_bytes)
@@ -840,6 +848,7 @@ L1_CASES = [
     (14, [2, 60, 5, 7, 480], "float32", 4, 1e-5, (-10, 10)),  # 5D
     (18, [2, 256, 127, 129], "bfloat16", 16, 1e-5, (-0.2, 0.2)),
     (20, [1, 513, 63, 63], "float32", 3, 1e-6, (-20, 40)),
+    (23, [1, 16, 12288], "float32", 1, 1e-5, (-1, 1)),  # serial branch at the fp32 UB budget
 ]
 
 BOUNDARY_CASES = [
