@@ -171,10 +171,30 @@ def _amax_plan(n):
 
 
 _GATHER_OFFSET_CACHE = {}
+_BAND_OFF_CACHE = {}
+
+
+def _band_off_table(w_out, w_k, cst, rows, elem):
+    """Byte offsets of one whole output band for the bulk band repack (C1).
+
+    off[i] = ((i // w_out) * w_k + (i % w_out) * cst) * elem for
+    i < rows*w_out: output row r takes every cst-th dense column of dense
+    row r.  Cached per geometry, numpy-built + one H2D.
+    """
+    key = (w_out, w_k, int(cst), rows, elem)
+    off = _BAND_OFF_CACHE.get(key)
+    if off is None:
+        i = np.arange(rows * w_out, dtype=np.int64)
+        pos = (i // w_out) * w_k + (i % w_out) * int(cst)
+        off = torch.from_numpy((pos * elem).astype(np.uint32)).to("npu")
+        _BAND_OFF_CACHE[key] = off
+    return off
+
+
 _WEIGHT_OFF_CACHE = {}
 
 
-def _weight_off_table(Cin, TAPS, Cin_pad, K_pad, src_row):
+def _weight_off_table(Cin, TAPS, Cin_pad, K_pad, src_row, esz=2):
     """Tap-major vgather byte-offset table (uint32, device-resident, cached
     per geometry; numpy-built + one H2D).
 
@@ -183,7 +203,7 @@ def _weight_off_table(Cin, TAPS, Cin_pad, K_pad, src_row):
     channel group [TAPS*Cin_pad, +16) maps to the zero slot as well (only its
     first column is overwritten with the bias scalar by the weight kernel).
     """
-    key = (Cin, TAPS, Cin_pad, K_pad)
+    key = (Cin, TAPS, Cin_pad, K_pad, esz)
     off = _WEIGHT_OFF_CACHE.get(key)
     if off is None:
         k = np.arange(K_pad, dtype=np.int64)
@@ -191,7 +211,7 @@ def _weight_off_table(Cin, TAPS, Cin_pad, K_pad, src_row):
         ci = k % Cin_pad
         valid = (tap < TAPS) & (ci < Cin)
         elem = np.where(valid, ci * TAPS + tap, src_row)
-        off = torch.from_numpy((elem * 2).astype(np.uint32)).to("npu")
+        off = torch.from_numpy((elem * esz).astype(np.uint32)).to("npu")
         _WEIGHT_OFF_CACHE[key] = off
     return off
 
@@ -228,6 +248,12 @@ def fast(kernel, *args):
 
 def _ceil16(v):
     return (v + 15) // 16 * 16
+
+
+def _even(v):
+    """Round up to an even count (Flash C2: the two AIV sub-cores of a block
+    split the rows-per-block work by parity, so RPC stays even)."""
+    return v if v % 2 == 0 else v + 1
 
 
 def _ceil_to(v, a):
@@ -341,6 +367,11 @@ def _pick_block_k(cinp, taps, BLOCK_M, bn_target, l1_bufs=2, l1_budget=384 * 102
 
 _UB_LIMIT = 196352  # ASCEND_A2A3_UB_SIZE (src/target/codegen_ascend.cc)
 _PREP_FUSE = os.environ.get("CONV2D_PREP_FUSE", "1") == "1"
+# Flash C21/C22: fp32 inputs go through the plain plane GEMM path (one fp32 x plane + one
+# fp32 weight plane, bias folded into K as on the fp16 path) instead of the three-GEMM
+# hi/lo scheme.  _FP32_GEMM_HF32 selects full-fp32 operands (False) or the HF32 cube mode.
+_FP32_PLANE = True
+_FP32_GEMM_HF32 = False
 _PREP_PATH = None  # last path taken by conv_2d: "fused" / "split" (diagnostics)
 
 
@@ -426,13 +457,13 @@ def _pre_pad_chunk_kernel(N, Cin, Cin_pad, H, W, HP1, Wp, pt, in_dtype, out_dtyp
 def _pre_amax2_kernel(nx, gx, CHUNKX, nw, gw, CHUNKW):
     """Per-chunk max|.| of the flattened x and w in ONE launch (fp32 tier).
 
-    grid = gx + gw: block ``b < gx`` owns the CHUNK tiles ``b`` of x and writes
-    ``AX[b]``, the rest do the same for w.  The consumers (x prep / weight prep
-    / post) each read the <= 4096-float table and take their own max, so the
-    tier needs no second launch, no host round trip and no cross-block sync:
+    Flash C2: the launch is a KERNEL_TYPE_MIX_AIC_1_2 grid, so every block
+    owns two AIV sub-cores; chunk c is owned by block c // 2 and sub-core
+    c % 2 instead of being computed twice (B0 ran the same chunk on both
+    sub-cores of its block).  Chunks ``b < gx`` cover x, the rest cover w;
+    each consumer takes its own max over the table, so no cross-block sync.
 
-      * x / w are scanned exactly once more than before (a full extra read of
-        both operands -- 1.5 us for case 13, 39 us for the 54 MB case 5);
+      * x / w are scanned exactly once (a full read of both operands);
       * the table is 2 KB on every official fp32 case (nx <= 4.2e6);
       * the tail tile is zero-padded in UB, which is a no-op for a max of |.|.
 
@@ -441,7 +472,7 @@ def _pre_amax2_kernel(nx, gx, CHUNKX, nw, gw, CHUNKW):
     path is delay-bound (0.25 TB/s measured), the fold is ALU-bound.
     """
 
-    grid = gx + gw
+    grid = (gx + gw + 1) // 2
 
     @T.prim_func
     def main(
@@ -451,30 +482,32 @@ def _pre_amax2_kernel(nx, gx, CHUNKX, nw, gw, CHUNKW):
         AW: T.Tensor((gw,), "float32"),
     ):
         with T.Kernel(grid, is_npu=True) as (bid, vid):
-            if bid < gx:
+            v = T.if_then_else(vid == 1, 1, 0)  # bounded sub-core index
+            chunk = bid * 2 + v
+            if chunk < gx:
                 xb = T.alloc_ub((CHUNKX,), "float32")
                 ab = T.alloc_ub((CHUNKX,), "float32")
                 mb = T.alloc_ub((1,), "float32")
                 with T.Scope("V"):
-                    o0 = bid * CHUNKX
+                    o0 = chunk * CHUNKX
                     ln = T.min(CHUNKX, nx - o0)
                     T.tile.fill(xb, 0.0)
                     T.copy(X[o0 : o0 + ln], xb[0:ln])
                     T.tile.abs(ab, xb)
                     T.reduce_max(ab, mb, dim=-1)
-                    T.copy(mb, AX[bid : bid + 1])
-            else:
+                    T.copy(mb, AX[chunk : chunk + 1])
+            if (chunk >= gx) and (chunk < gx + gw):
                 wb = T.alloc_ub((CHUNKW,), "float32")
                 aw = T.alloc_ub((CHUNKW,), "float32")
                 mw = T.alloc_ub((1,), "float32")
                 with T.Scope("V"):
-                    o0 = (bid - gx) * CHUNKW
+                    o0 = (chunk - gx) * CHUNKW
                     ln = T.min(CHUNKW, nw - o0)
                     T.tile.fill(wb, 0.0)
                     T.copy(Wf[o0 : o0 + ln], wb[0:ln])
                     T.tile.abs(aw, wb)
                     T.reduce_max(aw, mw, dim=-1)
-                    T.copy(mw, AW[bid - gx : bid - gx + 1])
+                    T.copy(mw, AW[chunk - gx : chunk - gx + 1])
 
     return main
 
@@ -507,6 +540,7 @@ def _pre_pad_hilo_kernel(N, Cin, Cin_pad, H, W, HP1, Wp, pt, RPC, BK, GAX):
         AX: T.Tensor((GAX,), "float32"),
     ):
         with T.Kernel(blocks, is_npu=True) as (bid, vid):
+            v = T.if_then_else(vid == 1, 1, 0)  # bounded sub-core index
             ub32 = T.alloc_ub((BK, Wp), "float32")
             cl = T.alloc_ub((BK, Wp), "float32")
             hi16 = T.alloc_ub((BK, Wp), "float16")
@@ -542,8 +576,9 @@ def _pre_pad_hilo_kernel(N, Cin, Cin_pad, H, W, HP1, Wp, pt, RPC, BK, GAX):
                     T.tile.mul(sxa, sxa, _TIER_DN)
                 T.tile.mul(sxa2, sxa, sxa)
                 T.barrier_all()
-                for rr in T.serial(RPC):
-                    pid = bid * RPC + rr
+                # Flash C2: the two AIV sub-cores split the RPC planes by parity
+                for rr in T.serial(RPC // 2):
+                    pid = bid * RPC + rr * 2 + v
                     if pid < total:
                         # zero rows: top guard/pad band [0, pt+1)
                         T.tile.fill(hi16, 0.0)
@@ -755,12 +790,14 @@ def _pre_fused_plane_kernel(
         ONES: T.Tensor((2, ones_w), out_dtype),
     ):
         with T.Kernel(grid, is_npu=True) as (bid, vid):
+            v = T.if_then_else(vid == 1, 1, 0)  # bounded sub-core index
             if bid < prep_blocks:
                 ub_in = T.alloc_ub((BK, Wp), in_dtype)
                 ub_out = T.alloc_ub((BK, Wp), out_dtype)
                 with T.Scope("V"):
-                    for rr in T.serial(RPC):
-                        pid = bid * RPC + rr
+                    # Flash C2: the two AIV sub-cores split the RPC planes by parity
+                    for rr in T.serial(RPC // 2):
+                        pid = bid * RPC + rr * 2 + v
                         if pid < total:
                             T.tile.fill(ub_out, 0.0)
                             for tch in T.serial(top_ch):
@@ -808,12 +845,39 @@ def _pre_fused_plane_kernel(
                 b32 = T.alloc_ub((1,), "float32")
                 b16 = T.alloc_ub((1,), out_dtype)
                 ones_ub = T.alloc_ub((1, ones_w), out_dtype)
+                # Flash C4: whole-block buffers of the TAPS == 1 weight path
+                blk_in = T.alloc_ub((COB, Cin_pad), in_dtype)
+                blk_wt = T.alloc_ub((COB, Kpad), out_dtype)
+                blk_b = T.alloc_ub((COB, 1), out_dtype)
+                blk_b32 = T.alloc_ub((COB, 1), "float32")
                 with T.Scope("V"):
                     if TAPS != 1:
                         T.copy(OFF, off)
-                    for ci in T.serial(COB):
-                        co = cid * COB + ci
-                        if co < Cout:
+                    if TAPS == 1 and src_row > 1:
+                        # Flash C4: COB rows per fill / load / copy / store
+                        ch = T.min(COB, Cout - cid * COB)
+                        T.tile.fill(blk_wt, 0.0)
+                        T.copy(Wt[cid * COB : cid * COB + ch, 0:src_row], blk_in[0:ch, 0:src_row], pad_value=0.0)
+                        if cast_mode == 1:
+                            blk32 = T.alloc_ub((COB, src_pad), "float32")
+                            blk_out = T.alloc_ub((COB, src_pad), out_dtype)
+                            T.copy(blk_in, blk32)
+                            T.copy(blk32, blk_out)
+                            T.copy(blk_out[0:COB, 0:Cin_pad], blk_wt[0:COB, 0:Cin_pad])
+                        else:
+                            T.copy(blk_in[0:COB, 0:Cin_pad], blk_wt[0:COB, 0:Cin_pad])
+                        T.copy(blk_wt[0:ch, 0:Kpad], WT[cid * COB : cid * COB + ch, 0:Kpad])
+                        if has_bias:
+                            if cast_mode == 1:
+                                T.copy(Bias[cid * COB : cid * COB + ch], blk_b32[0:ch, 0])
+                                T.copy(blk_b32[0:COB, 0:1], blk_b[0:COB, 0:1])
+                            else:
+                                T.copy(Bias[cid * COB : cid * COB + ch], blk_b[0:ch, 0])
+                            T.copy(blk_b[0:ch, 0:1], WT[cid * COB : cid * COB + ch, K_eff - 1 : K_eff])
+                    # Flash C2: channels of this block are split by parity of vid
+                    for ci in T.serial((COB + 1) // 2):
+                        co = cid * COB + ci * 2 + v
+                        if co < Cout and (TAPS != 1 or src_row == 1):
                             if src_row == 1:
                                 # A 1-wide GM row is a 1-element column to the
                                 # #2017 DMA check, which then rejects the padded
@@ -894,7 +958,9 @@ def _pre_weight_split_kernel(Cout, Cin, TAPS, Cin_pad, Kpad, bias_col, bias_len,
         FG: T.Tensor((1,), "float32"),
     ):
         with T.Kernel(cblocks + 1, is_npu=True) as (cid, vid):
-            if cid == cblocks:
+            v = T.if_then_else(vid == 1, 1, 0)  # bounded sub-core index
+            if (cid == cblocks) and (vid == 0):
+                # Flash C2: only sub-core 0 publishes FG (per-launch ladder)
                 # ---- r3-2: fg publisher (bit-identical ladder, once per launch) ----
                 paxb = T.alloc_ub((_ceil_to(GAX, 8),), "float32")
                 pawb = T.alloc_ub((_ceil_to(GAW, 8),), "float32")
@@ -991,8 +1057,9 @@ def _pre_weight_split_kernel(Cout, Cin, TAPS, Cin_pad, Kpad, bias_col, bias_len,
                     T.barrier_all()
                     if TAPS != 1:
                         T.copy(OFF, off)
-                    for ci in T.serial(COB):
-                        co = cid * COB + ci
+                    # Flash C2: channels of this block are split by parity of vid
+                    for ci in T.serial((COB + 1) // 2):
+                        co = cid * COB + ci * 2 + v
                         if co < Cout:
                             if src_row == 1:
                                 # 1-wide GM row is a 1-element column for #2017;
@@ -1040,6 +1107,317 @@ def _pre_weight_split_kernel(Cout, Cin, TAPS, Cin_pad, Kpad, bias_col, bias_len,
                             if has_bias:
                                 T.copy(b_hi16, WT[co, bias_col : bias_col + 1])
                                 T.copy(b_lo16, WTR[co, bias_col : bias_col + 1])
+
+    return main
+
+
+@tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
+def _pre_fused_hilo_kernel(
+    N,
+    Cin,
+    Cin_pad,
+    H,
+    W,
+    HP1,
+    Wp,
+    pt,
+    RPC,
+    BK,
+    GAX,
+    Cout,
+    TAPS,
+    Kpad,
+    bias_col,
+    bias_len,
+    has_bias,
+    COB,
+    src_row,
+    src_pad,
+    GAW,
+):
+    """Flash C6: fp32 hi/res plane prep + weight split in ONE launch.
+
+    Block-range dispatch exactly like ``_pre_fused_plane_kernel`` (fp16/bf16):
+    ``bid < prep_blocks`` runs the verbatim ``_pre_pad_hilo_kernel`` body for
+    plane ``pid = bid*RPC + rr``; the remaining ``cblocks + 1`` blocks run the
+    verbatim ``_pre_weight_split_kernel`` body with ``cid = bid - prep_blocks``
+    (the last one is the fg publisher).  The amax table launch stays separate:
+    every block of both bodies reads AX/AW, so the amax -> prep dependency is
+    a cross-block dependency that only a launch boundary can order here.
+    """
+    total = N * Cin_pad
+    prep_blocks = (total + RPC - 1) // RPC
+    cblocks = (Cout + COB - 1) // COB
+    grid = prep_blocks + cblocks + 1
+    n_chunks = (H + BK - 1) // BK
+    n_top = pt + 1
+    top_ch = (n_top + BK - 1) // BK
+    bot = HP1 - pt - 1 - H
+    bot_ch = (bot + BK - 1) // BK
+
+    @T.prim_func
+    def main(
+        X: T.Tensor((N * Cin, H, W), "float32"),
+        YH: T.Tensor((N * Cin_pad * HP1, Wp), "float16"),
+        YL: T.Tensor((N * Cin_pad * HP1, Wp), "float16"),
+        AX: T.Tensor((GAX,), "float32"),
+        W: T.Tensor((Cout, Cin * TAPS), "float32"),
+        Bias: T.Tensor((bias_len,), "float32"),
+        OFF: T.Tensor((Kpad,), "uint32"),
+        WT: T.Tensor((Cout, Kpad), "float16"),
+        WTD: T.Tensor((Cout, Kpad), "float16"),
+        WTR: T.Tensor((Cout, Kpad), "float16"),
+        AW: T.Tensor((GAW,), "float32"),
+        FG: T.Tensor((1,), "float32"),
+    ):
+        with T.Kernel(grid, is_npu=True) as (bid, vid):
+            if bid < prep_blocks:
+                v = T.if_then_else(vid == 1, 1, 0)  # Flash C15: sub-core parity (as C8)
+                ub32 = T.alloc_ub((BK, Wp), "float32")
+                cl = T.alloc_ub((BK, Wp), "float32")
+                hi16 = T.alloc_ub((BK, Wp), "float16")
+                lo16 = T.alloc_ub((BK, Wp), "float16")
+                hic16 = T.alloc_ub((BK, Wp), "float16")
+                hic32 = T.alloc_ub((BK, Wp), "float32")
+                axb = T.alloc_ub((_ceil_to(GAX, 8),), "float32")
+                axm = T.alloc_ub((1,), "float32")
+                sxa = T.alloc_ub((1,), "float32")
+                sxa2 = T.alloc_ub((1,), "float32")
+                with T.Scope("V"):
+                    T.tile.fill(axb, 0.0)
+                    T.copy(AX[0:GAX], axb[0:GAX])
+                    T.reduce_max(axb, axm, dim=-1)
+                    T.barrier_all()
+                    T.tile.fill(sxa, 1.0)
+                    if axm[0] > _TIER_THR[0]:
+                        T.tile.mul(sxa, sxa, _TIER_DN)
+                    if axm[0] > _TIER_THR[1]:
+                        T.tile.mul(sxa, sxa, _TIER_DN)
+                    if axm[0] > _TIER_THR[2]:
+                        T.tile.mul(sxa, sxa, _TIER_DN)
+                    if axm[0] > _TIER_THR[3]:
+                        T.tile.mul(sxa, sxa, _TIER_DN)
+                    if axm[0] > _TIER_THR[4]:
+                        T.tile.mul(sxa, sxa, _TIER_DN)
+                    if axm[0] > _TIER_THR[5]:
+                        T.tile.mul(sxa, sxa, _TIER_DN)
+                    if axm[0] > _TIER_THR[6]:
+                        T.tile.mul(sxa, sxa, _TIER_DN)
+                    if axm[0] > _TIER_THR[7]:
+                        T.tile.mul(sxa, sxa, _TIER_DN)
+                    T.tile.mul(sxa2, sxa, sxa)
+                    T.barrier_all()
+                    for rr in T.serial(RPC // 2):
+                        pid = bid * RPC + rr * 2 + v
+                        if pid < total:
+                            # zero rows: top guard/pad band [0, pt+1)
+                            T.tile.fill(hi16, 0.0)
+                            T.tile.fill(lo16, 0.0)
+                            for tch in T.serial(top_ch):
+                                z0 = tch * BK
+                                zn = T.min(n_top, z0 + BK)
+                                T.copy(
+                                    hi16[0 : zn - z0, 0:Wp],
+                                    YH[pid * HP1 + z0 : pid * HP1 + zn, 0:Wp],
+                                )
+                                T.copy(
+                                    lo16[0 : zn - z0, 0:Wp],
+                                    YL[pid * HP1 + z0 : pid * HP1 + zn, 0:Wp],
+                                )
+                            # bottom pad band
+                            if bot > 0:
+                                for bch in T.serial(bot_ch):
+                                    z0 = bch * BK
+                                    zn = T.min(bot, z0 + BK)
+                                    T.copy(
+                                        hi16[0 : zn - z0, 0:Wp],
+                                        YH[pid * HP1 + pt + 1 + H + z0 : pid * HP1 + pt + 1 + H + zn, 0:Wp],
+                                    )
+                                    T.copy(
+                                        lo16[0 : zn - z0, 0:Wp],
+                                        YL[pid * HP1 + pt + 1 + H + z0 : pid * HP1 + pt + 1 + H + zn, 0:Wp],
+                                    )
+                            # image rows [pt+1, pt+1+H)
+                            for ch in T.serial(n_chunks):
+                                r0 = ch * BK
+                                r1 = T.min(H, r0 + BK)
+                                T.tile.fill(ub32, 0.0)
+                                if pid % Cin_pad < Cin:
+                                    T.copy(
+                                        X[(pid // Cin_pad) * Cin + pid % Cin_pad, r0:r1, 0:Wp],
+                                        ub32[0 : r1 - r0, 0:Wp],
+                                        pad_value=0.0,
+                                    )
+                                # tier down-scale (exact power of two; zeros stay zero)
+                                T.tile.mul(ub32, ub32, sxa2[0])
+                                # hi: unclamped cast (inf propagates)
+                                T.copy(ub32, hi16)
+                                # residual: x' - fp32(fp16(clamp(x'))), scaled up
+                                T.tile.max(cl, ub32, -65504.0)
+                                T.tile.min(cl, cl, 65504.0)
+                                T.copy(cl, hic16)
+                                T.copy(hic16, hic32)
+                                T.tile.sub(ub32, ub32, hic32)
+                                T.tile.mul(ub32, ub32, _HILO_UP)
+                                T.copy(ub32, lo16)
+                                T.copy(
+                                    hi16,
+                                    YH[pid * HP1 + pt + 1 + r0 : pid * HP1 + pt + 1 + r1, 0:Wp],
+                                )
+                                T.copy(
+                                    lo16,
+                                    YL[pid * HP1 + pt + 1 + r0 : pid * HP1 + pt + 1 + r1, 0:Wp],
+                                )
+            else:
+                cid = bid - prep_blocks
+                v = T.if_then_else(vid == 1, 1, 0)  # Flash C15: sub-core parity (as C8)
+                if (cid == cblocks) and (vid == 0):
+                    # Flash C2: only sub-core 0 publishes FG (per-launch ladder)
+                    # ---- r3-2: fg publisher (bit-identical ladder, once per launch) ----
+                    paxb = T.alloc_ub((_ceil_to(GAX, 8),), "float32")
+                    pawb = T.alloc_ub((_ceil_to(GAW, 8),), "float32")
+                    paxm = T.alloc_ub((1,), "float32")
+                    pawm = T.alloc_ub((1,), "float32")
+                    pfxa = T.alloc_ub((1,), "float32")
+                    pfwa = T.alloc_ub((1,), "float32")
+                    fgp = T.alloc_ub((1,), "float32")
+                    with T.Scope("V"):
+                        T.tile.fill(paxb, 0.0)
+                        T.copy(AX[0:GAX], paxb[0:GAX])
+                        T.reduce_max(paxb, paxm, dim=-1)
+                        T.tile.fill(pawb, 0.0)
+                        T.copy(AW[0:GAW], pawb[0:GAW])
+                        T.reduce_max(pawb, pawm, dim=-1)
+                        T.barrier_all()
+                        T.tile.fill(pfxa, 1.0)
+                        if paxm[0] > _TIER_THR[0]:
+                            T.tile.mul(pfxa, pfxa, _TIER_UP)
+                        if paxm[0] > _TIER_THR[1]:
+                            T.tile.mul(pfxa, pfxa, _TIER_UP)
+                        if paxm[0] > _TIER_THR[2]:
+                            T.tile.mul(pfxa, pfxa, _TIER_UP)
+                        if paxm[0] > _TIER_THR[3]:
+                            T.tile.mul(pfxa, pfxa, _TIER_UP)
+                        if paxm[0] > _TIER_THR[4]:
+                            T.tile.mul(pfxa, pfxa, _TIER_UP)
+                        if paxm[0] > _TIER_THR[5]:
+                            T.tile.mul(pfxa, pfxa, _TIER_UP)
+                        if paxm[0] > _TIER_THR[6]:
+                            T.tile.mul(pfxa, pfxa, _TIER_UP)
+                        if paxm[0] > _TIER_THR[7]:
+                            T.tile.mul(pfxa, pfxa, _TIER_UP)
+                        T.tile.fill(pfwa, 1.0)
+                        if pawm[0] > _TIER_THR[0]:
+                            T.tile.mul(pfwa, pfwa, _TIER_UP)
+                        if pawm[0] > _TIER_THR[1]:
+                            T.tile.mul(pfwa, pfwa, _TIER_UP)
+                        if pawm[0] > _TIER_THR[2]:
+                            T.tile.mul(pfwa, pfwa, _TIER_UP)
+                        if pawm[0] > _TIER_THR[3]:
+                            T.tile.mul(pfwa, pfwa, _TIER_UP)
+                        if pawm[0] > _TIER_THR[4]:
+                            T.tile.mul(pfwa, pfwa, _TIER_UP)
+                        if pawm[0] > _TIER_THR[5]:
+                            T.tile.mul(pfwa, pfwa, _TIER_UP)
+                        if pawm[0] > _TIER_THR[6]:
+                            T.tile.mul(pfwa, pfwa, _TIER_UP)
+                        if pawm[0] > _TIER_THR[7]:
+                            T.tile.mul(pfwa, pfwa, _TIER_UP)
+                        # fg = 2^(kx/2) * 2^(kw/2); the post pass applies it twice
+                        T.tile.mul(fgp, pfxa, pfwa)
+                        T.copy(fgp, FG[0:1])
+                else:
+                    w32 = T.alloc_ub((src_pad,), "float32")
+                    whi16 = T.alloc_ub((src_pad,), "float16")
+                    hi32 = T.alloc_ub((src_pad,), "float32")
+                    wlo16 = T.alloc_ub((src_pad,), "float16")
+                    wt = T.alloc_ub((Kpad,), "float16")
+                    off = T.alloc_ub((Kpad,), "uint32")
+                    b32 = T.alloc_ub((1,), "float32")
+                    b_hi16 = T.alloc_ub((1,), "float16")
+                    b_hi32 = T.alloc_ub((1,), "float32")
+                    b_lo32 = T.alloc_ub((1,), "float32")
+                    b_lo16 = T.alloc_ub((1,), "float16")
+                    awb = T.alloc_ub((_ceil_to(GAW, 8),), "float32")
+                    awm = T.alloc_ub((1,), "float32")
+                    swa = T.alloc_ub((1,), "float32")
+                    swa2 = T.alloc_ub((1,), "float32")
+                    with T.Scope("V"):
+                        # ---- tier: 2^-(kw/2), applied twice to every loaded row ----
+                        T.tile.fill(awb, 0.0)
+                        T.copy(AW[0:GAW], awb[0:GAW])
+                        T.reduce_max(awb, awm, dim=-1)
+                        T.barrier_all()
+                        T.tile.fill(swa, 1.0)
+                        if awm[0] > _TIER_THR[0]:
+                            T.tile.mul(swa, swa, _TIER_DN)
+                        if awm[0] > _TIER_THR[1]:
+                            T.tile.mul(swa, swa, _TIER_DN)
+                        if awm[0] > _TIER_THR[2]:
+                            T.tile.mul(swa, swa, _TIER_DN)
+                        if awm[0] > _TIER_THR[3]:
+                            T.tile.mul(swa, swa, _TIER_DN)
+                        if awm[0] > _TIER_THR[4]:
+                            T.tile.mul(swa, swa, _TIER_DN)
+                        if awm[0] > _TIER_THR[5]:
+                            T.tile.mul(swa, swa, _TIER_DN)
+                        if awm[0] > _TIER_THR[6]:
+                            T.tile.mul(swa, swa, _TIER_DN)
+                        if awm[0] > _TIER_THR[7]:
+                            T.tile.mul(swa, swa, _TIER_DN)
+                        T.tile.mul(swa2, swa, swa)
+                        T.barrier_all()
+                        if TAPS != 1:
+                            T.copy(OFF, off)
+                        for ci in T.serial((COB + 1) // 2):
+                            co = cid * COB + ci * 2 + v
+                            if co < Cout:
+                                if src_row == 1:
+                                    # 1-wide GM row is a 1-element column for #2017;
+                                    # load the element and zero the pad explicitly.
+                                    T.tile.fill(w32, 0.0)
+                                    T.copy(W[co, 0:src_row], w32[0:src_row])
+                                else:
+                                    T.copy(W[co, 0:src_row], w32[0:src_pad], pad_value=0.0)
+                                T.tile.mul(w32, w32, swa2[0])
+                                T.copy(w32, whi16)
+                                if has_bias:
+                                    T.copy(Bias[co], b32)
+                                    T.copy(b32, b_hi16)
+                                    T.copy(b_hi16, b_hi32)
+                                    T.tile.sub(b_lo32, b32, b_hi32)
+                                    T.tile.mul(b_lo32, b_lo32, _HILO_UP)
+                                    T.copy(b_lo32, b_lo16)
+                                # ---- plane 1: hi ----
+                                if TAPS == 1:
+                                    T.tile.fill(wt, 0.0)
+                                    T.copy(whi16[0:Cin_pad], wt[0:Cin_pad])
+                                else:
+                                    T.tile.gather(wt, whi16, off, 0)
+                                T.copy(wt, WT[co, 0:Kpad])
+                                # ---- plane 2: hi * 2^-K (exact bit-shift of an fp16) --
+                                T.copy(whi16, hi32)
+                                T.tile.mul(hi32, hi32, _HILO_DN)
+                                T.copy(hi32, wlo16)
+                                if TAPS == 1:
+                                    T.tile.fill(wt, 0.0)
+                                    T.copy(wlo16[0:Cin_pad], wt[0:Cin_pad])
+                                else:
+                                    T.tile.gather(wt, wlo16, off, 0)
+                                T.copy(wt, WTD[co, 0:Kpad])
+                                # ---- plane 3: (w - hi), unit scale (paired with x_hi) ----
+                                T.copy(whi16, hi32)
+                                T.tile.sub(w32, w32, hi32)
+                                T.copy(w32, wlo16)
+                                if TAPS == 1:
+                                    T.tile.fill(wt, 0.0)
+                                    T.copy(wlo16[0:Cin_pad], wt[0:Cin_pad])
+                                else:
+                                    T.tile.gather(wt, wlo16, off, 0)
+                                T.copy(wt, WTR[co, 0:Kpad])
+                                if has_bias:
+                                    T.copy(b_hi16, WT[co, bias_col : bias_col + 1])
+                                    T.copy(b_lo16, WTR[co, bias_col : bias_col + 1])
 
     return main
 
@@ -1159,7 +1537,14 @@ def _gemm_plane_kernel(
                         T.copy(Ones[0:1, 0:BLOCK_N], x_l1[k_off : k_off + 1, 0:BLOCK_N])
                     T.set_flag("mte2", "m", _EV_LOAD)
                     T.wait_flag("mte2", "m", _EV_LOAD)
-                    T.gemm_v0(w_l1, x_l1, c_l0, init=(kb == 0))
+                    T.gemm_v0(
+                        w_l1,
+                        x_l1,
+                        c_l0,
+                        init=(kb == 0),
+                        use_hf32=(gemm_dtype == "float32" and _FP32_GEMM_HF32),
+                        kL0Size=(64 if gemm_dtype == "float32" else 128),
+                    )
                     T.set_flag("m", "mte2", _EV_WAR)
                 T.wait_flag("m", "mte2", _EV_WAR)
                 T.set_flag("m", "fix", _EV_FIX)
@@ -1256,7 +1641,14 @@ def _gemm_1x1_kernel(
                         T.copy(Ones[0:1, 0:BLOCK_N], x_l1[k_off : k_off + 1, 0:BLOCK_N])
                     T.set_flag("mte2", "m", _EV_LOAD)
                     T.wait_flag("mte2", "m", _EV_LOAD)
-                    T.gemm_v0(w_l1, x_l1, c_l0, init=(kb == 0))
+                    T.gemm_v0(
+                        w_l1,
+                        x_l1,
+                        c_l0,
+                        init=(kb == 0),
+                        use_hf32=(gemm_dtype == "float32" and _FP32_GEMM_HF32),
+                        kL0Size=(64 if gemm_dtype == "float32" else 128),
+                    )
                     T.set_flag("m", "mte2", _EV_WAR)
                 T.wait_flag("m", "mte2", _EV_WAR)
                 T.set_flag("m", "fix", _EV_FIX)
@@ -1424,12 +1816,16 @@ def _gemm_hilo_kernel(
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
 def _post_nchw_band_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dtype, RPC, COB):
-    """Band vgather repack (cst > 1, st == 1): ONE 2D GM load [RPC x w_k] +
-    per-row (UB copy + hardware vgather) + per-row 1D GM stores (the DMA
-    contract after #2017 only guarantees 1D compact copies; 2-D partial-column
-    stores lose the row stride).  Guards: st==1, w_out%16==0 (32B aligned
-    band rows).  Y is the per-image dense tensor [N*Cout, y_stride]; Out is
-    [N*Cout*h_out, w_out].
+    """Band vgather repack (cst > 1, st == 1), bulk form (Flash C1).
+
+    Per (image, channel, band): ONE contiguous GM load of the whole band
+    ([rows*w_k] elements -- band rows are adjacent in the per-image dense y),
+    ONE hardware vgather over the whole band with a band offset table
+    (off[i] = ((i // w_out) * w_k + (i % w_out) * cst) * elem bytes) and ONE
+    contiguous GM store of the compacted band ([rows*w_out] elements --
+    output rows of one channel are adjacent in NCHW).  Replaces the per-row
+    (UB copy + gather + short store) sequence of the r1 kernel, which paid
+    a V/MTE flag pair per output row (Flash B0: 1087 us on case 4).
     """
     bands = (h_out + RPC - 1) // RPC
     cblocks = (Cout + COB - 1) // COB
@@ -1438,8 +1834,59 @@ def _post_nchw_band_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dt
     @T.prim_func
     def main(
         Y: T.Tensor((N * Cout, y_stride), out_dtype),
-        OFF: T.Tensor((w_out,), "uint32"),
-        Out: T.Tensor((N * Cout * h_out, w_out), out_dtype),
+        OFF: T.Tensor((RPC * w_out,), "uint32"),
+        Out: T.Tensor((N * Cout * h_out * w_out,), out_dtype),
+    ):
+        with T.Kernel(blocks, is_npu=True) as (bid, vid):
+            v = T.if_then_else(vid == 1, 1, 0)  # Flash C18: sub-core parity (as C8)
+            n = bid // (cblocks * bands)
+            rest = bid % (cblocks * bands)
+            cb = rest // bands
+            band = rest % bands
+            oh0 = band * RPC
+            rows = T.min(RPC, h_out - oh0)
+            ybase = (oh0 * st) * w_k
+            band_in = T.alloc_ub((RPC * w_k,), out_dtype)
+            band_out = T.alloc_ub((RPC * w_out,), out_dtype)
+            off = T.alloc_ub((RPC * w_out,), "uint32")
+            with T.Scope("V"):
+                T.copy(OFF, off)
+                # Flash C18: the two AIV sub-cores of the block take the channels by parity
+                for ci in T.serial((COB + 1) // 2):
+                    co = cb * COB + ci * 2 + v
+                    if co < Cout:
+                        obase = ((n * Cout + co) * h_out + oh0) * w_out
+                        T.copy(Y[n * Cout + co, ybase : ybase + rows * w_k], band_in[0 : rows * w_k])
+                        # the whole RPC band is gathered: rows beyond `rows` read
+                        # stale in-bounds UB data and are never stored
+                        T.tile.gather(band_out, band_in, off, 0)
+                        T.copy(band_out[0 : rows * w_out], Out[obase : obase + rows * w_out])
+
+    return main
+
+
+@tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
+def _post_nchw_band_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dtype, RPC, COB):
+    """Band vgather repack (cst > 1, st == 1), bulk form (Flash C1).
+
+    Per (image, channel, band): ONE contiguous GM load of the whole band
+    ([rows*w_k] elements -- band rows are adjacent in the per-image dense y),
+    ONE hardware vgather over the whole band with a band offset table
+    (off[i] = ((i // w_out) * w_k + (i % w_out) * cst) * elem bytes) and ONE
+    contiguous GM store of the compacted band ([rows*w_out] elements --
+    output rows of one channel are adjacent in NCHW).  Replaces the per-row
+    (UB copy + gather + short store) sequence of the r1 kernel, which paid
+    a V/MTE flag pair per output row (Flash B0: 1087 us on case 4).
+    """
+    bands = (h_out + RPC - 1) // RPC
+    cblocks = (Cout + COB - 1) // COB
+    blocks = N * cblocks * bands
+
+    @T.prim_func
+    def main(
+        Y: T.Tensor((N * Cout, y_stride), out_dtype),
+        OFF: T.Tensor((RPC * w_out,), "uint32"),
+        Out: T.Tensor((N * Cout * h_out * w_out,), out_dtype),
     ):
         with T.Kernel(blocks, is_npu=True) as (bid, vid):
             n = bid // (cblocks * bands)
@@ -1449,21 +1896,20 @@ def _post_nchw_band_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dt
             oh0 = band * RPC
             rows = T.min(RPC, h_out - oh0)
             ybase = (oh0 * st) * w_k
-            band_in = T.alloc_ub((RPC, w_k), out_dtype)
-            row_in = T.alloc_ub((w_k,), out_dtype)
-            row_out = T.alloc_ub((w_out,), out_dtype)
-            off = T.alloc_ub((w_out,), "uint32")
+            band_in = T.alloc_ub((RPC * w_k,), out_dtype)
+            band_out = T.alloc_ub((RPC * w_out,), out_dtype)
+            off = T.alloc_ub((RPC * w_out,), "uint32")
             with T.Scope("V"):
                 T.copy(OFF, off)
                 for ci in T.serial(COB):
                     co = cb * COB + ci
                     if co < Cout:
-                        obase = (n * Cout + co) * h_out + oh0
-                        T.copy(Y[n * Cout + co, ybase : ybase + rows * w_k], band_in[0:rows, 0:w_k])
-                        for rr in T.serial(rows):
-                            T.copy(band_in[rr, 0:w_k], row_in[0:w_k])
-                            T.tile.gather(row_out, row_in, off, 0)
-                            T.copy(row_out[0:w_out], Out[obase + rr, 0:w_out])
+                        obase = ((n * Cout + co) * h_out + oh0) * w_out
+                        T.copy(Y[n * Cout + co, ybase : ybase + rows * w_k], band_in[0 : rows * w_k])
+                        # the whole RPC band is gathered: rows beyond `rows` read
+                        # stale in-bounds UB data and are never stored
+                        T.tile.gather(band_out, band_in, off, 0)
+                        T.copy(band_out[0 : rows * w_out], Out[obase : obase + rows * w_out])
 
     return main
 
@@ -1525,11 +1971,12 @@ def _post_nchw_row_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dty
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
 def _post_nchw_band_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, out_dtype, RPC, COB, has_bias):
-    """Band vgather repack + fp32 tier unscale/bias (r7 hybrid-B).
+    """Band vgather repack + fp32 tier unscale/bias, bulk form (Flash C1).
 
-    Same geometry as `_post_nchw_band_kernel`; the loaded band is multiplied
-    by FG twice (FG = 2^((kx+kw)/2), so FG^2 = 2^(kx+kw), exact) and Bias[co]
-    is added in fp32 before the gather/store.
+    Same geometry and arithmetic as the r7 band kernel: the loaded band is
+    multiplied by FG twice (FG^2 = 2^(kx+kw), exact) and Bias[co] is added
+    in fp32 before the gather.  C1 replaces the per-row copy/gather/store
+    loop with one whole-band gather and one contiguous band store.
     """
     bands = (h_out + RPC - 1) // RPC
     cblocks = (Cout + COB - 1) // COB
@@ -1539,12 +1986,13 @@ def _post_nchw_band_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, o
     @T.prim_func
     def main(
         Y: T.Tensor((N * Cout, y_stride), out_dtype),
-        OFF: T.Tensor((w_out,), "uint32"),
+        OFF: T.Tensor((RPC * w_out,), "uint32"),
         FG: T.Tensor((1,), "float32"),
         Bias: T.Tensor((BLL,), "float32"),
-        Out: T.Tensor((N * Cout * h_out, w_out), out_dtype),
+        Out: T.Tensor((N * Cout * h_out * w_out,), out_dtype),
     ):
         with T.Kernel(blocks, is_npu=True) as (bid, vid):
+            v = T.if_then_else(vid == 1, 1, 0)  # Flash C18: sub-core parity (as C8)
             n = bid // (cblocks * bands)
             rest = bid % (cblocks * bands)
             cb = rest // bands
@@ -1552,29 +2000,27 @@ def _post_nchw_band_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, o
             oh0 = band * RPC
             rows = T.min(RPC, h_out - oh0)
             ybase = (oh0 * st) * w_k
-            band_in = T.alloc_ub((RPC, w_k), out_dtype)
-            row_in = T.alloc_ub((w_k,), out_dtype)
-            row_out = T.alloc_ub((w_out,), out_dtype)
-            off = T.alloc_ub((w_out,), "uint32")
+            band_in = T.alloc_ub((RPC * w_k,), out_dtype)
+            band_out = T.alloc_ub((RPC * w_out,), out_dtype)
+            off = T.alloc_ub((RPC * w_out,), "uint32")
             fg = T.alloc_ub((1,), "float32")
             b32 = T.alloc_ub((1,), "float32")
             with T.Scope("V"):
                 T.copy(FG[0:1], fg)
                 T.copy(OFF, off)
-                for ci in T.serial(COB):
-                    co = cb * COB + ci
+                # Flash C18: the two AIV sub-cores of the block take the channels by parity
+                for ci in T.serial((COB + 1) // 2):
+                    co = cb * COB + ci * 2 + v
                     if co < Cout:
-                        obase = (n * Cout + co) * h_out + oh0
-                        T.copy(Y[n * Cout + co, ybase : ybase + rows * w_k], band_in[0:rows, 0:w_k])
+                        obase = ((n * Cout + co) * h_out + oh0) * w_out
+                        T.copy(Y[n * Cout + co, ybase : ybase + rows * w_k], band_in[0 : rows * w_k])
                         T.tile.mul(band_in, band_in, fg[0])
                         T.tile.mul(band_in, band_in, fg[0])
                         if has_bias:
                             T.copy(Bias[co], b32)
                             T.tile.add(band_in, band_in, b32[0])
-                        for rr in T.serial(rows):
-                            T.copy(band_in[rr, 0:w_k], row_in[0:w_k])
-                            T.tile.gather(row_out, row_in, off, 0)
-                            T.copy(row_out[0:w_out], Out[obase + rr, 0:w_out])
+                        T.tile.gather(band_out, band_in, off, 0)
+                        T.copy(band_out[0 : rows * w_out], Out[obase : obase + rows * w_out])
 
     return main
 
@@ -1638,37 +2084,23 @@ def _post_nchw_row_tier_kernel(N, Cout, h_out, w_out, w_k, y_stride, st, cst, ou
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
 def _post_compact_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TIER=0, has_bias=False):
-    """[RPC, w_out_k] -> [RPC, w_out] band compression (DESIGN.md 1.4-7).
+    """[RPC, w_out_k] -> [RPC, w_out] band compression, bulk DMA form (Flash C1).
 
-    Two per-row 1D DMAs per (n, co, band): the GM->UB load truncates each row
-    to w_out (source extent < source inner dim -> DataCopyPad srcStride in
-    BYTES, probe P0-5) and the UB->GM store writes the compacted row.  The
-    1D form is the one guaranteed by the #2017 DMA contract; a 2-D partial-
-    column copy drops the row stride after the first row.
-
-    TIER > 0 is the iter-9 fp32 tier path (out_dtype is float32 there): the
-    band is multiplied by 2^(kx+kw) (two exact multiplies by 2^((kx+kw)/2))
-    and Bias[co] is added in fp32.  The GEMM
-    on that path carries the scaled sum and a zero bias column, so this pass is
-    where the fp32 result is returned to the output domain.  r3-2: the factor
-    itself comes from the prep-side publisher (`FG[0:1]`, bit-identical
-    ladder run once per launch) instead of per-block AX/AW table reads.
-    TIER == 0 keeps the byte-identical two-tensor copy that fp16/bf16 use
-    (no extra launch, no extra arguments beyond the two that are already wired).
-
-    The UB row pitch is rounded up to a 32-byte multiple (`wpad`): both copies
-    take the UB side stride in 32-byte units, so a row of w_out*elem bytes that
-    is not a multiple of 32 is advanced to the next 32-byte boundary anyway.
-    With wpad == w_out the vector ops below would walk a *denser* layout than
-    the DMA wrote -- measured on the case-13 geometry (w_out = 31, 124 B rows)
-    as "the last 30 elements of every full RPC band never got scaled or
-    biased", which is what the wpad pitch removes.  The plain copy path is
-    pitch-consistent either way and only gains the explicit (in-bounds) stride.
+    Per (image, channel, band) the r1 kernel issued one GM->UB and one
+    UB->GM copy per row; C1 moves the whole [rows, w_out] block of a channel
+    with ONE strided 2-D DataCopyPad load (source row pitch w_k, UB row
+    pitch wpad) and writes it back with ONE copy: a flat 2-D store when
+    wpad == w_out, otherwise after an in-UB row compaction with ONE 1-D
+    compact copy (#2017 contract, see _post_batch_kernel).  The fp32 tier
+    arithmetic (two exact multiplies by FG, fp32 bias add) is unchanged and
+    is applied to the channel's rows before they are stored.
     """
     bands = (h_out + RPC - 1) // RPC
     cblocks = (Cout + COB - 1) // COB
     blocks = N_img * cblocks * bands
-    wpad = _ceil_to(w_out, 32 // _torch_dtype(out_dtype).itemsize)  # 32B UB pitch
+    esz = _torch_dtype(out_dtype).itemsize
+    wpad = _ceil_to(w_out, 32 // esz)  # 32B UB pitch
+    packed_store = (w_out * esz) % 32 == 0
 
     if TIER > 0:
         assert out_dtype == "float32", "the tier post pass is fp32-only"
@@ -1699,8 +2131,7 @@ def _post_compact_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TI
                         co = cb * COB + ci
                         if co < Cout:
                             row = n * Cout + co
-                            for rr in T.serial(rows):
-                                T.copy(Y[row, oh0 + rr, 0:w_out], band_ub[rr, 0:w_out])
+                            T.copy(Y[row, oh0 : oh0 + rows, 0:w_out], band_ub[0:rows, 0:w_out])
                             # C * (2^((kx+kw)/2))**2 == C * 2^(kx+kw): exact,
                             # and the intermediate never exceeds the result
                             T.tile.mul(band_ub, band_ub, fg[0])
@@ -1708,8 +2139,11 @@ def _post_compact_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TI
                             if has_bias:
                                 T.copy(Bias[co], b32)
                                 T.tile.add(band_ub, band_ub, b32[0])
-                            for rr in T.serial(rows):
-                                T.copy(band_ub[rr, 0:w_out], Out[row, oh0 + rr, 0:w_out])
+                            if packed_store:
+                                T.copy(band_ub[0:rows, 0:w_out], Out[row, oh0 : oh0 + rows, 0:w_out])
+                            else:
+                                for rr in T.serial(rows):
+                                    T.copy(band_ub[rr, 0:w_out], Out[row, oh0 + rr, 0:w_out])
 
         return main
 
@@ -1731,37 +2165,40 @@ def _post_compact_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, RPC, COB, TI
                     co = cb * COB + ci
                     if co < Cout:
                         row = n * Cout + co
-                        for rr in T.serial(rows):
-                            T.copy(Y[row, oh0 + rr, 0:w_out], band_ub[rr, 0:w_out])
-                        for rr in T.serial(rows):
-                            T.copy(band_ub[rr, 0:w_out], Out[row, oh0 + rr, 0:w_out])
+                        T.copy(Y[row, oh0 : oh0 + rows, 0:w_out], band_ub[0:rows, 0:w_out])
+                        if packed_store:
+                            T.copy(band_ub[0:rows, 0:w_out], Out[row, oh0 : oh0 + rows, 0:w_out])
+                        else:
+                            for rr in T.serial(rows):
+                                T.copy(band_ub[rr, 0:w_out], Out[row, oh0 + rr, 0:w_out])
 
     return main
 
 
 @tilelang.jit(out_idx=[], pass_configs=VEC_PASS_CONFIGS)
 def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, has_bias=False):
-    """Channel-batched [rows, w_k] -> [rows, w_out] compression (perf r3-1).
+    """Channel-batched [rows, w_k] -> [rows, w_out] compression, bulk DMA form (Flash C1).
 
-    One block owns COB *consecutive* channels of one image at FULL height:
-    in the (N*Cout*h_out, w_k) row-major view those rows are contiguous, so
-    per-row 1D GM->UB loads pull the whole (COB*h_out, w_out) block, the two
-    unscale multiplies run once over the whole tile, Bias[co] is added on
-    per-channel row-range slices, and per-row 1D DMAs write the compacted
-    block out (the #2017 DMA contract only guarantees 1D compact copies; a
-    2-D partial-column copy drops the row stride after the first row).  This
-    replaces the per-channel copy->mul->mul->add->copy round
-    trip of `_post_compact_kernel` (guide 2.5 小块合并 / antipattern 纯 AIV
-    memory bound 未流水), which the small official cases ran with 1.9~16 KB
-    payloads at 0.04~0.17 TB/s vs the ~0.25-0.3 TB/s streaming ceiling.
-    `_materialize_nchw` derives COB from the UB budget (all 20 official cases
-    are single-band); the banded kernel stays for the tall-geometry fallback.
-    TIER > 0 switches the r3-2 fp32 factor path: the unscale factor arrives
-    published by the prep launch (FG[0:1]) instead of per-block AX/AW ladders.
+    One block owns COB consecutive channels of one image at full height.
+    C1 loads the whole (ch*h_out rows, w_out columns) block with ONE strided
+    2-D DataCopyPad (blockCount = ch*h_out <= 4095 per call, source row
+    pitch w_k, UB row pitch wpad); the r3-1 kernel issued one GM->UB copy
+    per row.  GM->UB 2-D partial-column copies carry both pitches
+    (copy_gm_to_ub<dstN=wpad, dstM>, realSrcN = w_k).
+    The store side keeps the #2017 contract: a UB->GM 2-D partial-column
+    copy lowers with srcN = region width (not the UB pitch), so it is only
+    emitted when wpad == w_out (both sides packed -> one flat burst);
+    otherwise the rows are compacted inside UB (per-row UB->UB copy, vector
+    pipe only) and written with ONE 1-D compact copy.  The unscale
+    multiplies and the per-channel fp32 bias staging are unchanged.
+    TIER > 0 switches the r3-2 fp32 factor path (FG published by the prep
+    launch).
     """
     cblocks = (Cout + COB - 1) // COB
     blocks = N_img * cblocks
-    wpad = _ceil_to(w_out, 32 // _torch_dtype(out_dtype).itemsize)  # 32B UB pitch
+    esz = _torch_dtype(out_dtype).itemsize
+    wpad = _ceil_to(w_out, 32 // esz)  # 32B UB pitch
+    packed_store = (w_out * esz) % 32 == 0  # wpad == w_out -> flat 2-D store is exact
 
     if TIER > 0:
         assert out_dtype == "float32", "the tier post pass is fp32-only"
@@ -1780,6 +2217,7 @@ def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, h
                 cb = bid % cblocks
                 co0 = cb * COB
                 ch = T.min(COB, Cout - co0)
+                rows = ch * h_out
                 r0 = (n * Cout + co0) * h_out
                 band_ub = T.alloc_ub((COB * h_out, wpad), out_dtype)
                 ch_ub = T.alloc_ub((h_out, wpad), out_dtype)
@@ -1788,8 +2226,7 @@ def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, h
                 with T.Scope("V"):
                     # ---- tier factor: published once by the prep launch ----
                     T.copy(FG[0:1], fg)
-                    for rr in T.serial(ch * h_out):
-                        T.copy(Y[r0 + rr, 0:w_out], band_ub[rr, 0:w_out])
+                    T.copy(Y[r0 : r0 + rows, 0:w_out], band_ub[0:rows, 0:w_out])
                     # C * (2^((kx+kw)/2))**2 == C * 2^(kx+kw): exact, and the
                     # intermediate never exceeds the result
                     T.tile.mul(band_ub, band_ub, fg[0])
@@ -1800,8 +2237,7 @@ def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, h
                         # BufferLoad, which has no access_ptr; only T.copy
                         # converts slices to regions) -- so route the bias
                         # add through a per-channel staging tile that the
-                        # add sees whole.  T.copy keeps runtime slice bounds,
-                        # hence T.serial instead of a Python unroll.
+                        # add sees whole.
                         for ci in T.serial(COB):
                             co = co0 + ci
                             if co < Cout:
@@ -1815,8 +2251,14 @@ def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, h
                                     ch_ub,
                                     band_ub[ci * h_out : ci * h_out + h_out, :],
                                 )
-                    for rr in T.serial(ch * h_out):
-                        T.copy(band_ub[rr, 0:w_out], Out[r0 + rr, 0:w_out])
+                    if packed_store:
+                        # both sides packed (wpad == w_out): one flat burst
+                        T.copy(band_ub[0:rows, 0:w_out], Out[r0 : r0 + rows, 0:w_out])
+                    else:
+                        # unaligned rows: one UB->GM copy per row (GM side has no
+                        # alignment requirement; UB rows sit on 32B boundaries)
+                        for rr in T.serial(rows):
+                            T.copy(band_ub[rr, 0:w_out], Out[r0 + rr, 0:w_out])
 
         return main
 
@@ -1830,13 +2272,17 @@ def _post_batch_kernel(N_img, Cout, h_out, w_out, w_k, out_dtype, COB, TIER=0, h
             cb = bid % cblocks
             co0 = cb * COB
             ch = T.min(COB, Cout - co0)
+            rows = ch * h_out
             r0 = (n * Cout + co0) * h_out
             band_ub = T.alloc_ub((COB * h_out, wpad), out_dtype)
             with T.Scope("V"):
-                for rr in T.serial(ch * h_out):
-                    T.copy(Y[r0 + rr, 0:w_out], band_ub[rr, 0:w_out])
-                for rr in T.serial(ch * h_out):
-                    T.copy(band_ub[rr, 0:w_out], Out[r0 + rr, 0:w_out])
+                T.copy(Y[r0 : r0 + rows, 0:w_out], band_ub[0:rows, 0:w_out])
+                if packed_store:
+                    # both sides packed (wpad == w_out): one flat burst
+                    T.copy(band_ub[0:rows, 0:w_out], Out[r0 : r0 + rows, 0:w_out])
+                else:
+                    for rr in T.serial(rows):
+                        T.copy(band_ub[rr, 0:w_out], Out[r0 + rr, 0:w_out])
 
     return main
 
@@ -1852,6 +2298,8 @@ def _gemm_dtype_for(in_dtype):
         return "bfloat16", 0
     if in_dtype == "bfloat16":
         return "float16", 1
+    if in_dtype == "float32":
+        return "float32", 0
     return "float16", 0
 
 
@@ -1893,7 +2341,11 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
     out_flat = torch.empty((N * Cout * h_out * w_out,), dtype=y.dtype, device=y.device)
     total = N * Cout * h_out
     elem = y.dtype.itemsize
-    if tier is not None and st == 1 and cst == 1:
+    # Flash C17: widths that are not 32 B multiples keep the per-row 1-D store in
+    # the batch kernel; route them to the band kernel (one contiguous load + one
+    # vgather + one contiguous store per band) instead.
+    unaligned = (w_out * elem) % 32 != 0
+    if tier is not None and st == 1 and cst == 1 and not unaligned:
         # r6 vectorized tier post (batch/band 2-D DMAs).  The r1 dense view
         # (N*Cout, h_out*w_k) is the same memory as (N*Cout*h_out, w_k).
         fg_t, bias_arg, has_bias = tier
@@ -1933,7 +2385,7 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
             out_flat.view(N * Cout, h_out, w_out),
         )
         return out_flat.view(N, Cout, h_out, w_out)
-    if tier is None and st == 1 and cst == 1:
+    if tier is None and st == 1 and cst == 1 and not unaligned:
         # r8e: r6 vectorized plain post (2-D band/batch DMA) for fp16/bf16;
         # the r1 row kernel copies one row at a time (c06 65K rows, c18 31K).
         wpad = _ceil_to(w_out, 32 // elem)
@@ -1962,7 +2414,11 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
         while N * Cout * pbands // pcob > ptarget and pcob < 64:
             pcob *= 2
         kpost = _post_compact_kernel(N, Cout, h_out, w_out, w_k, out_dtype, rpc, pcob)
-        fast(kpost, y.view(N * Cout, h_out, w_k), out_flat.view(N * Cout, h_out, w_out))
+        fast(
+            kpost,
+            y.view(N * Cout, h_out, w_k),
+            out_flat.view(N * Cout, h_out, w_out),
+        )
         return out_flat.view(N, Cout, h_out, w_out)
     rpc = max(1, min(131072 // (max(w_k, 1) * elem), h_out))
     bands = (h_out + rpc - 1) // rpc
@@ -1981,14 +2437,18 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
     if off is None:
         off = torch.from_numpy(np.arange(w_out, dtype=np.uint32) * int(cst) * elem).to(y.device)
         _GATHER_OFFSET_CACHE[key] = off
-    if cst > 1 and st == 1 and w_out % 16 == 0:
-        band_rpc = max(1, min(140 * 1024 // ((w_k + w_out) * elem), h_out))
+    if st == 1:  # Flash C17: band repack for every st == 1 geometry (was cst > 1 only)
+        # Flash C1: bulk band repack for every column stride (the per-band
+        # contiguous store no longer needs 32B-aligned output rows, so the
+        # old `w_out % 16 == 0` guard is dropped).
+        band_rpc = max(1, min(140 * 1024 // ((w_k + w_out) * elem + w_out * 4), h_out))  # C17: count the uint32 offset table
         band_bands = (h_out + band_rpc - 1) // band_rpc
         grid = N * Cout * band_bands
         target_band = 128 if grid <= 512 else 256
-        band_cob = 1
+        band_cob = 2  # Flash C18: even channel count per block so the parity split covers each channel once
         while grid // band_cob > target_band and band_cob < 64:
             band_cob *= 2
+        band_off = _band_off_table(w_out, w_k, int(cst), band_rpc, elem)
         if tier is not None:
             fg_t, bias_arg, has_bias = tier
             fast(
@@ -2007,10 +2467,10 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
                     bool(has_bias),
                 ),
                 y,
-                off,
+                band_off,
                 fg_t,
                 bias_arg,
-                out_flat.view(total, w_out),
+                out_flat,
             )
         else:
             fast(
@@ -2028,8 +2488,8 @@ def _materialize_nchw(y, N, Cout, h_out, w_out, w_k, st, cst, out_dtype, tier=No
                     band_cob,
                 ),
                 y,
-                off,
-                out_flat.view(total, w_out),
+                band_off,
+                out_flat,
             )
         return out_flat.view(N, Cout, h_out, w_out)
     if tier is not None:
@@ -2091,7 +2551,7 @@ def _run_weight_single(w3d, bias, Cout, Cin, taps, Cin_pad, TAPS_pad, K_pad, K_e
     bias_arg = bias if has_bias else torch.empty((1,), dtype=_torch_dtype(in_dtype), device="npu")
     src_row = Cin * taps
     src_pad = (src_row + 16) // 16 * 16
-    off = _weight_off_table(Cin, taps, Cin_pad, K_pad, src_row)
+    off = _weight_off_table(Cin, taps, Cin_pad, K_pad, src_row, _torch_dtype(gemm_dtype).itemsize)
     fast(
         _pre_weight_kernel(
             Cout,
@@ -2255,7 +2715,7 @@ def conv_2d(x, filter, bias, strides, pads, dilations=None):
         raise NotImplementedError("filter Cin must match x Cin")
 
     in_dtype = str(x.dtype).replace("torch.", "")
-    split = 1 if in_dtype == "float32" else 0
+    split = 1 if (in_dtype == "float32" and not _FP32_PLANE) else 0
     out_dtype = in_dtype
 
     h_out = (H + pt + pb - dh * (kh - 1) - 1) // sh + 1
@@ -2326,13 +2786,15 @@ def conv_2d(x, filter, bias, strides, pads, dilations=None):
     w3d = filter.reshape(Cout, Cin, taps)
     total_planes = N * cin_pad
     rpc_grid = max(1, (total_planes + 32767) // 32768)
-    BK = 16
+    # Flash C4: fewer, larger row chunks when H allows (UB-per-chunk formula
+    # in the RPC selection keeps the per-block footprint within budget)
+    BK = 64 if H >= 48 else (32 if H >= 24 else 16)
 
     if split == 0:
         gemm_dtype, cast_mode = _gemm_dtype_for(in_dtype)
         xp = torch.empty((N * cin_pad * HP1, Wp), dtype=_torch_dtype(gemm_dtype), device="npu")
-        per_chunk = BK * Wp * (8 if cast_mode == 1 else 4)
-        prpc = max(rpc_grid, min(8, (160 * 1024) // max(per_chunk, 1)))
+        per_chunk = BK * Wp * (8 if (cast_mode == 1 or in_dtype == "float32") else 4)
+        prpc = _even(max(rpc_grid, min(8, (160 * 1024) // max(per_chunk, 1))))
         if _PREP_FUSE:
             # r8j: prep + weight prep in one launch (removes one launch and
             # lets both block ranges fill the cores together).
@@ -2344,7 +2806,7 @@ def conv_2d(x, filter, bias, strides, pads, dilations=None):
             bias_arg = bias if has_bias_i else torch.empty((1,), dtype=_torch_dtype(in_dtype), device="npu")
             src_row = Cin * taps
             src_pad = (src_row + 16) // 16 * 16
-            off = _weight_off_table(Cin, taps, cin_pad, K_pad, src_row)
+            off = _weight_off_table(Cin, taps, cin_pad, K_pad, src_row, _torch_dtype(gemm_dtype).itemsize)
             fuse = _pre_fused_plane_kernel(
                 N,
                 Cin,
@@ -2366,7 +2828,9 @@ def conv_2d(x, filter, bias, strides, pads, dilations=None):
                 bias_len,
                 int(has_bias_i),
                 ones_w,
-                _weight_cob(Cout),
+                # Flash C4: the bulk TAPS == 1 weight block stages COB rows in UB
+                # (blk_in + blk_wt ~ 8.5 KB per row) -> cap COB at 16
+                min(_weight_cob(Cout), 16) if taps == 1 else _weight_cob(Cout),
                 src_row,
                 src_pad,
             )
@@ -2426,7 +2890,7 @@ def conv_2d(x, filter, bias, strides, pads, dilations=None):
         xh = torch.empty((N * cin_pad * HP1, Wp), dtype=torch.float16, device="npu")
         xl = torch.empty((N * cin_pad * HP1, Wp), dtype=torch.float16, device="npu")
         per_chunk = BK * Wp * 16
-        prpc = max(rpc_grid, min(8, (160 * 1024) // max(per_chunk, 1)))
+        prpc = _even(max(rpc_grid, min(8, (160 * 1024) // max(per_chunk, 1))))
         # iter-9/rev3 device-side tier: full-tensor amax -> per-operand 2^-k
         n_x = N * Cin * H * W
         n_w = Cout * Cin * taps
@@ -2437,27 +2901,53 @@ def conv_2d(x, filter, bias, strides, pads, dilations=None):
         amax_k = _pre_amax2_kernel(n_x, gx, ch_x, n_w, gw, ch_w)
         fast(amax_k, x.view(-1), w3d.view(-1), amax_x, amax_w)
         fg_t = torch.empty((1,), dtype=torch.float32, device="npu")
+        wt = torch.empty((m_blocks * BLOCK_M, K_pad), dtype=torch.float16, device="npu")
+        wtd = torch.empty((m_blocks * BLOCK_M, K_pad), dtype=torch.float16, device="npu")
+        wtr = torch.empty((m_blocks * BLOCK_M, K_pad), dtype=torch.float16, device="npu")
+        ones = torch.from_numpy(np.zeros((2, ones_w), dtype=np.float16)).to("npu")
+        fg_t = torch.empty((1,), dtype=torch.float32, device="npu")
+        bias_dummy = torch.empty((1,), dtype=torch.float32, device="npu")
+        src_row = Cin * taps
+        src_pad = (src_row + 16) // 16 * 16
+        off = _weight_off_table(Cin, taps, cin_pad, K_pad, src_row)
+        cob = _weight_cob(Cout)
+        # Flash C6: one launch for the hi/res planes + the three weight planes
+        # (amax stays a separate launch: both bodies read its AX/AW tables).
         fast(
-            _pre_pad_hilo_kernel(N, Cin, cin_pad, H, W, HP1, Wp, pt, prpc, BK, gx),
+            _pre_fused_hilo_kernel(
+                N,
+                Cin,
+                cin_pad,
+                H,
+                W,
+                HP1,
+                Wp,
+                pt,
+                prpc,
+                BK,
+                gx,
+                Cout,
+                taps,
+                K_pad,
+                K_eff - 1,
+                1,
+                0,
+                cob,
+                src_row,
+                src_pad,
+                int(amax_w.numel()),
+            ),
             x3d,
             xh,
             xl,
             amax_x,
-        )
-        wt, wtd, wtr, ones = _run_weight_split(
-            w3d,
-            bias,
-            Cout,
-            Cin,
-            taps,
-            cin_pad,
-            _ceil16(max(taps, 2)),
-            K_pad,
-            K_eff,
-            ones_w,
-            m_blocks * BLOCK_M,
+            w3d.reshape(Cout, Cin * taps),
+            bias_dummy,
+            off,
+            wt,
+            wtd,
+            wtr,
             amax_w,
-            amax_x,
             fg_t,
         )
         kernel = _gemm_hilo_kernel(
