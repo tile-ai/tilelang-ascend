@@ -8980,7 +8980,7 @@ def test_tile_round_pto_ub_to_ub_strided_multirow_reverse():
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
-def _explicit_stride_rows(rows, cols, pitch):
+def _explicit_stride_rows(rows, cols):
     base = torch.full((rows, cols), -19.0)
     for r in range(rows):
         row = torch.tensor(
@@ -9010,7 +9010,7 @@ def test_tile_round_pto_explicit_stride_slice_runtime():
 
     kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
     assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
-    a = _explicit_stride_rows(2, 5, 8)
+    a = _explicit_stride_rows(2, 5)
     out = torch.full((2, 5), -99.0).npu()
     kernel(a.npu(), out)
     torch.npu.synchronize()
@@ -9050,8 +9050,38 @@ def test_tile_round_pto_explicit_stride_mixed_layouts(src_stride, dst_stride):
 
     kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
     assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
-    a = _explicit_stride_rows(2, 5, 8)
+    a = _explicit_stride_rows(2, 5)
     out = torch.full((2, 5), -99.0).npu()
+    kernel(a.npu(), out)
+    torch.npu.synchronize()
+    expected = a.clone()
+    expected[1, :] = torch.round(a[1, :])
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_tile_round_pto_explicit_stride_wider_than_physical():
+    # An explicit stride wider than the padded col on an otherwise aligned
+    # shape (4, 8) float32 with strides (16, 1): col == valid_col, but the
+    # offsets still use the 16-element coordinate pitch and must map onto
+    # the 8-element physical rows.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 8), "float32"),  # type: ignore
+        B: T.Tensor((4, 8), "float32"),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src = T.alloc_buffer((4, 8), dtype="float32", strides=(16, 1), scope="shared.ub")
+            dst = T.alloc_buffer((4, 8), dtype="float32", strides=(16, 1), scope="shared.ub")
+            if vid == 0:
+                T.copy(A, src)
+                T.copy(A, dst)
+                T.tile.round(dst[1:2, :], src[1:2, :], 8)
+                T.copy(dst, B)
+
+    kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
+    assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
+    a = _explicit_stride_rows(4, 8)
+    out = torch.full((4, 8), -99.0).npu()
     kernel(a.npu(), out)
     torch.npu.synchronize()
     expected = a.clone()
@@ -9092,7 +9122,7 @@ def test_tile_round_pto_same_offset_different_pitch(explicit):
 
     kernel = tilelang.compile(main, target="pto", pass_configs=pass_configs)
     assert kernel.adapter.result_idx == [], kernel.adapter.result_idx
-    a = _explicit_stride_rows(9, 5, 8)
+    a = _explicit_stride_rows(9, 5)
     out = torch.full((9, 5), -99.0).npu()
     kernel(a.npu(), out)
     torch.npu.synchronize()

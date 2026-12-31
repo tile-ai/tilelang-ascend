@@ -404,19 +404,25 @@ ShapeInfo CodeGenTileLangAscendPto::GetSliceInfo(const CallNode *op) {
   // to the physical pitch so a slice starting past row zero lands on the
   // right physical row.
   PrimExpr offset_expr = op->args[2];
-  if (shape.size() == 4 && col != valid_col) {
-    // The offset coordinates use the buffer's row pitch: an explicit-stride
-    // buffer already carries the physical pitch (its offsets must not be
-    // re-translated), while a compact buffer uses the logical inner extent.
-    PrimExpr pitch = Integer(valid_col);
-    auto stride_it = buffer_row_strides_.find(buffer_var);
-    if (stride_it != buffer_row_strides_.end()) {
-      pitch = (*stride_it).second;
-    }
+  // The offset coordinates use the buffer's row pitch: an explicit-stride
+  // buffer carries its own pitch (already the physical one when it matches
+  // the padded col), while a compact buffer uses the logical inner extent.
+  // Translate only when the coordinate pitch differs from the physical one:
+  // this also covers an explicit stride wider than the padded col on an
+  // otherwise aligned shape, where col == valid_col but the offsets still
+  // need remapping.
+  PrimExpr pitch = Integer(valid_col);
+  auto stride_it = buffer_row_strides_.find(buffer_var);
+  if (stride_it != buffer_row_strides_.end()) {
+    pitch = (*stride_it).second;
+  }
+  if (shape.size() == 4) {
     arith::Analyzer analyzer;
-    offset_expr =
-        analyzer.Simplify(floordiv(offset_expr, pitch) * Integer(col) +
-                          floormod(offset_expr, pitch));
+    if (!analyzer.CanProve(pitch == col)) {
+      offset_expr =
+          analyzer.Simplify(floordiv(offset_expr, pitch) * Integer(col) +
+                            floormod(offset_expr, pitch));
+    }
   }
   auto offset = PrintExpr(offset_expr);
 
