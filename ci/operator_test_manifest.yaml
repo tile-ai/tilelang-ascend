@@ -287,6 +287,8 @@ mappings:
 
   # examples_experiment/dsa_sparse_finetune
   examples_experiment/dsa_sparse_finetune/example_indexer_bwd.py: examples_experiment/dsa_sparse_finetune/test_example_indexer_bwd.py
+  examples_experiment/dsa_sparse_finetune/indexer_topk_reducesum.py: examples_experiment/dsa_sparse_finetune/test_indexer_topk_reducesum.py
+  examples_experiment/dsa_sparse_finetune/sparse_mla_fwd.py: examples_experiment/dsa_sparse_finetune/test_sparse_mla_fwd.py
 
   # examples_experiment/gemm_splitk
   examples_experiment/gemm_splitk/example_tilelang_gemm_splitk.py: examples_experiment/gemm_splitk/test_example_tilelang_gemm_splitk.py
@@ -301,6 +303,14 @@ mappings:
 
   # examples_experiment/kda
   examples_experiment/kda/wy_fast.py: examples_experiment/kda/test_wy_fast.py
+  examples_experiment/kda/wy_fast_bwd.py: examples_experiment/kda/test_wy_fast_bwd.py
+
+  # examples_experiment/kda/FLA_KDA
+  examples_experiment/kda/FLA_KDA/fla_chunk_delta.py: examples_experiment/kda/FLA_KDA/test_fla_chunk_delta.py
+  examples_experiment/kda/FLA_KDA/fla_chunk_inter.py: examples_experiment/kda/FLA_KDA/test_fla_chunk_inter.py
+  examples_experiment/kda/FLA_KDA/fla_chunk_intra.py: examples_experiment/kda/FLA_KDA/test_fla_chunk_intra.py
+  examples_experiment/kda/FLA_KDA/fla_chunk_intra_token_parallel.py: examples_experiment/kda/FLA_KDA/test_fla_chunk_intra_token_parallel.py
+  examples_experiment/kda/FLA_KDA/fla_wy_fast.py: examples_experiment/kda/FLA_KDA/test_fla_wy_fast.py
 
   # examples_experiment/random_1d
   examples_experiment/random_1d/random_1d.py: examples_experiment/random_1d/test_random_1d.py
