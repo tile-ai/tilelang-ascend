@@ -3,6 +3,8 @@
 # Copyright (c) Tile-AI Organization.
 # Licensed under the MIT License.
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
 # Add command line option parsing
 USE_LLVM=false
 USE_SHMEM=false
@@ -251,10 +253,8 @@ cd ..
 # compile and install shmem package
 if $USE_SHMEM; then
     echo "Starting installation shmem..."
-    SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-    cd 3rdparty/shmem
-    bash scripts/build.sh -python_extension -mf
-    if [ $? -ne 0 ]; then
+    cd "$SCRIPT_DIR/3rdparty/shmem"
+    if ! bash scripts/build.sh -python_extension -mf; then
         echo "Error: shmem build failed."
         exit 1
     fi
@@ -279,15 +279,13 @@ if $USE_SHMEM; then
     else
         echo "shmem-xxx.whl install success."
     fi
-    source "$SCRIPT_DIR/3rdparty/shmem/install/set_env.sh"
-    if [ $? -ne 0 ]; then
+    if ! source "$SCRIPT_DIR/3rdparty/shmem/install/set_env.sh"; then
         echo "Error: set shmem env failed."
         exit 1
     fi
     # back to path tilelang-ascend/
-    cd ../../../../..
+    cd "$SCRIPT_DIR"
     echo "Install shmem all success."
 fi
 
 echo "Installation script completed successfully."
-
