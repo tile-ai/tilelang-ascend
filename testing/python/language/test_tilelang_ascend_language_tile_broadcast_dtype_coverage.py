@@ -8,12 +8,16 @@ Existing coverage in test_tilelang_ascend_language_explicit_tmp.py:
 
 This file supplements with:
 1. Full dtype coverage for 2D axis=0 (src=(1,N) -> dst=(M,N))
-2. 1D-to-2D auto-infer (axis=None)
-3. 1D axis=0 (ascendc only; pto not supported)
-4. Exception boundary tests (dtype mismatch, shape mismatch, invalid axis, 1D uninferable)
+2. 2D axis=1 (src=(M,1) -> dst=(M,N)) with GM-loaded src (issue #1641)
+3. 1D-to-2D auto-infer (axis=None)
+4. 1D axis=0 (ascendc only; pto not supported)
+5. Exception boundary tests (dtype mismatch, shape mismatch, invalid axis, 1D uninferable)
 
 Known limitations (documented in docs/api_docs/T.tile.broadcast.md):
-- 2D axis=1 (src=(M,1) -> dst=(M,N)) when M>=2: not supported (CANN BrcLast bug)
+- 2D axis=1 (src=(M,1) -> dst=(M,N)) when M>=2: supported on ascendc for
+  float32/float16/bfloat16 (verified with GM-loaded and V-pipe-produced
+  src under AUTO_SYNC, M>=2); still unsupported on pto (silent wrong
+  results)
 - 1D axis=0 on pto: not supported (pto codegen bug)
 """
 
@@ -123,6 +127,57 @@ def test_broadcast_2d_axis0(dtype, target):
         rtol = 1e-2 if dtype in ("float16", "float32", "bfloat16") else 0
         atol = 1e-2 if dtype in ("float16", "float32", "bfloat16") else 0
         torch.testing.assert_close(b, ref, rtol=rtol, atol=atol)
+
+
+# ---------------------------------------------------------------------------
+# Functional: 2D axis=1 (src=(M,1) -> dst=(M,N)) with GM-loaded src
+# (issue #1641: silent wrong results when M>=2)
+# ---------------------------------------------------------------------------
+
+
+def _make_2d_axis1(dtype, M=8, N=64):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, 1), dtype),  # type: ignore
+        B: T.Tensor((M, N), dtype),  # type: ignore
+    ):
+        with T.Kernel(1, is_npu=True) as (_, vid):
+            src_ub = T.alloc_ub((M, 1), dtype)
+            dst_ub = T.alloc_ub((M, N), dtype)
+            if vid == 0:
+                T.copy(A, src_ub)
+                T.tile.broadcast(dst_ub, src_ub, axis=1)
+                T.copy(dst_ub, B)
+
+    return main
+
+
+@pytest.mark.parametrize("M", [1, 2, 8, 32])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "float32",
+        pytest.param("float16", marks=pytest.mark.low_priority),
+        pytest.param("bfloat16", marks=pytest.mark.low_priority),
+    ],
+)
+def test_broadcast_2d_axis1_gm_src(dtype, M):
+    if dtype == "bfloat16" and M == 1:
+        # M=1 degenerates to the scalar path, whose bfloat16 form trips a
+        # pre-existing bisheng static assert (Muls bf16); documented in
+        # docs/api_docs/T.tile.broadcast.md.
+        pytest.skip("bfloat16 M=1 scalar broadcast has a pre-existing compile limitation")
+    N = 32
+    program = _make_2d_axis1(dtype, M, N)
+    kernel = tilelang.compile(program, out_idx=[-1], pass_configs=PASS_CONFIGS, target="ascendc")
+    a = _gen_input(dtype, (M, 1))
+    b = kernel(a)
+    torch.npu.synchronize()
+    ref = a.view(M, 1).expand(M, N)
+    # A broadcast of exactly-representable values is a pure copy: compare
+    # bit-exactly instead of with a floating-point tolerance that could
+    # hide an off-by-one layout error around values like -113.
+    torch.testing.assert_close(b.cpu(), ref.cpu(), rtol=0, atol=0)
 
 
 # ---------------------------------------------------------------------------
