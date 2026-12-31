@@ -42,12 +42,16 @@ public:
   }
   const Map<Var, String> &GetBufferScopes() const { return buffer_scopes_; }
   const Map<Var, Integer> &GetBufferBits() const { return buffer_bits_; }
+  const Map<Var, PrimExpr> &GetBufferRowStrides() const {
+    return buffer_row_strides_;
+  }
 
 private:
   void VisitStmt_(const BlockNode *op) override {
     // alloc_buffer
     for (const Buffer &buffer : op->alloc_buffers) {
-      ProcessAllocation(buffer->data, buffer->shape, buffer->dtype);
+      ProcessAllocation(buffer->data, buffer->shape, buffer->dtype,
+                        buffer->strides);
     }
 
     StmtExprVisitor::VisitStmt_(op);
@@ -69,7 +73,8 @@ private:
    * \note This is the single point of data collection.
    */
   void ProcessAllocation(const Var &buffer_var, const Array<PrimExpr> &extents,
-                         const DataType &dtype) {
+                         const DataType &dtype,
+                         const Array<PrimExpr> &strides = {}) {
     String scope = "global";
     if (auto ptr_type = buffer_var->type_annotation.as<PointerTypeNode>()) {
       scope = ptr_type->storage_scope;
@@ -77,11 +82,18 @@ private:
     buffer_shapes_.Set(buffer_var, extents);
     buffer_scopes_.Set(buffer_var, scope);
     buffer_bits_.Set(buffer_var, Integer(dtype.bits()));
+    // The access-offset row pitch: an explicit buffer carries its own
+    // strides (already physical); a compact buffer uses the inner extent
+    // and has no entry here.
+    if (!strides.empty() && strides.size() >= 2) {
+      buffer_row_strides_.Set(buffer_var, strides[strides.size() - 2]);
+    }
   }
 
   Map<Var, Array<PrimExpr>> buffer_shapes_;
   Map<Var, String> buffer_scopes_;
   Map<Var, Integer> buffer_bits_;
+  Map<Var, PrimExpr> buffer_row_strides_;
 };
 
 PrimExpr GetInnerDim(const Var &buffer_var,
@@ -130,6 +142,7 @@ tvm::transform::Pass CreateInitialPass() {
       new_attrs = f->attrs->dict;
     }
     new_attrs.Set(kInitialBufferShapes, collector.GetBufferShapes());
+    new_attrs.Set(kInitialRowStrides, collector.GetBufferRowStrides());
     return WithAttrs(f, std::move(new_attrs));
   };
   return tvm::tir::transform::CreatePrimFuncPass(pass_func, 0,
@@ -251,13 +264,17 @@ tvm::transform::Pass CreateFlatten2DPass() {
     Map<String, ObjectRef> final_dict;
     if (f->attrs.defined()) {
       for (const auto &kv : f->attrs->dict) {
-        if (kv.first != kInitialBufferShapes) {
+        if (kv.first != kInitialBufferShapes &&
+            kv.first != kInitialRowStrides) {
           final_dict.Set(kv.first, kv.second);
         }
       }
     }
 
     final_dict.Set(kLogicBufferShapes, final_layouts);
+    final_dict.Set(
+        kLogicRowStrides,
+        f->GetAttr<Map<Var, PrimExpr>>(kInitialRowStrides).value_or({}));
 
     return WithAttrs(f, final_dict);
   };

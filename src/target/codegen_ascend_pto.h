@@ -70,6 +70,7 @@ public:
                                  const std::string &op_name);
   void MulAddDstCodegen(const CallNode *op);
   void CastCodegen(const CallNode *op, const std::string &op_type);
+  void RoundCodegen(const CallNode *op);
 
   void ReinterpretCastCodegen(const CallNode *op);
   void ReduceOpCodegen(const CallNode *op);
@@ -365,6 +366,9 @@ private:
 
   Map<Var, PrimExpr> address_map_;
   Map<Var, Array<PrimExpr>> buffer_shapess_;
+  // Per-buffer row stride of the access-offset coordinates; empty entries
+  // fall back to the compact inner extent.
+  Map<Var, PrimExpr> buffer_row_strides_;
   Map<Var, PrimExpr> buffer_versions_;
   std::unordered_map<const VarNode *, DataType> buffer_dtypes_;
 

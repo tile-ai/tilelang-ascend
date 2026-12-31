@@ -192,6 +192,139 @@ def device_codegen_without_compile(device_mod: tvm.IRModule, target: Target) -> 
     return device_mod
 
 
+def _validate_pto_round_count(mod: tvm.IRModule, model: str) -> tvm.IRModule:
+    """Reject partial-count PTO round calls before vid reduction.
+
+    PTO lowers round through one full-tile same-dtype TCVT with no scalar count
+    operand, so the count must equal the selected destination region extent.
+    AscendVidReduction later halves both the whole-buffer access extents and a
+    matching count under threads=2; checking them here, on the logical
+    pre-split values, keeps the comparison meaningful and prevents a partial
+    count that happens to coincide with the split extent (e.g. 32 of a
+    64-element tile) from passing the post-split backend check. Dynamic
+    extents are left to the backend's own check. Provably-full symbolic
+    counts are replaced by the literal extent so the vid split and the
+    codegen see a static value.
+    """
+    if model != "pto":
+        return mod
+
+    round_op = tir.op.Op.get("tl.ascend_round")
+    access_ptr_op = tir.op.Op.get("tir.tvm_access_ptr")
+
+    def access_extent(expr):
+        if not isinstance(expr, tir.Call) or expr.op != access_ptr_op:
+            return None
+        if len(expr.args) < 4:
+            return None
+        return expr.args[3]
+
+    # First collect the round calls and the external bindings (LetStmt / For)
+    # in one pass; the analyzer bindings run only when at least one round
+    # exists so round-free PTO kernels pay nothing beyond the walk itself.
+    offenders = []
+    bindings = []
+
+    def visit(node):
+        if isinstance(node, tir.LetStmt):
+            bindings.append((node.var, node.value))
+            return
+        if isinstance(node, tir.For):
+            bindings.append(
+                (
+                    node.loop_var,
+                    tvm.ir.Range.from_min_extent(node.min, node.extent),
+                )
+            )
+            return
+        if isinstance(node, tir.Call) and node.op == round_op:
+            offenders.append(node)
+
+    for _, func in mod.functions_items():
+        tir.stmt_functor.post_order_visit(func.body, visit)
+
+    if not offenders:
+        return mod
+
+    analyzer = tvm.arith.Analyzer()
+    for var, value in bindings:
+        analyzer.bind(var, value)
+    rewrite_exprs = {}
+
+    for call in offenders:
+        dst_extent = access_extent(call.args[0])
+        if dst_extent is None:
+            continue
+        # The optional explicit-tmp layout is [dst, src, tmp, count]; the
+        # plain layout (and the auto-workspace form at this stage, before
+        # InjectTmpBuffer) is [dst, src, count].
+        arg2_is_tmp = isinstance(call.args[2], tir.Call) and call.args[2].op == access_ptr_op
+        count = call.args[3] if arg2_is_tmp else call.args[2]
+        # Constant-fold both sides first: a count built from an unevaluated
+        # expression (T.Add(16, 16)) must not dodge the check by failing the
+        # IntImm isinstance test here and folding only after the vid split.
+        count_folded = analyzer.simplify(count)
+        extent_folded = analyzer.simplify(dst_extent)
+        count_int = int(count_folded) if isinstance(count_folded, tir.IntImm) else None
+        extent_int = int(extent_folded) if isinstance(extent_folded, tir.IntImm) else None
+        if count_int is not None and extent_int is not None:
+            if count_int != extent_int:
+                raise ValueError(
+                    "PTO round requires count == destination tile extent "
+                    f"({extent_int}), got {count_int}: a single TCVT always "
+                    "processes the full tile. Use a destination slice or the "
+                    "ascendc backend for partial-count round."
+                )
+            # The analyzer folded the symbolic count to the full extent (e.g.
+            # a let-bound n or a loop expression 64 - i); materialize the
+            # literal so the vid split and the codegen see a static value.
+            if not isinstance(count, tir.IntImm):
+                rewrite_exprs[count] = extent_int
+            continue
+        # A symbolic count must not outlive the loop-variable reasoning: with
+        # the For ranges bound, prove whether the count can ever differ from
+        # the region extent and reject the provable partials. A provably-full
+        # symbolic count becomes the literal extent so the vid split and the
+        # codegen see a static value instead of the unevaluated expression.
+        if extent_int is not None:
+            if analyzer.can_prove(count != dst_extent):
+                raise ValueError(
+                    "PTO round requires count == destination tile extent "
+                    f"({extent_int}): the count expression is provably "
+                    "unequal. A single TCVT always processes the full tile. "
+                    "Use a destination slice or the ascendc backend for "
+                    "partial-count round."
+                )
+            if not isinstance(count, tir.IntImm) and analyzer.can_prove(count == dst_extent):
+                rewrite_exprs[count] = extent_int
+
+    if rewrite_exprs:
+
+        def preorder(node):
+            if isinstance(node, tir.Call) and node.op == round_op:
+                arg2_is_tmp = isinstance(node.args[2], tir.Call) and node.args[2].op == access_ptr_op
+                idx = 3 if arg2_is_tmp else 2
+                value = rewrite_exprs.get(node.args[idx])
+                if value is not None:
+                    new_args = list(node.args)
+                    new_args[idx] = tir.IntImm("int32", value)
+                    return tir.Call(node.dtype, node.op, new_args, span=node.span)
+            return None
+
+        # Clone the module so attrs / type_definitions / global_infos /
+        # source maps survive, and only replace the functions whose body
+        # actually changed; the untouched functions keep their identity and
+        # their PrimFunc span.
+        new_mod = mod.clone()
+        for gvar, func in mod.functions_items():
+            new_body = tir.stmt_functor.ir_transform(func.body, preorder, None)
+            if not new_body.same_as(func.body):
+                new_mod[gvar] = func.with_body(new_body, span=func.span)
+        mod = new_mod
+
+    return mod
+
+
 def _validate_bitwise_xor_dtypes(mod: tvm.IRModule, model: str, platform: str) -> None:
     """Reject int32/uint32 XOR operands on targets/configs where they fail.
 
@@ -274,6 +407,9 @@ def lower(
     # Target-aware dtype validation must run before OptimizeForTarget, where
     # unsupported combinations could otherwise reach the backend compile path.
     _validate_bitwise_xor_dtypes(mod, target.model, platform)
+    # PTO round count validation must run before AscendVidReduction halves the
+    # extents and a matching count, so the check compares logical values.
+    mod = _validate_pto_round_count(mod, target.model)
 
     # Phase 1: Lower and legalize the IR
     mod = LowerAndLegalize(mod, target)

@@ -28,5 +28,13 @@ constexpr const char *kInitialBufferShapes = "initial_buffer_shapes";
 
 constexpr const char *kLogicBufferShapes = "logic_buffer_shapes";
 
+// Per-buffer row stride of the access-offset coordinates (the explicit
+// buffer stride over the row dim, empty for the default compact layout).
+// Recorded before any lowering and carried to the codegen so the
+// logical-to-physical row-pitch translation can be applied exactly once.
+constexpr const char *kInitialRowStrides = "initial_row_strides";
+
+constexpr const char *kLogicRowStrides = "logic_row_strides";
+
 } // namespace tl
 } // namespace tvm
