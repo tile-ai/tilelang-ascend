@@ -388,6 +388,10 @@ def test_pre_apply_mix_return_contract(mix_kernel, isolated_kernel_cache) -> Non
     run_return_contract_case(mix_kernel)
 
 
+# The sentinel cases are low_priority: their shapes are the largest in the file (up to ~9 GiB of
+# device memory each), and the three of them running side by side with the other large cases under
+# the CI runner's 8 parallel workers exhausted a 61 GiB device. They still run in the scheduled run.
+@pytest.mark.low_priority
 @pytest.mark.parametrize(("direction", "n", "h"), _SENTINEL_CASES)
 def test_pre_apply_mix_perf_sentinel(direction: str, n: int, h: int, mix_kernel, isolated_kernel_cache) -> None:
     run_sentinel_case(mix_kernel, direction, n, h)
