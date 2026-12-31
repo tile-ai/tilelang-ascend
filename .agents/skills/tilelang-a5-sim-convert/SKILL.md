@@ -5,7 +5,7 @@ description: "将 tilelang example 脚本转换为可在 A5 camodel 仿真器上
 
 # TileLang A5 Camodel 仿真脚本转换
 
-将任意 tilelang DSL 脚本转换为 A5 camodel 仿真可运行的独立脚本。
+将已审阅的 TileLang DSL 示例转换为 A5 camodel 仿真可运行的独立脚本。
 
 ## 模板结构（260 行，只改两处）
 
@@ -25,12 +25,31 @@ description: "将 tilelang example 脚本转换为可在 A5 camodel 仿真器上
 
 ### Step 1: 运行解析脚本获取 kernel 信息
 
+**只运行已审阅、可信的 Python 文件及依赖。** 解析器会执行目标代码。一次性子进程隔离
+Python 状态和输出，使用临时 TileLang 缓存，仍可访问文件和网络，不提供安全沙箱。
+
 ```bash
 cd <tilelang-ascend-root>
 python .agents/skills/tilelang-a5-sim-convert/scripts/parse_example.py <target_script>
 ```
 
-输出 JSON，包含 `kernel_name`、`buffers`（shape/dtype 列表）。
+成功时 stdout 仅输出 JSON，字段为 `script_path`、`kernel_name`、`buffers`（shape/dtype
+列表）、`num_buffers` 和 `original_lines`。警告和失败阶段写入 stderr，失败返回非零。
+
+解析器优先使用模块顶层直接调用的第一个 `@tilelang.jit` 工厂，例如
+`func = build(M, N, tile=128)`。在子进程中执行调用前的初始化和参数表达式，调用原始
+工厂获取 PrimFunc，跳过这次 JIT 编译和后续设备代码。未提供的必需参数取同名模块值，
+可选参数沿用函数默认值。仅定义工厂时请只保留一个工厂并提供完整参数。
+顶层分支、循环或容器表达式中若检测到嵌套的工厂调用，解析器会提示将调用移到模块顶层。
+不支持辅助函数内的间接调用，也不会为缺少的参数启动自动调优。
+也可使用原有的无参 `make_kernel()` 或已构造的单个 PrimFunc。
+多个无直接调用的工厂或多个独立 PrimFunc 有歧义时请先简化示例。子进程默认超时 120 秒。
+
+CPU 回归测试使用轻量替身读取真实示例的 Python 注解，不验证 TVM 编译或设备结果。
+
+```bash
+python -m pytest -q .agents/skills/tilelang-a5-sim-convert/tests
+```
 
 ### Step 2: 读取模板 + 原始脚本
 
