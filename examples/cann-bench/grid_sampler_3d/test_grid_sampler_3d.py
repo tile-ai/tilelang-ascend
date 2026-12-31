@@ -15,8 +15,8 @@ L0 = cases.yaml 全部 20 case（DESIGN §9.2）。判定口径与在线 eval �
   python test_grid_sampler_3d.py --level l0 [--dirty] [--cases 1,2,3]
   python test_grid_sampler_3d.py --level all
 
-pytest 直接收集 test_l0 / test_l1 / test_l2 / test_boundary（不带参数调用，
-raise_on_failure=True）：本层任一 case 失败即 raise AssertionError，列出失败
+pytest 直接收集 test_l0 / test_l1 / test_l2 / test_boundary / test_ub_budget_gate
+（不带参数调用，raise_on_failure=True）：本层任一 case 失败即 raise AssertionError，列出失败
 case，通过时返回 None；pytest 不会读取函数的返回值。main() 以
 raise_on_failure=False 调用同一组函数并读取其返回的状态，行为不变：跑完所有
 请求的层级，按状态打印 Test Passed! / Test FAILED，并用退出码表达结果。
@@ -856,6 +856,48 @@ L1_CASES = [
         [-1, 1],
         ["D-DTYPE-fp32", "D-SHAPE-TAIL-MID"],
     ),  # C=130 -> C_pad=144 tail
+    # ---- stage-1 / PS UB-budget regressions (910B3: the over-budget shapes
+    # died with an aicore exception before _pick_tiles gated them) ----
+    (
+        [1, 32, 8, 8, 740],
+        [1, 8, 8, 8, 3],
+        "float16",
+        "bilinear",
+        "zeros",
+        False,
+        [-1, 1],
+        ["D-DTYPE-fp16", "D-SHAPE-ALIGNED"],
+    ),  # W between the two chunk budgets: task-B pool shrinks 512 -> 256
+    (
+        [1, 240, 4, 4, 64],
+        [1, 4, 4, 64, 3],
+        "float32",
+        "bilinear",
+        "zeros",
+        False,
+        [-1, 1],
+        ["D-DTYPE-fp32", "D-SHAPE-ALIGNED"],
+    ),  # w-chunk narrowed 64 -> 48 so the two transpose buffers fit
+    (
+        [1, 272, 2, 2, 8],
+        [1, 2, 2, 8, 3],
+        "float32",
+        "bilinear",
+        "zeros",
+        False,
+        [-1, 1],
+        ["D-DTYPE-fp32", "D-SHAPE-ALIGNED"],
+    ),  # scalar-weight path at its budget edge (largest fp32 C accepted)
+    (
+        [1, 464, 2, 2, 8],
+        [1, 2, 2, 8, 3],
+        "float16",
+        "bilinear",
+        "zeros",
+        False,
+        [-1, 1],
+        ["D-DTYPE-fp16", "D-SHAPE-ALIGNED"],
+    ),  # scalar-weight path at its budget edge (largest fp16 C accepted)
 ]
 
 # coverage manifest (pure literal: the checker only parses literals).
@@ -863,14 +905,14 @@ L1_CASES = [
 # case tables below.
 COVERAGE_CATEGORY = "Fusion"
 COVERAGE_MANIFEST = {
-    "D-DTYPE-fp16": 8,
-    "D-DTYPE-fp32": 6,
-    "D-SHAPE-ALIGNED": 7,
+    "D-DTYPE-fp16": 10,
+    "D-DTYPE-fp32": 8,
+    "D-SHAPE-ALIGNED": 11,
     "D-SHAPE-TAIL-1": 1,
     "D-SHAPE-TAIL-MID": 2,
     "D-SHAPE-PRIME": 2,
     "D-SHAPE-EDGE": 2,
-    "D-SHAPE-RANK-5": 14,
+    "D-SHAPE-RANK-5": 18,
     "D-VALRANGE-S": 2,
     "D-VALRANGE-M": 1,
     "D-VALRANGE-L": 1,
@@ -926,6 +968,35 @@ def test_l1(raise_on_failure=True):
     print(f"L1 summary: {'all pass' if all_pass else 'FAILED'} ({len(L1_CASES)} cases)")
     if raise_on_failure:
         assert not failed, f"L1 functional failed for: {failed}"
+        return None
+    return all_pass, {}
+
+
+def test_ub_budget_gate(raise_on_failure=True):
+    """Host-side UB budget gate: a channel count whose sampling buffers exceed
+    the planning budget must be rejected by _pick_tiles before any kernel
+    launch (on 910B3 these shapes died with an aicore exception instead)."""
+    print("=== UB budget gate (over-budget C rejected before kernel launch) ===")
+    grid32 = torch.rand(1, 2, 2, 8, 3, dtype=torch.float32) * 2 - 1
+    all_pass = True
+    for name, xs, dtype_str in (
+        ("c320_fp32", [1, 320, 2, 2, 8], "float32"),
+        ("c512_fp16", [1, 512, 2, 2, 8], "float16"),
+    ):
+        td = torch.float32 if dtype_str == "float32" else torch.float16
+        x = (torch.rand(*xs, dtype=torch.float32) * 2 - 1).to(td)
+        grid = grid32.to(td)
+        try:
+            grid_sampler_3d(x.to("npu"), grid.to("npu"))
+            print(f"  [FAIL] {name}: C={xs[1]} ({dtype_str}) was not rejected")
+            all_pass = False
+        except ValueError as e:
+            print(f"  [PASS] {name}: rejected ({type(e).__name__}: {str(e)[:90]}...)")
+        except Exception as e:  # noqa: BLE001
+            print(f"  [FAIL] {name}: unexpected {type(e).__name__}: {str(e)[:120]}")
+            all_pass = False
+    if raise_on_failure:
+        assert all_pass, "UB budget gate did not reject over-budget channel counts"
         return None
     return all_pass, {}
 
@@ -1092,6 +1163,7 @@ def main():
     # short-circuits and silently skips L1/L2/Boundary whenever L0 fails.
     if args.level in ("all", "l1"):
         ok = test_l1(raise_on_failure=False)[0] and ok
+        ok = test_ub_budget_gate(raise_on_failure=False)[0] and ok
     if args.level in ("all", "l2"):
         ok = test_l2(raise_on_failure=False)[0] and ok
     if args.level in ("all", "boundary"):

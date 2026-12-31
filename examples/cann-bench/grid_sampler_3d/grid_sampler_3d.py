@@ -1758,24 +1758,61 @@ def _gs3d_sample_ps(
 # ===========================================================================
 # Tile parameter selection (pure Python integer arithmetic, JIT constants)
 # ===========================================================================
+def _stage1_ub_bytes(CP, esize, kW_a, z_rows, BLK_C, is_bilinear, is_f16):
+    """Literal element bytes of the stage-1 kernel's explicit alloc_ub list.
+
+    Mirrors the alloc block at the top of _gs3d_stage1 one line per buffer;
+    the two must be kept in sync.  Element bytes only -- the compiler's
+    per-buffer alignment padding is paid out of the _UB_BUDGET margin.
+    """
+    b = 2 * CP * kW_a * esize  # src_ub + dst_ub
+    b += z_rows * CP * esize  # zero_ub
+    b += BLK_C * 3 * esize  # g_ub
+    b += BLK_C * 12 if is_f16 else 4  # g_f32 ([1] placeholder for fp32)
+    b += (12 + 32 + 32 + 12) * BLK_C  # off*_u x3, f32 x8, i32 x8, period vecs x3
+    b += 28 * BLK_C if is_bilinear else 28  # fw..one x7 ([1] placeholders otherwise)
+    b += 8 * BLK_C * 4 if is_bilinear else 4  # w_k
+    return b
+
+
+def _ps_ub_bytes(CP, esize, ITN, is_f16):
+    """Literal element bytes of the scalar-weight sampling kernel's alloc_ub
+    list (mirrors _gs3d_sample_ps; keep in sync)."""
+    b = 4 * ITN  # ot_ub
+    b += ITN * 3 * esize  # g_ub
+    b += ITN * 8 * CP * esize  # xv
+    b += ITN * CP * 4  # acc
+    b += ITN * CP * esize if is_f16 else esize  # y_ub ([1] placeholder otherwise)
+    b += CP * ITN * esize  # y_t
+    b += CP * 4 if is_f16 else 4  # tmp ([1] placeholder otherwise)
+    return b
+
+
 def _pick_tiles(N, C, D, H, W, Do, Ho, Wo, dtype_str, interp):
     esize = 2 if dtype_str == "float16" else 4
+    is_f16 = dtype_str == "float16"
     CP = max(((C + 15) // 16) * 16, 16)
     P = 3 if interp == "bilinear" else 2
     HP, DP, WP = H + P, D + P, W + P
     DOUT = Do * Ho * Wo
 
     # ---- Kernel 1 transpose tile (<=64KB for src+dst, 16-aligned) ----
-    # Wc is the per-h-row w-chunk width (UNALIGNED valid width; over-read
-    # garbage lands in transposed rows that are never written out --
-    # rev3.1's full-Wc-read precedent); Wc_a is the 16-aligned buffer width
-    # the transpose template requires.
+    # Wc is the per-h-row w-chunk width (valid width; over-read garbage
+    # lands in transposed rows that are never written out -- rev3.1's
+    # full-Wc-read precedent); Wc_a is the 16-aligned buffer width the
+    # transpose template requires.
     # PERF-r2-#5: widen the chunk budget to 64KB when W needs multiple
     # chunks -- wide-W cases are GM round-trip latency bound per task
     # (c12: 5.2us/task measured), and doubling Wc halves the task count.
+    # The byte budget is rounded DOWN to whole 16-column blocks so Wc_a can
+    # never exceed it: rounding an unaligned budget up (33 -> 48 columns at
+    # CP*esize = 1984B) inflated one transpose buffer from 64KB to 95KB and
+    # pushed stage 1 past the UB limit for large C (fp32 x=[1,320,8,8,64]
+    # died with an aicore exception on 910B3 before this gate existed).
     wc_budget = (32 * 1024) // (CP * esize)
     if wc_budget < W:
         wc_budget = (64 * 1024) // (CP * esize)
+    wc_budget = max((wc_budget // 16) * 16, 16)
     Wc = min(W, max(wc_budget, 16))
     Wc_a = max(((Wc + 15) // 16) * 16, 16)
     n_wc = (W + Wc - 1) // Wc
@@ -1796,6 +1833,31 @@ def _pick_tiles(N, C, D, H, W, Do, Ho, Wo, dtype_str, interp):
     BLK_C = 256 if kwa_bytes >= 48 * 1024 else 512
     z_rows = (16 * 1024) // (CP * esize)
     z_rows = max(min(z_rows, 256), P)
+    # Kernel-1 UB gate: the transpose buffers, the zero slab and the task-B
+    # vector pool are explicit alloc_ub buffers that the compiler lays out
+    # back to back, so their literal sum must fit the planning budget.  The
+    # 48KB heuristic above is not enough on its own (BLK_C=512 next to a
+    # 48KB chunk, or the pre-gate roundup overshoot).  Shrink order: the
+    # task-B pool 512 -> 256 (cheapest), then the h-batch factor, then the
+    # w-chunk in 16-column steps -- kh is 1 whenever the chunk sits at the
+    # widened budget, so narrowing it always shrinks the buffers.  A
+    # narrower chunk only costs GM round trips, never correctness.
+    while _stage1_ub_bytes(CP, esize, kh * Wc_a, z_rows, BLK_C, interp == "bilinear", is_f16) > _UB_BUDGET:
+        if BLK_C > 256:
+            BLK_C = 256
+        elif kh > 1:
+            kh -= 1
+            nh = (H + kh - 1) // kh
+            h_tail = H - (nh - 1) * kh
+        elif Wc_a > 16:
+            Wc_a -= 16
+            Wc = Wc_a
+            n_wc = (W + Wc - 1) // Wc
+            tail_w = W - (n_wc - 1) * Wc
+        else:
+            raise ValueError(
+                f"grid_sampler_3d: C={C} ({dtype_str}) needs more UB than the canvas builder can allocate ({_UB_BUDGET} B planning budget)"
+            )
 
     # ---- Kernel 1 task B block (BLK_C set above, #5) ----
     nblk = (DOUT + BLK_C - 1) // BLK_C
@@ -1835,7 +1897,19 @@ def _pick_tiles(N, C, D, H, W, Do, Ho, Wo, dtype_str, interp):
             # (perf-r2 #4b REVERTED: BP@ITN=8 for C_pad=256 fp32 measured
             # 218ms vs PS 3.0ms -- the [8, 8*CP]=[8,2048] transpose hits a
             # pathological shape; PS exists precisely for this regime.)
+            # PS is picked exactly when BP does not fit, and its own xv
+            # [ITN, 8*CP] still grows with C_pad, so it needs the same
+            # budget check: fp16 x=[1,512,4,4,64] (198.6KB literal) died
+            # with an aicore exception on 910B3 before this gate existed.
             ITN = 16
+            ps_bytes = _ps_ub_bytes(CP, esize, ITN, is_f16)
+            if ps_bytes > _UB_BUDGET:
+                raise ValueError(
+                    f"grid_sampler_3d: C={C} ({dtype_str}) needs {ps_bytes} B of UB "
+                    f"for the scalar-weight sampling path, over the {_UB_BUDGET} B "
+                    "planning budget; the channel count is too large for this "
+                    "implementation"
+                )
             use_bp = False
             return CP, P, HP, DP, WP, Wc, Wc_a, n_wc, tail_w, kh, nh, h_tail, z_rows, BLK_C, nblk, ot_tail, ITN, False, 8, N * DOUT
         use_bp = True
