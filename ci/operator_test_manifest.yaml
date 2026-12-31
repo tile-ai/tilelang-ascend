@@ -46,6 +46,7 @@ mappings:
   examples/cann-bench/depthwise_conv_2d/depthwise_conv_2d.py: examples/cann-bench/depthwise_conv_2d/test_depthwise_conv_2d.py
   examples/cann-bench/dequant_swiglu_quant/dequant_swiglu_quant.py: examples/cann-bench/dequant_swiglu_quant/test_dequant_swiglu_quant.py
   examples/cann-bench/gather/gather.py: examples/cann-bench/gather/test_gather.py
+  examples/cann-bench/grid_sampler_3d/grid_sampler_3d.py: examples/cann-bench/grid_sampler_3d/test_grid_sampler_3d.py
   examples/cann-bench/group_norm/example_group_norm.py: examples/cann-bench/group_norm/test_example_group_norm.py
   examples/cann-bench/nms/nms.py: examples/cann-bench/nms/test_nms.py
   examples/cann-bench/rms_norm/rms_norm.py: examples/cann-bench/rms_norm/test_rms_norm.py
