@@ -103,6 +103,8 @@ def group_norm_kernel_expert(
     # buffer pitch, i.e. (block_S - tail)*elem < 32; otherwise the tail is
     # written row-by-row with 1D copies (the validated 1D->1D pattern).
 
+    db_slots = 2 if pass1_db else 1
+
     @T.prim_func
     def main(
         x: T.Tensor((N, G, cpg, S), dtype),  # type: ignore
@@ -117,7 +119,6 @@ def group_norm_kernel_expert(
             g = ng % G
 
             if vid == 0:
-                data_buf = T.alloc_shared([cpg, block_S], dtype)
                 data_cal = T.alloc_shared([cpg, block_S], cal_dtype)
                 sum_acc = T.alloc_shared([cpg, block_S], cal_dtype)
                 sum_sq_acc = T.alloc_shared([cpg, block_S], cal_dtype)
@@ -140,7 +141,7 @@ def group_norm_kernel_expert(
                 beta_bc = T.alloc_shared([cpg, block_S], cal_dtype)
                 mean_bc = T.alloc_shared([cpg, block_S], cal_dtype)
                 inv_bc = T.alloc_shared([cpg, block_S], cal_dtype)
-                data_buf_db = T.alloc_shared([2, cpg, block_S], dtype)
+                data_buf_db = T.alloc_shared([db_slots, cpg, block_S], dtype)
                 out_buf_db = T.alloc_shared([2, cpg, block_S], dtype)
 
                 T.tile.fill(sum_acc, 0.0)
@@ -179,12 +180,14 @@ def group_norm_kernel_expert(
                 else:
                     for si in T.serial(s_num):
                         s_off = si * block_S
-                        T.copy(x[n, g, 0:cpg, s_off : s_off + block_S], data_buf, pad_value=0.0)
+                        # data_buf_db[0] is used from Pass 1 on in every serial-branch kernel, so the
+                        # planner cannot place it on out_buf_db's storage (see the serial Pass 2).
+                        T.copy(x[n, g, 0:cpg, s_off : s_off + block_S], data_buf_db[0, :, :], pad_value=0.0)
                         T.barrier_all()
                         if use_fp32:
-                            T.tile.cast(data_cal, data_buf, CAST_LOW2HIGH, tile_elem)
+                            T.tile.cast(data_cal, data_buf_db[0, :, :], CAST_LOW2HIGH, tile_elem)
                         else:
-                            T.copy(data_buf, data_cal)
+                            T.copy(data_buf_db[0, :, :], data_cal)
                         T.tile.add(sum_acc, sum_acc, data_cal)
                         T.tile.mul(data_cal, data_cal, data_cal)
                         T.tile.add(sum_sq_acc, sum_sq_acc, data_cal)
@@ -368,9 +371,10 @@ def group_norm_kernel_expert(
                         T.wait_flag("mte3", "mte2", 0)
                         T.wait_flag("mte3", "mte2", 1)
                 else:
-                    # Pass 2 reads from data_buf_db[0]: with the two-slot Pass 1, a Pass-2-only
-                    # data_buf can be placed inside out_buf_db's storage, and the next
-                    # copy-in then races with the previous write-back.
+                    # Pass 2 reads from data_buf_db[0], like both forms of Pass 1: a Pass-2-only
+                    # input buffer can be placed inside out_buf_db's storage, and the next
+                    # copy-in then races with the previous write-back (the barrier below comes
+                    # after the copy-in).
                     for si in T.serial(s_num_v0):
                         actual_si = half * s_num_v0 + si
                         if actual_si < s_num:
@@ -485,8 +489,8 @@ def _find_block_S(S, cpg, dtype_str, split3=False):
     # reliably free Pass-1's accumulators on this path (cb14 crash):
     #   per = cpg * (6*cal + 6*dtype)
     # split>2 (serial path): data_buf_db is dead-code-eliminated and the
-    # planner frees Pass-1's data_buf/sums before the serial loop. Pass 2 holds
-    # data_buf, out_buf_db (two slots are allocated), data_cal and the four
+    # planner frees Pass-1's accumulators before the serial loop. Pass 2 holds
+    # data_buf_db[0] (one slot in the single-buffer Pass-1 form), out_buf_db (two slots), data_cal and the four
     # per-tile operands gamma_bc/beta_bc/mean_bc/inv_bc at the same time, i.e.
     # three dtype tiles and five float32 tiles, plus the two padded broadcast
     # staging tiles:
@@ -849,6 +853,7 @@ L1_CASES = [
     (18, [2, 256, 127, 129], "bfloat16", 16, 1e-5, (-0.2, 0.2)),
     (20, [1, 513, 63, 63], "float32", 3, 1e-6, (-20, 40)),
     (23, [1, 16, 12288], "float32", 1, 1e-5, (-1, 1)),  # serial branch at the fp32 UB budget
+    (24, [1, 16, 28800], "float32", 1, 1e-5, (-1, 1)),  # serial branch, single-buffer Pass 1
 ]
 
 BOUNDARY_CASES = [
