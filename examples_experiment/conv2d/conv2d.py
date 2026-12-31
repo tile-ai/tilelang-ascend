@@ -371,6 +371,8 @@ _PREP_FUSE = os.environ.get("CONV2D_PREP_FUSE", "1") == "1"
 # fp32 weight plane, bias folded into K as on the fp16 path) instead of the three-GEMM
 # hi/lo scheme.  _FP32_GEMM_HF32 selects full-fp32 operands (False) or the HF32 cube mode.
 _FP32_PLANE = True
+# UB bytes allowed for one plane-prep chunk (input + cast output) in the fused prep kernel.
+_PREP_CHUNK_BUDGET = 128 * 1024
 _FP32_GEMM_HF32 = False
 _PREP_PATH = None  # last path taken by conv_2d: "fused" / "split" (diagnostics)
 
@@ -2793,7 +2795,18 @@ def conv_2d(x, filter, bias, strides, pads, dilations=None):
     if split == 0:
         gemm_dtype, cast_mode = _gemm_dtype_for(in_dtype)
         xp = torch.empty((N * cin_pad * HP1, Wp), dtype=_torch_dtype(gemm_dtype), device="npu")
-        per_chunk = BK * Wp * (8 if (cast_mode == 1 or in_dtype == "float32") else 4)
+        bytes_per = 8 if (cast_mode == 1 or in_dtype == "float32") else 4
+        # The plane prep kernel holds BK x Wp elements of the input (and the cast
+        # output) per chunk; cap BK by the input width so that wide inputs keep the
+        # chunk inside a 128 KB budget (the compiler's UB limit is 192 KB and the
+        # kernel allocates a few more small buffers).  The row count used to depend
+        # on H only, and inputs wider than ~640 (fp16) / ~320 (fp32) crashed the
+        # compiler.
+        while BK > 1 and BK * Wp * bytes_per > _PREP_CHUNK_BUDGET:
+            BK //= 2
+        if BK * Wp * bytes_per > _PREP_CHUNK_BUDGET:
+            raise NotImplementedError(f"conv2d: input width {W} is too large for the plane prep kernel")
+        per_chunk = BK * Wp * bytes_per
         prpc = _even(max(rpc_grid, min(8, (160 * 1024) // max(per_chunk, 1))))
         if _PREP_FUSE:
             # r8j: prep + weight prep in one launch (removes one launch and
