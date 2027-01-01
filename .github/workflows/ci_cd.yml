@@ -219,11 +219,12 @@ jobs:
           routed_example_dirs=()
           routed_experiment_dirs=()
           if [ -f scripts/ci/resolve_operator_tests.py ]; then
+            mappings=$(python scripts/ci/resolve_operator_tests.py list --format tsv) || exit 1
             while IFS=$'\t' read -r source test; do
               [[ -n "$source" && -n "$test" ]] || continue
               source_to_test["$source"]="$test"
               test_to_test["$test"]="$test"
-            done < <(python scripts/ci/resolve_operator_tests.py list --format tsv)
+            done <<< "$mappings"
           fi
 
           for file in $changed_files; do
@@ -258,8 +259,10 @@ jobs:
                   fi
                 fi
               fi
-              run_examples=false
-              run_pytest_only=true
+              # A mixed change still needs the selected examples and the Python tests.
+              if [[ "$run_examples" == false ]]; then
+                run_pytest_only=true
+              fi
               should_skip=false
               continue
             fi
@@ -569,22 +572,30 @@ jobs:
           echo "Clean completed. Will build from scratch."
 
       - name: Build and Test in Local Container
+        id: run_tests
+        # Keep Actions expressions out of the long run script to avoid the 21,000-character limit.
+        env:
+          CACHE_HIT: ${{ steps.cache-build.outputs.cache-hit }}
+          SKIP_PYTEST_VALUE: ${{ steps.check_skip_pytest.outputs.skip_pytest }}
+          TEST_DIRS_VALUE: ${{ needs.check_changes.outputs.test_dirs }}
+          EXPERIMENT_DIRS_VALUE: ${{ needs.check_changes.outputs.experiment_dirs }}
+          PYTEST_FILES_VALUE: ${{ needs.check_changes.outputs.pytest_files }}
+          RUN_EXAMPLES: ${{ needs.check_changes.outputs.run_examples }}
+          RUN_PYTEST_ONLY: ${{ needs.check_changes.outputs.run_pytest_only }}
         run: |
           # 准备缓存目录
           mkdir -p build-cache
           if [[ "${FULL_BUILD}" == "true" ]]; then
             echo "📅 Full build (schedule/manual): NO cache, NO incremental"
             INCREMENTAL_FLAG=""
-          elif [[ "${{ steps.cache-build.outputs.cache-hit }}" == 'true' ]]; then
+          elif [[ "$CACHE_HIT" == 'true' ]]; then
             echo "✅ Cache hit! Will use incremental build."
             INCREMENTAL_FLAG="--enable-incremental"
           else
             echo "🔄 Cache miss. Performing clean build."
             INCREMENTAL_FLAG=""
           fi
-          
-          SKIP_PYTEST_VALUE="${{ steps.check_skip_pytest.outputs.skip_pytest }}"
-          
+
           # 确定 TEST_DIRS 参数和测试策略
           # schedule/workflow_dispatch 事件：全量测试
           # PR 事件：根据 check_changes outputs
@@ -596,12 +607,6 @@ jobs:
             RUN_PYTEST_ONLY="false"
             echo "Event: $GITHUB_EVENT_NAME - running full tests (examples + experiment)"
           elif [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            TEST_DIRS_VALUE="${{ needs.check_changes.outputs.test_dirs }}"
-            EXPERIMENT_DIRS_VALUE="${{ needs.check_changes.outputs.experiment_dirs }}"
-            PYTEST_FILES_VALUE="${{ needs.check_changes.outputs.pytest_files }}"
-            RUN_EXAMPLES="${{ needs.check_changes.outputs.run_examples }}"
-            RUN_PYTEST_ONLY="${{ needs.check_changes.outputs.run_pytest_only }}"
-
             if [[ "$RUN_PYTEST_ONLY" == "true" ]]; then
               TEST_DIRS_ARG=""
               EXPERIMENT_DIRS_ARG=""
@@ -854,6 +859,21 @@ jobs:
                 echo 'Applying pytest marker filter: -m '\$PYTEST_MARKERS
               fi
 
+              # Capture the status before parsing. A failed resolver can emit a
+              # partial list, and an empty list can also be a valid selection.
+              resolve_operator_targets() {
+                local files path
+                OPERATOR_TARGETS=()
+                if ! files=\$(python ../scripts/ci/resolve_operator_tests.py list-tests \$TEST_DIRS_ARG \$EXPERIMENT_DIRS_ARG); then
+                  echo '::error::Failed to resolve operator tests'
+                  return 1
+                fi
+                while IFS= read -r path; do
+                  [ -n \"\$path\" ] || continue
+                  OPERATOR_TARGETS+=(\"../\$path\")
+                done <<< \"\$files\"
+              }
+
               if [ \"\$A3_MULTICARD\" = 1 ]; then
                 IFS=',' read -ra A3_DEVICES <<< \"\$A3_DEVICE_LIST\"
                 FIRST_A3_DEVICE=\"\${A3_DEVICES[0]}\"
@@ -932,17 +952,27 @@ jobs:
                   return \$rc
                 }
 
+                run_framework_shards() {
+                  local files
+                  if [ \"\${#PYTEST_TARGETS[@]}\" -eq 0 ]; then
+                    if ! files=\$(set -o pipefail; find ../testing/python -name 'test_*.py' | sort) || [ -z \"\$files\" ]; then
+                      echo '::error::Could not collect framework test files'
+                      return 1
+                    fi
+                    mapfile -t PYTEST_TARGETS <<< \"\$files\"
+                  fi
+                  run_pytest_shards pytest-shard \"\${PYTEST_TARGETS[@]}\"
+                }
+
                 TEST_EXIT_CODE=0
 
                 if [ \"\$RUN_PYTEST_ONLY\" = true ]; then
                   PYTEST_TARGETS=()
                   if [ -n \"\$PYTEST_FILES_ARG\" ]; then
                     for f in \$PYTEST_FILES_ARG; do PYTEST_TARGETS+=(\"../\$f\"); done
-                  else
-                    while IFS= read -r f; do [ -n \"\$f\" ] && PYTEST_TARGETS+=(\"\$f\"); done < <(find ../testing/python -name 'test_*.py' | sort)
                   fi
-                  run_pytest_shards pytest-shard \"\${PYTEST_TARGETS[@]}\" || TEST_EXIT_CODE=1
-                  cat pytest-shard-*.log > test_output.log
+                  run_framework_shards || TEST_EXIT_CODE=1
+                  cat pytest-shard-*.log > test_output.log || TEST_EXIT_CODE=1
                 elif [ \"\$RUN_EXAMPLES\" = true ]; then
                   set +e
                   ASCEND_RT_VISIBLE_DEVICES=\"\$FIRST_A3_DEVICE\" ./bench_test.sh --skip-pytest \$TEST_DIRS_ARG \$EXPERIMENT_DIRS_ARG 2>&1 | tee test_output.log
@@ -950,15 +980,16 @@ jobs:
                   set -e
                   [ \"\$BENCH_EXIT\" -eq 0 ] || TEST_EXIT_CODE=\$BENCH_EXIT
 
+                  PYTEST_TARGETS=()
                   if [ \"\$SKIP_PYTEST\" != true ]; then
-                    PYTEST_TARGETS=()
-                    while IFS= read -r f; do [ -n \"\$f\" ] && PYTEST_TARGETS+=(\"\$f\"); done < <(find ../testing/python -name 'test_*.py' | sort)
-                    run_pytest_shards pytest-shard \"\${PYTEST_TARGETS[@]}\" || TEST_EXIT_CODE=1
+                    run_framework_shards || TEST_EXIT_CODE=1
                   fi
 
-                  OPERATOR_TARGETS=()
-                  while IFS= read -r ot; do [ -n \"\$ot\" ] && OPERATOR_TARGETS+=(\"../\$ot\"); done < <(python ../scripts/ci/resolve_operator_tests.py list-tests \$TEST_DIRS_ARG \$EXPERIMENT_DIRS_ARG)
+                  resolve_operator_targets || TEST_EXIT_CODE=1
                   run_pytest_shards operator-shard \"\${OPERATOR_TARGETS[@]}\" || TEST_EXIT_CODE=1
+                  if (( \${#PYTEST_TARGETS[@]} + \${#OPERATOR_TARGETS[@]} > 0 )); then
+                    echo \"pytest_scope=A3 framework files: \${#PYTEST_TARGETS[@]}, operator files: \${#OPERATOR_TARGETS[@]}\" >> \"\$GITHUB_OUTPUT\"
+                  fi
                 fi
                 trap - INT TERM
               elif [ \"\$RUN_PYTEST_ONLY\" = true ]; then
@@ -983,6 +1014,9 @@ jobs:
               elif [ \"\$RUN_EXAMPLES\" = true ]; then
                 # 跑 examples + experiment + pytest
                 echo 'Running benchmark tests with args: '\$TEST_DIRS_ARG' '\$EXPERIMENT_DIRS_ARG
+                # Keep proof of this invocation separate from shared step outputs.
+                FRAMEWORK_RESULT=\$(mktemp)
+                export FRAMEWORK_RESULT
                 set +e
                 if [ \"\$SKIP_PYTEST\" = true ]; then
                   ./bench_test.sh --skip-pytest \$TEST_DIRS_ARG \$EXPERIMENT_DIRS_ARG 2>&1 | tee test_output.log
@@ -995,6 +1029,16 @@ jobs:
                 fi
                 TEST_EXIT_CODE=\${PIPESTATUS[0]}
 
+                # Detect a successful early return before the framework suite.
+                if [ \"\$TEST_EXIT_CODE\" -eq 0 ] && [ \"\$SKIP_PYTEST\" != true ] &&
+                   ! grep -Fxq 0 \"\$FRAMEWORK_RESULT\"; then
+                  echo '::error::Missing framework pytest result'
+                  TEST_EXIT_CODE=1
+                fi
+
+                rm -f \"\$FRAMEWORK_RESULT\"
+                unset FRAMEWORK_RESULT
+
                 # Operator tests were moved out of the legacy runner, so run them here:
                 # one Pytest invocation gets xdist scheduling, the marker filter and the
                 # full failure output. Entries reserved but not migrated yet are absent
@@ -1003,17 +1047,18 @@ jobs:
                 # Scoped by the same two arguments the runner just took, so an
                 # incremental run tests the operators in the directories it ran and
                 # no others. Both are empty on a full run, which selects them all.
-                OPERATOR_TESTS=()
-                while IFS= read -r operator_test; do
-                  [ -n \"\$operator_test\" ] && OPERATOR_TESTS+=(\"../\$operator_test\")
-                done < <(python ../scripts/ci/resolve_operator_tests.py list-tests \$TEST_DIRS_ARG \$EXPERIMENT_DIRS_ARG)
-                if [ \${#OPERATOR_TESTS[@]} -gt 0 ]; then
-                  echo 'Running operator tests: '\${OPERATOR_TESTS[*]}
-                  pytest --forked \"\${OPERATOR_TESTS[@]}\" -v -n 8 \"\${PYTEST_MARKER_ARGS[@]}\" 2>&1 | tee -a test_output.log
+                resolve_operator_targets || TEST_EXIT_CODE=1
+                if [ \${#OPERATOR_TARGETS[@]} -gt 0 ]; then
+                  echo 'Running operator tests: '\${OPERATOR_TARGETS[*]}
+                  pytest --forked \"\${OPERATOR_TARGETS[@]}\" -v -n 8 \"\${PYTEST_MARKER_ARGS[@]}\" 2>&1 | tee -a test_output.log
                   OPERATOR_EXIT_CODE=\${PIPESTATUS[0]}
                   if [ \"\$TEST_EXIT_CODE\" -eq 0 ]; then
                     TEST_EXIT_CODE=\$OPERATOR_EXIT_CODE
                   fi
+                fi
+                # A successful empty operator list can still leave framework tests.
+                if [ \"\$TEST_EXIT_CODE\" -eq 0 ] && { [ \"\$SKIP_PYTEST\" != true ] || [ \${#OPERATOR_TARGETS[@]} -gt 0 ]; }; then
+                  echo \"pytest_scope=framework skipped: \${SKIP_PYTEST:-false}, operator files: \${#OPERATOR_TARGETS[@]}\" >> \"\$GITHUB_OUTPUT\" || exit 1
                 fi
                 set -e
               fi
@@ -1052,9 +1097,29 @@ jobs:
           
       - name: Check pass rate
         id: check_results
+        env:
+          NO_LEGACY_SCRIPTS: ${{ steps.run_tests.outputs.no_legacy_scripts }}
+          PYTEST_SCOPE: ${{ steps.run_tests.outputs.pytest_scope }}
+          TEST_EXIT_CODE: ${{ steps.run_tests.outputs.test_exit_code }}
         run: |
           echo "Checking test results..."
-          
+          if [[ "$TEST_EXIT_CODE" != 0 ]]; then
+            echo "test_status=error" >> "$GITHUB_OUTPUT"
+            echo "test_summary=Missing or unsuccessful test command status" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          # Counts from the bench runner exclude separately invoked Pytest suites.
+          if [[ "$NO_LEGACY_SCRIPTS" == true ]]; then
+            if [[ -z "$PYTEST_SCOPE" ]]; then
+              echo "test_status=error" >> "$GITHUB_OUTPUT"
+              echo "test_summary=No test targets were selected" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            echo "test_status=passed" >> "$GITHUB_OUTPUT"
+            echo "test_summary=Pytest commands exited 0 ($PYTEST_SCOPE), no legacy scripts" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           cd examples
           if [ -f test_output.log ]; then
             # 提取失败测试列表
@@ -1129,19 +1194,21 @@ jobs:
                   # 没有 Final Summary，可能是 bench only 模式
                   TOTAL_LINE=$(grep -i "Execution Summary" -A 2 test_output.log | head -3 || echo "")
                   TOTAL=$(echo "$TOTAL_LINE" | grep -o "Total: [0-9]*" | grep -o "[0-9]*" || echo "0")
-                  PASSED=$(echo "$TOTAL_LINE" | grep -o "Passed: [0-9]*" | grep -o "[0-9]*" || echo "0")
+                  PASSED=$(echo "$TOTAL_LINE" | grep -Eo "Passed:[[:space:]]+[0-9]+" | grep -o "[0-9]*" || echo "0")
                   FAILED=$(echo "$TOTAL_LINE" | grep -o "Failed: [0-9]*" | grep -o "[0-9]*" || echo "0")
                 fi
                 
-                echo "Found Pass rate: ${PASS_RATE}%"
-                echo "pass_rate=${PASS_RATE}" >> $GITHUB_OUTPUT
-                
-                # 构建摘要
-                SUMMARY="Total: ${TOTAL} | Passed: ${PASSED} | Failed: ${FAILED} (Pass rate: ${PASS_RATE}%)"
+                SUMMARY="Total: ${TOTAL} | Passed: ${PASSED} | Failed: ${FAILED}"
+                if [ -n "$PYTEST_SCOPE" ]; then
+                  SUMMARY="Bench runner: $PASSED/$TOTAL passed, $FAILED failed | Pytest: $PYTEST_SCOPE (exit $TEST_EXIT_CODE)"
+                else
+                  echo "pass_rate=${PASS_RATE}" >> "$GITHUB_OUTPUT"
+                  SUMMARY+=" (Pass rate: ${PASS_RATE}%)"
+                fi
                 echo "test_summary=${SUMMARY}" >> $GITHUB_OUTPUT
                 
                 if [ "$PASS_RATE" = "100" ]; then
-                  echo "✅ All tests passed (Pass rate: 100%)"
+                  echo "✅ $SUMMARY"
                   echo "test_status=passed" >> $GITHUB_OUTPUT
                 else
                   echo "❌ Tests failed (Pass rate: ${PASS_RATE}%)"
@@ -1235,7 +1302,7 @@ jobs:
             });
             
             const statusEmoji = testStatus === 'passed' ? '✅' : (testStatus === 'failed' ? '❌' : '⚠️');
-            const statusText = testStatus === 'passed' ? 'All tests passed' : (testStatus === 'failed' ? 'Some tests failed' : 'Tests encountered errors');
+            const statusText = testStatus === 'passed' ? 'Test commands succeeded' : (testStatus === 'failed' ? 'Some tests failed' : 'Tests encountered errors');
             
             let body = `## 📊 Daily Test Report - ${runDate}
             

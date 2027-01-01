@@ -78,11 +78,12 @@ if [ -f "$OPERATOR_TEST_RESOLVER" ]; then
         exit 1
     fi
     python "$OPERATOR_TEST_RESOLVER" check-orphans
+    mappings=$(python "$OPERATOR_TEST_RESOLVER" list --format tsv) || exit 1
     while IFS=$'\t' read -r source test; do
         [ -n "$source" ] || continue
         MIGRATED_SOURCES["$source"]=1
         MIGRATED_TESTS["$test"]=1
-    done < <(python "$OPERATOR_TEST_RESOLVER" list --format tsv)
+    done <<< "$mappings"
 fi
 
 # experiment 算子根目录（相对 examples 工作目录）
@@ -378,9 +379,10 @@ if [ "$ENABLE_COVERAGE" = true ] || [ "$ENABLE_CPP_COVERAGE" = true ]; then
         OPERATOR_SCOPE_ARGS+=(--experiment-dirs $EXPERIMENT_DIRS)
     fi
     if [ -f "$OPERATOR_TEST_RESOLVER" ]; then
+        operator_files=$(python "$OPERATOR_TEST_RESOLVER" list-tests "${OPERATOR_SCOPE_ARGS[@]}") || exit 1
         while IFS= read -r operator_test; do
             [ -n "$operator_test" ] && OPERATOR_TESTS+=("${PROJECT_ROOT}/$operator_test")
-        done < <(python "$OPERATOR_TEST_RESOLVER" list-tests "${OPERATOR_SCOPE_ARGS[@]}")
+        done <<< "$operator_files"
     fi
     if [ ${#OPERATOR_TESTS[@]} -gt 0 ]; then
         echo -e "\n====================================="
@@ -435,9 +437,15 @@ if [ "$ENABLE_COVERAGE" = true ] || [ "$ENABLE_CPP_COVERAGE" = true ]; then
     fi
 fi
 
+# A migrated directory can be empty while framework tests are still due.
 if [ ${#all_scripts[@]} -eq 0 ]; then
-    echo "No test scripts found."
-    exit $operator_exit_code
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+        echo "no_legacy_scripts=true" >> "$GITHUB_OUTPUT" || exit 1
+    fi
+    if [ "$SKIP_PYTEST" = true ]; then
+        echo "No test scripts found."
+        exit "$operator_exit_code"
+    fi
 fi
 
 # 2. 并行执行逻辑
@@ -566,11 +574,17 @@ if [ "$ENABLE_COVERAGE" = true ]; then
     else
         pytest --forked "${PROJECT_ROOT}/testing/python/" -v -n $MAX_JOBS $COV_ARGS "${PYTEST_MARKER_ARGS[@]}" 2>&1 | tee pytest_output.log
     fi
+    pytest_exit_code=${PIPESTATUS[0]}
     unset COVERAGE_FILE
 else
     pytest --forked "${PROJECT_ROOT}/testing/python/" -v -n $MAX_JOBS "${PYTEST_MARKER_ARGS[@]}" 2>&1 | tee pytest_output.log
+    pytest_exit_code=${PIPESTATUS[0]}
 fi
-pytest_exit_code=${PIPESTATUS[0]}
+
+# Record completion even when every collected framework test was skipped.
+if [ -n "${FRAMEWORK_RESULT:-}" ]; then
+    echo "$pytest_exit_code" > "$FRAMEWORK_RESULT" || exit 1
+fi
 
 # 提取 pytest 统计（最后一行包含 passed/failed/xfailed）
 pytest_summary=$(grep -E "[0-9]+ (passed|failed|xfailed)" pytest_output.log | tail -1)
@@ -600,7 +614,7 @@ fi
 # 统计 pytest 结果
 if [ $pytest_exit_code -eq 0 ]; then
     echo -e "\n====================================="
-    echo "All pytest tests PASSED!"
+    echo "Pytest exited 0"
     echo "====================================="
 else
     echo -e "\n====================================="
