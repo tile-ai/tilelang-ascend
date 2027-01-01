@@ -564,22 +564,29 @@ jobs:
 
       - name: Build and Test in Local Container
         id: run_tests
+        # Keep Actions expressions out of the long run script to avoid the 21,000-character limit.
+        env:
+          CACHE_HIT: ${{ steps.cache-build.outputs.cache-hit }}
+          SKIP_PYTEST_VALUE: ${{ steps.check_skip_pytest.outputs.skip_pytest }}
+          TEST_DIRS_VALUE: ${{ needs.check_changes.outputs.test_dirs }}
+          EXPERIMENT_DIRS_VALUE: ${{ needs.check_changes.outputs.experiment_dirs }}
+          PYTEST_FILES_VALUE: ${{ needs.check_changes.outputs.pytest_files }}
+          RUN_EXAMPLES: ${{ needs.check_changes.outputs.run_examples }}
+          RUN_PYTEST_ONLY: ${{ needs.check_changes.outputs.run_pytest_only }}
         run: |
           # 准备缓存目录
           mkdir -p build-cache
           if [[ "${FULL_BUILD}" == "true" ]]; then
             echo "📅 Full build (schedule/manual): NO cache, NO incremental"
             INCREMENTAL_FLAG=""
-          elif [[ "${{ steps.cache-build.outputs.cache-hit }}" == 'true' ]]; then
+          elif [[ "$CACHE_HIT" == 'true' ]]; then
             echo "✅ Cache hit! Will use incremental build."
             INCREMENTAL_FLAG="--enable-incremental"
           else
             echo "🔄 Cache miss. Performing clean build."
             INCREMENTAL_FLAG=""
           fi
-          
-          SKIP_PYTEST_VALUE="${{ steps.check_skip_pytest.outputs.skip_pytest }}"
-          
+
           # 确定 TEST_DIRS 参数和测试策略
           # schedule/workflow_dispatch 事件：全量测试
           # PR 事件：根据 check_changes outputs
@@ -591,12 +598,6 @@ jobs:
             RUN_PYTEST_ONLY="false"
             echo "Event: $GITHUB_EVENT_NAME - running full tests (examples + experiment)"
           elif [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            TEST_DIRS_VALUE="${{ needs.check_changes.outputs.test_dirs }}"
-            EXPERIMENT_DIRS_VALUE="${{ needs.check_changes.outputs.experiment_dirs }}"
-            PYTEST_FILES_VALUE="${{ needs.check_changes.outputs.pytest_files }}"
-            RUN_EXAMPLES="${{ needs.check_changes.outputs.run_examples }}"
-            RUN_PYTEST_ONLY="${{ needs.check_changes.outputs.run_pytest_only }}"
-
             if [[ "$RUN_PYTEST_ONLY" == "true" ]]; then
               TEST_DIRS_ARG=""
               EXPERIMENT_DIRS_ARG=""
